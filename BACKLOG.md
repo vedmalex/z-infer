@@ -1,6 +1,17 @@
 # BACKLOG — z-infer
 
-Потребители: `ashtadhyaya`, `bs-search`, `audiobook-studio`, `audio_transcript_check`.
+## Потребители и карта экосистемы
+- **`/Users/vedmalex/work/ashtadhyaya`** — санскритский движок на Zig (`EmbeddingGemma-300M` + `int8`/`f16` векторный индекс `/Users/vedmalex/work/unified-sans-dict/semantic_index/`).
+- **`/Users/vedmalex/work/bs-search`** — семантический поиск (`EmbeddingGemma-300M`, модели в `/Users/vedmalex/work/bs-search/models/`).
+- **`/Users/vedmalex/work/audiobook-studio`** — STT/TTS/Diarization студия (замена Python+MLX):
+  - STT: `Qwen3-ASR-0.6B-8bit` (основная), `Qwen3-ASR-1.7B-8bit`, `whisper-large-v3-turbo-q5_0`, `whisper-large-v3-q5_0`, `cohere-transcribe-2.0` / `nano`.
+  - VAD / Diarization: `Silero VAD`, `Nemotron-3-Diarization Q8_0 GGUF`.
+  - TTS: `Higgs TTS 3 4B` (8/6/4 bit), `Qwen3-TTS-12Hz-0.6B` / `1.7B`.
+- **`/Users/vedmalex/work/audio_transcript_check`** — проверка и обработка аудиотранскриптов (STT/диаризация/TTS).
+
+## Архитектурные требования
+- **Форматы весов:** открытые `GGUF` / `safetensors` с HuggingFace (MLX — не ограничение).
+- **Model Manager (`src/core/model_manager.zig`):** реестр/каталог моделей с явным жизненным циклом (`load` / `unload` / `mmap` / LRU или TTL-выгрузка) — в RAM/VRAM загружаются только нужные прямо сейчас веса, память чисто освобождается при переключении.
 
 ## Wave 1 (P0) — Ядро + EmbeddingGemma
 - [x] `src/core/gguf.zig` — zero-copy `mmap` GGUF v3
@@ -11,7 +22,8 @@
 - [x] `build.zig` + `build.zig.zon` — экспорт модуля `@import("z_infer")` + standalone CLI (`z-infer embed`, `z-infer search`)
 - [x] Тесты и сборка (`zig build test`, `zig build release`, `ReleaseFast`)
 
-## Wave 2 (P1) — Audio + VAD + Diarization
+## Wave 2 (P1) — Model Manager + Audio + VAD + Diarization
+- [ ] `src/core/model_manager.zig` — реестр моделей, `load` / `unload` / `mmap`, LRU/TTL-выгрузка и контроль бюджета памяти
 - [ ] `src/core/audio.zig` — WAV/PCM декодер + STFT + Mel filterbank
 - [ ] `src/models/silero_vad.zig` — Silero VAD (pure-Zig, parity-тест)
 - [ ] `src/models/nemotron_diarization.zig` — Nemotron-3-Diarization Q8_0 GGUF (parity-тест)
