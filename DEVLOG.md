@@ -178,6 +178,19 @@
   - `zig build dst`: **0 violations**.
   - `zig build release` / `zig build -Doptimize=ReleaseFast`: **exit 0**.
 
+## 2026-12-21 — Wave 6a Hardening: `full_scale_fraction`, `is_silent`, `sanitizeTtsText` и CLI `tts` quality gate
+
+- **Что добавлено (по итогам аудита Colab-дефектов из тредов `046397c5` / `b637d97a`):**
+  - `src/core/audio.zig`:
+    - В `AudioQualityMetrics` и `analyzeAudioQuality` добавлены `full_scale_fraction` (`clipped_samples / n_samples`) и `is_silent` (`n_samples == 0 or rms < 1e-4`); `isClean()` теперь отклоняет тишину и full-scale артефакты (`full_scale_fraction >= 0.001`, ловит константный шум `-32768`).
+    - Добавлен `TtsTextAudit` + `sanitizeTtsText` для очистки входного текста TTS от `U+0301` (`0xCC 0x81`, combining acute accent) и `+`, вызывавших искажение произношения (`Вриндава́н` → «ВриндаваЮн»).
+    - Unit-тесты на константный `-1.0` (`-32768`), тишину и `sanitizeTtsText`.
+  - `src/main.zig` (`cmdTts`): автоматическая санитаризация `--text` с предупреждением в `stderr`, прогон `analyzeAudioQuality` после синтеза (Qwen3-TTS и Higgs TTS), вывод `is_clean`, `click_count`, `clipped_samples`, `full_scale_fraction`, `is_silent` в JSON и предупреждение в `stderr` при `!isClean()`.
+- **Проверки (Zig `0.17.1`):**
+  - `zig build test --summary all`: **77/77 pass, 0 fail**.
+  - `zig build dst`: **0 violations** (`0xeb679cf89ce4833d` / `0x318527f7d2d8d4b6`).
+  - `zig build release` / `zig build -Doptimize=ReleaseFast`: **exit 0**.
+
 ## 2026-12-21 — Wave 5 Perf Pass (`ECAPA-TDNN` 7.7×, `Nemotron-3-Diarization` 11.2×, `Qwen3-ASR-0.6B` 1.73×)
 
 - **Что оптимизировано (по `Wave 5 Perf Audit` на `vedmalex / gemini-4-neon`, `thought_level=high`):**
@@ -199,4 +212,17 @@
 - **Проверки (Zig `0.17.1`):**
   - `zig build test --summary all`: **76/76 pass, 0 fail** (0 утечек).
   - `zig build dst`: **0 violations**.
+  - `zig build release` / `zig build -Doptimize=ReleaseFast`: **exit 0**.
+
+## 2026-12-21 — Wave 6a Hardening: `full_scale_fraction`, `is_silent`, `sanitizeTtsText` и CLI `tts` quality gate
+
+- **Что добавлено (по итогам аудита Colab-дефектов из тредов `046397c5` / `b637d97a`):**
+  - `src/core/audio.zig`:
+    - В `AudioQualityMetrics` и `analyzeAudioQuality` добавлены `full_scale_fraction` (`clipped_samples / n_samples`) и `is_silent` (`n_samples == 0 or rms < 1e-4`); `isClean()` теперь отклоняет тишину и full-scale артефакты (`full_scale_fraction >= 0.001`, ловит константный шум `-32768`).
+    - Добавлен `TtsTextAudit` + `sanitizeTtsText` для очистки входного текста TTS от `U+0301` (`0xCC 0x81`, combining acute accent) и `+`, вызывавших искажение произношения (`Вриндава́н` → «ВриндаваЮн»).
+    - Unit-тесты на константный `-1.0` (`-32768`), тишину и `sanitizeTtsText`.
+  - `src/main.zig` (`cmdTts`): автоматическая санитаризация `--text` с предупреждением в `stderr`, прогон `analyzeAudioQuality` после синтеза (Qwen3-TTS и Higgs TTS), вывод `is_clean`, `click_count`, `clipped_samples`, `full_scale_fraction`, `is_silent` в JSON и предупреждение в `stderr` при `!isClean()`.
+- **Проверки (Zig `0.17.1`):**
+  - `zig build test --summary all`: **77/77 pass, 0 fail**.
+  - `zig build dst`: **0 violations** (`0xeb679cf89ce4833d` / `0x318527f7d2d8d4b6`).
   - `zig build release` / `zig build -Doptimize=ReleaseFast`: **exit 0**.

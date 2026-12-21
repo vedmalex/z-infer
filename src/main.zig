@@ -641,20 +641,52 @@ fn cmdTts(
         std.process.exit(2);
     };
 
+    var text_audit = try z_infer.audio.sanitizeTtsText(allocator, text.?);
+    defer text_audit.deinit(allocator);
+    if (text_audit.had_combining_acute or text_audit.had_plus) {
+        try stderr.print(
+            "Warning: sanitized TTS input (removed U+0301={}, removed '+'={})\n",
+            .{ text_audit.had_combining_acute, text_audit.had_plus },
+        );
+        try stderr.flush();
+    }
+
     if (std.mem.eql(u8, arch, "qwen3_tts")) {
         var model = try z_infer.qwen3_tts.Qwen3TtsModel.initFromGenericGguf(allocator, io, &g, threads);
         defer model.deinit();
-        var res = try model.synthesize(allocator, text.?, .{});
+        var res = try model.synthesize(allocator, text_audit.clean_text, .{});
         defer res.deinit(allocator);
+        const q = z_infer.audio.analyzeAudioQuality(res.pcm, 0.35);
+        if (!q.isClean()) {
+            try stderr.print(
+                "Warning: TTS audio quality check failed (is_silent={}, clicks={}, clipped={}, full_scale={d:.4}, dc={d:.4}, non_finite={})\n",
+                .{ q.is_silent, q.click_count, q.clipped_samples, q.full_scale_fraction, q.dc_offset, q.non_finite_samples },
+            );
+            try stderr.flush();
+        }
         try z_infer.audio.writeWavFile(allocator, io, out_path.?, res.pcm, res.sample_rate);
-        try stdout.print("{{\"out\":\"{s}\",\"samples\":{d},\"sample_rate\":{d}}}\n", .{ out_path.?, res.pcm.len, res.sample_rate });
+        try stdout.print(
+            "{{\"out\":\"{s}\",\"samples\":{d},\"sample_rate\":{d},\"is_clean\":{},\"click_count\":{d},\"clipped_samples\":{d},\"full_scale_fraction\":{d:.6},\"is_silent\":{}}}\n",
+            .{ out_path.?, res.pcm.len, res.sample_rate, q.isClean(), q.click_count, q.clipped_samples, q.full_scale_fraction, q.is_silent },
+        );
     } else if (std.mem.eql(u8, arch, "higgs_tts")) {
         var model = try z_infer.higgs_tts.HiggsTtsModel.initFromGenericGguf(allocator, io, &g, threads);
         defer model.deinit();
-        var res = try model.synthesize(allocator, text.?, .{});
+        var res = try model.synthesize(allocator, text_audit.clean_text, .{});
         defer res.deinit(allocator);
+        const q = z_infer.audio.analyzeAudioQuality(res.pcm, 0.35);
+        if (!q.isClean()) {
+            try stderr.print(
+                "Warning: TTS audio quality check failed (is_silent={}, clicks={}, clipped={}, full_scale={d:.4}, dc={d:.4}, non_finite={})\n",
+                .{ q.is_silent, q.click_count, q.clipped_samples, q.full_scale_fraction, q.dc_offset, q.non_finite_samples },
+            );
+            try stderr.flush();
+        }
         try z_infer.audio.writeWavFile(allocator, io, out_path.?, res.pcm, res.sample_rate);
-        try stdout.print("{{\"out\":\"{s}\",\"samples\":{d},\"sample_rate\":{d}}}\n", .{ out_path.?, res.pcm.len, res.sample_rate });
+        try stdout.print(
+            "{{\"out\":\"{s}\",\"samples\":{d},\"sample_rate\":{d},\"is_clean\":{},\"click_count\":{d},\"clipped_samples\":{d},\"full_scale_fraction\":{d:.6},\"is_silent\":{}}}\n",
+            .{ out_path.?, res.pcm.len, res.sample_rate, q.isClean(), q.click_count, q.clipped_samples, q.full_scale_fraction, q.is_silent },
+        );
     } else {
         try stderr.print("Unsupported TTS architecture: {s}\n", .{arch});
         try stderr.flush();

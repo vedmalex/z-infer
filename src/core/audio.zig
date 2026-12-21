@@ -1734,19 +1734,23 @@ pub const AudioQualityMetrics = struct {
     dc_offset: f32,
     max_sample_delta: f32,
     clipped_samples: usize,
+    full_scale_fraction: f32,
     non_finite_samples: usize,
     click_count: usize,
+    is_silent: bool,
 
     pub fn isClean(self: AudioQualityMetrics) bool {
-        return self.non_finite_samples == 0 and
+        return !self.is_silent and
+            self.non_finite_samples == 0 and
             self.clipped_samples == 0 and
+            self.full_scale_fraction < 0.001 and
             self.click_count == 0 and
             @abs(self.dc_offset) < 0.05;
     }
 };
 
-/// Analyze mono f32 audio samples for clipping, DC offset, non-finite values,
-/// and adjacent-sample discontinuities (clicks/pops).
+/// Analyze mono f32 audio samples for clipping, full-scale noise, silence,
+/// DC offset, non-finite values, and adjacent-sample discontinuities (clicks/pops).
 /// If `click_threshold <= 0` or non-finite, defaults to `0.35`.
 pub fn analyzeAudioQuality(samples: []const f32, click_threshold: f32) AudioQualityMetrics {
     if (samples.len == 0) {
@@ -1757,8 +1761,10 @@ pub fn analyzeAudioQuality(samples: []const f32, click_threshold: f32) AudioQual
             .dc_offset = 0.0,
             .max_sample_delta = 0.0,
             .clipped_samples = 0,
+            .full_scale_fraction = 0.0,
             .non_finite_samples = 0,
             .click_count = 0,
+            .is_silent = true,
         };
     }
 
@@ -1811,6 +1817,8 @@ pub fn analyzeAudioQuality(samples: []const f32, click_threshold: f32) AudioQual
         @floatCast(sum / @as(f64, @floatFromInt(finite_count)))
     else
         0.0;
+    const full_scale_fraction: f32 = @as(f32, @floatFromInt(clipped)) / @as(f32, @floatFromInt(samples.len));
+    const is_silent: bool = (finite_count == 0) or (rms < 1e-4);
 
     return .{
         .n_samples = samples.len,
@@ -1819,8 +1827,55 @@ pub fn analyzeAudioQuality(samples: []const f32, click_threshold: f32) AudioQual
         .dc_offset = dc_offset,
         .max_sample_delta = max_delta,
         .clipped_samples = clipped,
+        .full_scale_fraction = full_scale_fraction,
         .non_finite_samples = non_finite,
         .click_count = clicks,
+        .is_silent = is_silent,
+    };
+}
+
+pub const TtsTextAudit = struct {
+    had_combining_acute: bool,
+    had_plus: bool,
+    clean_text: []u8,
+
+    pub fn deinit(self: *TtsTextAudit, allocator: std.mem.Allocator) void {
+        allocator.free(self.clean_text);
+        self.clean_text = &.{};
+    }
+};
+
+/// Sanitize TTS input text by stripping UTF-8 U+0301 (combining acute accent, 0xCC 0x81)
+/// and '+' markers that cause pronunciation corruption in Qwen3-TTS / Higgs TTS.
+pub fn sanitizeTtsText(allocator: std.mem.Allocator, text: []const u8) !TtsTextAudit {
+    var out = try allocator.alloc(u8, text.len);
+    errdefer allocator.free(out);
+
+    var had_acute = false;
+    var had_plus = false;
+    var dst: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) {
+        if (i + 1 < text.len and text[i] == 0xCC and text[i + 1] == 0x81) {
+            had_acute = true;
+            i += 2;
+            continue;
+        }
+        if (text[i] == '+') {
+            had_plus = true;
+            i += 1;
+            continue;
+        }
+        out[dst] = text[i];
+        dst += 1;
+        i += 1;
+    }
+
+    const shrunk = try allocator.realloc(out, dst);
+    return .{
+        .had_combining_acute = had_acute,
+        .had_plus = had_plus,
+        .clean_text = shrunk,
     };
 }
 
@@ -1869,10 +1924,41 @@ test "AudioQuality: clean sine passes, click/pop and clipping detected" {
     try std.testing.expect(std.math.isFinite(nan_m.rms));
     try std.testing.expect(std.math.isFinite(nan_m.dc_offset));
 
-    // Empty input
+    // Empty input is silent -> not clean
     const empty_m = analyzeAudioQuality(&.{}, 0.35);
     try std.testing.expectEqual(@as(usize, 0), empty_m.n_samples);
-    try std.testing.expect(empty_m.isClean());
+    try std.testing.expect(empty_m.is_silent);
+    try std.testing.expect(!empty_m.isClean());
+
+    // All-zero silence -> is_silent = true, isClean = false
+    const zeros: [256]f32 = @splat(0.0);
+    const silent_m = analyzeAudioQuality(&zeros, 0.35);
+    try std.testing.expect(silent_m.is_silent);
+    try std.testing.expect(!silent_m.isClean());
+
+    // Constant -1.0 (-32768 noise / DC artifact) -> full_scale_fraction = 1.0, isClean = false
+    const const_neg: [256]f32 = @splat(-1.0);
+    const neg_m = analyzeAudioQuality(&const_neg, 0.35);
+    try std.testing.expect(!neg_m.is_silent);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), neg_m.full_scale_fraction, 1e-6);
+    try std.testing.expectEqual(@as(usize, 256), neg_m.clipped_samples);
+    try std.testing.expect(!neg_m.isClean());
+}
+
+test "TTS text sanitizer strips U+0301 and '+'" {
+    const allocator = std.testing.allocator;
+
+    var audit1 = try sanitizeTtsText(allocator, "Вриндава\xcc\x81н + Шрима\xcc\x81д");
+    defer audit1.deinit(allocator);
+    try std.testing.expect(audit1.had_combining_acute);
+    try std.testing.expect(audit1.had_plus);
+    try std.testing.expectEqualStrings("Вриндаван  Шримад", audit1.clean_text);
+
+    var audit2 = try sanitizeTtsText(allocator, "Чистый текст без ударений.");
+    defer audit2.deinit(allocator);
+    try std.testing.expect(!audit2.had_combining_acute);
+    try std.testing.expect(!audit2.had_plus);
+    try std.testing.expectEqualStrings("Чистый текст без ударений.", audit2.clean_text);
 }
 
 test "WAV encodeWavPcm16 round-trip with decodeWav" {
