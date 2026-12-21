@@ -15,6 +15,7 @@ const usage =
     \\  z-infer tts      --model <gguf|dir> --text <text> --out <wav> [--voice-cache <vcache> [--ref-codes <npy> --ref-text <txt>]] [--gpu] [--threads <n>]
     \\                   (Note: --voice-cache is REQUIRED whenever --ref-codes or --ref-text is used)
     \\  z-infer quantize --src <model_dir> --dst <out_dir> [--bits 2|3]
+    \\  z-infer serve   [--host 127.0.0.1] [--port 8093] [--models-dir <dir>] [--model <id>] [--language ru] [--jobs-dir <dir>] [--api-key <key>] [--cors-origin <origins>] [--allow-audio-root <dir>] [--tts-model <dir>] [--voice-cache <vcache>] [--no-gpu] [--threads <n>]
     \\  z-infer --help
     \\
 ;
@@ -57,6 +58,8 @@ pub fn main(init: std.process.Init) !void {
         try cmdTts(gpa, io, args[2..], stdout, stderr);
     } else if (std.mem.eql(u8, cmd, "quantize")) {
         try cmdQuantize(gpa, io, args[2..], stdout, stderr);
+    } else if (std.mem.eql(u8, cmd, "serve")) {
+        try cmdServe(gpa, io, args[2..], stdout, stderr);
     } else {
         try stderr.print("Unknown command: {s}\n\n{s}", .{ cmd, usage });
         try stderr.flush();
@@ -845,4 +848,79 @@ fn cmdQuantize(
         .{ src_dir.?, dst_dir.?, bits, stats.total_tensors, stats.quantized_tensors, stats.src_bytes, stats.dst_bytes },
     );
     try stdout.flush();
+}
+
+
+fn cmdServe(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    args: []const []const u8,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+) !void {
+    var cfg = z_infer.http.ServerConfig{};
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--host") and i + 1 < args.len) {
+            i += 1;
+            cfg.host = args[i];
+        } else if (std.mem.eql(u8, args[i], "--port") and i + 1 < args.len) {
+            i += 1;
+            cfg.port = try std.fmt.parseInt(u16, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--models-dir") and i + 1 < args.len) {
+            i += 1;
+            cfg.models_dir = args[i];
+        } else if (std.mem.eql(u8, args[i], "--model") and i + 1 < args.len) {
+            i += 1;
+            cfg.default_model = args[i];
+        } else if (std.mem.eql(u8, args[i], "--language") and i + 1 < args.len) {
+            i += 1;
+            cfg.default_language = args[i];
+        } else if (std.mem.eql(u8, args[i], "--jobs-dir") and i + 1 < args.len) {
+            i += 1;
+            cfg.jobs_dir = args[i];
+        } else if (std.mem.eql(u8, args[i], "--api-key") and i + 1 < args.len) {
+            i += 1;
+            cfg.api_key = args[i];
+        } else if (std.mem.eql(u8, args[i], "--cors-origin") and i + 1 < args.len) {
+            i += 1;
+            cfg.cors_origins = args[i];
+        } else if (std.mem.eql(u8, args[i], "--allow-audio-root") and i + 1 < args.len) {
+            i += 1;
+            cfg.allow_audio_root = args[i];
+        } else if (std.mem.eql(u8, args[i], "--tts-model") and i + 1 < args.len) {
+            i += 1;
+            cfg.tts_model_dir = args[i];
+        } else if (std.mem.eql(u8, args[i], "--voice-cache") and i + 1 < args.len) {
+            i += 1;
+            cfg.tts_voice_cache = args[i];
+        } else if (std.mem.eql(u8, args[i], "--no-gpu")) {
+            cfg.tts_use_gpu = false;
+        } else if (std.mem.eql(u8, args[i], "--threads") and i + 1 < args.len) {
+            i += 1;
+            cfg.threads = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--backend") and i + 1 < args.len) {
+            // Accepted for compatibility with legacy `make stt-server`
+            i += 1;
+        } else {
+            try stderr.print("Unknown or incomplete flag for serve: {s}\n", .{args[i]});
+            try stderr.flush();
+            std.process.exit(2);
+        }
+    }
+
+    var srv = try z_infer.http.HttpServer.init(allocator, io, cfg);
+    defer srv.deinit();
+
+    if (cfg.default_model) |m| {
+        _ = srv.scheduler.selectModel(m, false) catch {};
+    }
+
+    try stdout.print(
+        "z-infer serve listening on http://{s}:{d} (models={d}, active={s})\n",
+        .{ cfg.host, cfg.port, srv.scheduler.models.items.len, srv.scheduler.active_model_id orelse "none" },
+    );
+    try stdout.flush();
+
+    try srv.serve();
 }
