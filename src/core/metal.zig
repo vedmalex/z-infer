@@ -73,7 +73,7 @@ const QkNormRopeKvBatchParams = extern struct {
     batch_size: u32,
     kv_slot_stride: u32,
     eps: f32,
-    pos: [4]u32,
+    pos: [8]u32,
 };
 
 const GqaAttnParams = extern struct {
@@ -95,7 +95,7 @@ const GqaAttnBatchParams = extern struct {
     batch_size: u32,
     kv_slot_stride: u32,
     attn_scale: f32,
-    seq_len: [4]u32,
+    seq_len: [8]u32,
 };
 
 const ElemParams = extern struct {
@@ -691,7 +691,7 @@ const msl_source: [:0]const u8 =
     \\    device const ushort* row_s = scales  + row * groups_per_row;
     \\    device const ushort* row_b = biases  + row * groups_per_row;
     \\
-    \\    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    \\    float acc[8] = {0};
     \\    for (uint w_idx = lane; w_idx < words_per_row; w_idx += 32u) {
     \\        uint w = row_w[w_idx];
     \\        uint col_base = w_idx << 5u;
@@ -699,8 +699,8 @@ const msl_source: [:0]const u8 =
     \\        float scale = as_type<float>(uint(row_s[g]) << 16u);
     \\        float bias  = as_type<float>(uint(row_b[g]) << 16u);
     \\
-    \\        float sum_qx[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    \\        float sum_x[4]  = {0.0f, 0.0f, 0.0f, 0.0f};
+    \\        float sum_qx[8] = {0};
+    \\        float sum_x[8]  = {0};
     \\        for (uint k = 0u; k < 32u; ++k) {
     \\            uint col = col_base + k;
     \\            if (col < cols) {
@@ -747,7 +747,7 @@ const msl_source: [:0]const u8 =
     \\    device const ushort* row_s = scales  + row * groups_per_row;
     \\    device const ushort* row_b = biases  + row * groups_per_row;
     \\
-    \\    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    \\    float acc[8] = {0};
     \\    for (uint w_idx = lane; w_idx < words_per_row; w_idx += 32u) {
     \\        uint w = row_w[w_idx];
     \\        uint col_base = w_idx << 4u;
@@ -755,8 +755,8 @@ const msl_source: [:0]const u8 =
     \\        float scale = as_type<float>(uint(row_s[g]) << 16u);
     \\        float bias  = as_type<float>(uint(row_b[g]) << 16u);
     \\
-    \\        float sum_qx[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    \\        float sum_x[4]  = {0.0f, 0.0f, 0.0f, 0.0f};
+    \\        float sum_qx[8] = {0};
+    \\        float sum_x[8]  = {0};
     \\        if (col_base + 16u <= cols) {
     \\            #pragma unroll
     \\            for (uint k = 0u; k < 16u; ++k) {
@@ -816,7 +816,7 @@ const msl_source: [:0]const u8 =
     \\    device const ushort* row_s = scales  + row * groups_per_row;
     \\    device const ushort* row_b = biases  + row * groups_per_row;
     \\
-    \\    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    \\    float acc[8] = {0};
     \\    for (uint t_idx = lane; t_idx < triples_per_row; t_idx += 32u) {
     \\        device const uchar* bp = row_w + t_idx * 3u;
     \\        uint v = uint(bp[0]) | (uint(bp[1]) << 8u) | (uint(bp[2]) << 16u);
@@ -825,8 +825,8 @@ const msl_source: [:0]const u8 =
     \\        float scale = as_type<float>(uint(row_s[g]) << 16u);
     \\        float bias  = as_type<float>(uint(row_b[g]) << 16u);
     \\
-    \\        float sum_qx[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    \\        float sum_x[4]  = {0.0f, 0.0f, 0.0f, 0.0f};
+    \\        float sum_qx[8] = {0};
+    \\        float sum_x[8]  = {0};
     \\        if (col_base + 8u <= cols) {
     \\            #pragma unroll
     \\            for (uint k = 0u; k < 8u; ++k) {
@@ -885,7 +885,7 @@ const msl_source: [:0]const u8 =
     \\    device const ushort* row_s = scales  + row * groups_per_row;
     \\    device const ushort* row_b = biases  + row * groups_per_row;
     \\
-    \\    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    \\    float acc[8] = {0};
     \\    for (uint w_idx = lane; w_idx < words_per_row; w_idx += 32u) {
     \\        uint w = row_w[w_idx];
     \\        uint col_base = w_idx << 3u;
@@ -893,8 +893,8 @@ const msl_source: [:0]const u8 =
     \\        float scale = as_type<float>(uint(row_s[g]) << 16u);
     \\        float bias  = as_type<float>(uint(row_b[g]) << 16u);
     \\
-    \\        float sum_qx[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    \\        float sum_x[4]  = {0.0f, 0.0f, 0.0f, 0.0f};
+    \\        float sum_qx[8] = {0};
+    \\        float sum_x[8]  = {0};
     \\        if (col_base + 8u <= cols) {
     \\            #pragma unroll
     \\            for (uint k = 0u; k < 8u; ++k) {
@@ -953,7 +953,7 @@ const msl_source: [:0]const u8 =
     \\    device const ushort* row_s = scales  + row * groups_per_row;
     \\    device const ushort* row_b = biases  + row * groups_per_row;
     \\
-    \\    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    \\    float acc[8] = {0};
     \\    for (uint w_idx = lane; w_idx < words_per_row; w_idx += 32u) {
     \\        uint w = row_w[w_idx];
     \\        uint col_base = w_idx << 2u;
@@ -961,8 +961,8 @@ const msl_source: [:0]const u8 =
     \\        float scale = as_type<float>(uint(row_s[g]) << 16u);
     \\        float bias  = as_type<float>(uint(row_b[g]) << 16u);
     \\
-    \\        float sum_qx[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    \\        float sum_x[4]  = {0.0f, 0.0f, 0.0f, 0.0f};
+    \\        float sum_qx[8] = {0};
+    \\        float sum_x[8]  = {0};
     \\        if (col_base + 4u <= cols) {
     \\            #pragma unroll
     \\            for (uint k = 0u; k < 4u; ++k) {
@@ -1013,7 +1013,7 @@ const msl_source: [:0]const u8 =
     \\    uint cols = params.cols;
     \\    uint B = params.batch_size;
     \\    device const ushort* row_w = weights + row * cols;
-    \\    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    \\    float acc[8] = {0};
     \\    for (uint c = lane; c < cols; c += 32u) {
     \\        float w = as_type<float>(uint(row_w[c]) << 16u);
     \\        for (uint b = 0u; b < B; ++b) {
@@ -1085,7 +1085,7 @@ const msl_source: [:0]const u8 =
     \\    uint batch_size;
     \\    uint kv_slot_stride;
     \\    float eps;
-    \\    uint pos[4];
+    \\    uint pos[8];
     \\};
     \\
     \\kernel void qk_norm_rope_kv_write_batch(
@@ -1178,7 +1178,7 @@ const msl_source: [:0]const u8 =
     \\    uint batch_size;
     \\    uint kv_slot_stride;
     \\    float attn_scale;
-    \\    uint seq_len[4];
+    \\    uint seq_len[8];
     \\};
     \\
     \\kernel void gqa_attention_f16kv_batch(
@@ -1865,7 +1865,7 @@ pub const MetalContext = if (builtin.os.tag == .macos) struct {
         dispatchFn(encoder, self.objc.sel_dispatchThreadgroups, grid, tg);
     }
 
-    /// Encodes `mlx_affine{1,2,3,4,8}_matvec_batch` (`B ∈ 1..4`) into an active compute encoder.
+    /// Encodes `mlx_affine{1,2,3,4,8}_matvec_batch` (`B ∈ 1..8`) into an active compute encoder.
     pub fn encodeMatVecBatch(
         self: *const MetalContext,
         encoder: *anyopaque,
@@ -1883,6 +1883,7 @@ pub const MetalContext = if (builtin.os.tag == .macos) struct {
         batch_size: u32,
     ) MetalError!void {
         if (rows == 0 or cols == 0 or batch_size == 0) return;
+        std.debug.assert(batch_size >= 1 and batch_size <= 8);
 
         const pipeline = switch (bits) {
             1 => self.pipeline_1bit_batch,
@@ -1913,7 +1914,7 @@ pub const MetalContext = if (builtin.os.tag == .macos) struct {
         dispatchFn(encoder, self.objc.sel_dispatchThreadgroups, .{ .width = rows, .height = 1, .depth = 1 }, .{ .width = 32, .height = 1, .depth = 1 });
     }
 
-    /// Encodes `bf16_matvec_batch` (`B ∈ 1..4`) into an active compute encoder.
+    /// Encodes `bf16_matvec_batch` (`B ∈ 1..8`) into an active compute encoder.
     pub fn encodeBf16MatVecBatch(
         self: *const MetalContext,
         encoder: *anyopaque,
@@ -1926,6 +1927,7 @@ pub const MetalContext = if (builtin.os.tag == .macos) struct {
         batch_size: u32,
     ) void {
         if (rows == 0 or cols == 0 or batch_size == 0) return;
+        std.debug.assert(batch_size >= 1 and batch_size <= 8);
         self.objc.msgSendVoidId(encoder, self.objc.sel_setComputePipelineState, self.pipeline_bf16_matvec_batch);
 
         const setBufFn: *const fn (*anyopaque, ObjCRuntime.Sel, *anyopaque, usize, usize) callconv(.c) void =
@@ -1944,7 +1946,7 @@ pub const MetalContext = if (builtin.os.tag == .macos) struct {
         dispatchFn(encoder, self.objc.sel_dispatchThreadgroups, .{ .width = rows, .height = 1, .depth = 1 }, .{ .width = 32, .height = 1, .depth = 1 });
     }
 
-    /// Encodes `rms_norm_f32_batch` (`B ∈ 1..4`) into an active compute encoder.
+    /// Encodes `rms_norm_f32_batch` (`B ∈ 1..8`) into an active compute encoder.
     pub fn encodeRmsNormBatch(
         self: *const MetalContext,
         encoder: *anyopaque,
@@ -1957,6 +1959,7 @@ pub const MetalContext = if (builtin.os.tag == .macos) struct {
         eps: f32,
     ) void {
         if (n == 0 or batch_size == 0) return;
+        std.debug.assert(batch_size >= 1 and batch_size <= 8);
         self.objc.msgSendVoidId(encoder, self.objc.sel_setComputePipelineState, self.pipeline_rms_norm_batch);
 
         const setBufFn: *const fn (*anyopaque, ObjCRuntime.Sel, *anyopaque, usize, usize) callconv(.c) void =
@@ -1975,7 +1978,7 @@ pub const MetalContext = if (builtin.os.tag == .macos) struct {
         dispatchFn(encoder, self.objc.sel_dispatchThreadgroups, .{ .width = batch_size, .height = 1, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
     }
 
-    /// Encodes `qk_norm_rope_kv_write_batch` (`B ∈ 1..4`) into an active compute encoder.
+    /// Encodes `qk_norm_rope_kv_write_batch` (`B ∈ 1..8`) into an active compute encoder.
     pub fn encodeQkNormRopeKvWriteBatch(
         self: *const MetalContext,
         encoder: *anyopaque,
@@ -1997,10 +2000,11 @@ pub const MetalContext = if (builtin.os.tag == .macos) struct {
         max_seq: u32,
         batch_size: u32,
         kv_slot_stride: u32,
-        pos_arr: [4]u32,
+        pos_arr: [8]u32,
         eps: f32,
     ) void {
         if (batch_size == 0) return;
+        std.debug.assert(batch_size >= 1 and batch_size <= 8);
         self.objc.msgSendVoidId(encoder, self.objc.sel_setComputePipelineState, self.pipeline_qk_norm_rope_kv_batch);
 
         const setBufFn: *const fn (*anyopaque, ObjCRuntime.Sel, *anyopaque, usize, usize) callconv(.c) void =
@@ -2040,7 +2044,7 @@ pub const MetalContext = if (builtin.os.tag == .macos) struct {
         );
     }
 
-    /// Encodes `gqa_attention_f16kv_batch` (`B ∈ 1..4`) into an active compute encoder.
+    /// Encodes `gqa_attention_f16kv_batch` (`B ∈ 1..8`) into an active compute encoder.
     pub fn encodeGqaAttentionBatch(
         self: *const MetalContext,
         encoder: *anyopaque,
@@ -2055,10 +2059,11 @@ pub const MetalContext = if (builtin.os.tag == .macos) struct {
         max_seq: u32,
         batch_size: u32,
         kv_slot_stride: u32,
-        seq_len_arr: [4]u32,
+        seq_len_arr: [8]u32,
         attn_scale: f32,
     ) void {
         if (batch_size == 0) return;
+        std.debug.assert(batch_size >= 1 and batch_size <= 8);
         self.objc.msgSendVoidId(encoder, self.objc.sel_setComputePipelineState, self.pipeline_gqa_attn_batch);
 
         const setBufFn: *const fn (*anyopaque, ObjCRuntime.Sel, *anyopaque, usize, usize) callconv(.c) void =
@@ -2110,6 +2115,7 @@ pub const MetalContext = if (builtin.os.tag == .macos) struct {
         batch_size: u32,
     ) MetalError!void {
         if (rows == 0 or cols == 0 or batch_size == 0) return;
+        std.debug.assert(batch_size >= 1 and batch_size <= 8);
 
         const pass = try self.beginCommandPass();
         try self.encodeMatVecBatch(pass.encoder, bits, w_buf, w_off, s_buf, s_off, b_buf, b_off, x_buf, out_buf, rows, cols, batch_size);
@@ -2281,9 +2287,9 @@ pub const MetalContext = if (builtin.os.tag == .macos) struct {
 
     pub fn encodeRmsNormBatch(_: *const MetalContext, _: *anyopaque, _: *anyopaque, _: *anyopaque, _: usize, _: *anyopaque, _: u32, _: u32, _: f32) void {}
 
-    pub fn encodeQkNormRopeKvWriteBatch(_: *const MetalContext, _: *anyopaque, _: *anyopaque, _: *anyopaque, _: *anyopaque, _: *anyopaque, _: usize, _: *anyopaque, _: usize, _: *anyopaque, _: *anyopaque, _: *anyopaque, _: *anyopaque, _: u32, _: u32, _: u32, _: u32, _: u32, _: u32, _: u32, _: [4]u32, _: f32) void {}
+    pub fn encodeQkNormRopeKvWriteBatch(_: *const MetalContext, _: *anyopaque, _: *anyopaque, _: *anyopaque, _: *anyopaque, _: *anyopaque, _: usize, _: *anyopaque, _: usize, _: *anyopaque, _: *anyopaque, _: *anyopaque, _: *anyopaque, _: u32, _: u32, _: u32, _: u32, _: u32, _: u32, _: u32, _: [8]u32, _: f32) void {}
 
-    pub fn encodeGqaAttentionBatch(_: *const MetalContext, _: *anyopaque, _: *anyopaque, _: *anyopaque, _: *anyopaque, _: *anyopaque, _: u32, _: u32, _: u32, _: u32, _: u32, _: u32, _: u32, _: [4]u32, _: f32) void {}
+    pub fn encodeGqaAttentionBatch(_: *const MetalContext, _: *anyopaque, _: *anyopaque, _: *anyopaque, _: *anyopaque, _: *anyopaque, _: u32, _: u32, _: u32, _: u32, _: u32, _: u32, _: u32, _: [8]u32, _: f32) void {}
 
     pub fn dispatchMatVecBatch(_: *MetalContext, _: u8, _: *anyopaque, _: usize, _: *anyopaque, _: usize, _: *anyopaque, _: usize, _: *anyopaque, _: *anyopaque, _: u32, _: u32, _: u32) MetalError!void {
         return MetalError.MetalUnavailable;
@@ -2590,7 +2596,7 @@ test "metal: mlx_affine4_matvec and mlx_affine8_matvec parity vs CPU" {
     }
 }
 
-test "metal: mlx_affine2_matvec_batch and mlx_affine4_matvec_batch (B=4) parity vs CPU" {
+test "metal: mlx_affine2_matvec_batch and mlx_affine4_matvec_batch (B=8) parity vs CPU" {
     if (builtin.os.tag != .macos) {
         try std.testing.expectError(MetalError.MetalUnavailable, MetalContext.init(std.testing.allocator));
         return;
@@ -2600,7 +2606,7 @@ test "metal: mlx_affine2_matvec_batch and mlx_affine4_matvec_batch (B=4) parity 
     var ctx = try MetalContext.init(allocator);
     defer ctx.deinit();
 
-    const batch_size: usize = 4;
+    const batch_size: usize = 8;
     const rows: usize = 256;
     const cols: usize = 256;
     const group_size: usize = 64;

@@ -13,7 +13,7 @@ pub const EOC_ID: u32 = 1025;
 pub const MAX_ACOUSTIC_CODE: u32 = 1023;
 pub const DEFAULT_GROUP_SIZE: usize = 64;
 pub const PREFILL_CHUNK: usize = 16;
-pub const MAX_BATCH: usize = 4;
+pub const MAX_BATCH: usize = 8;
 
 /// Per-group (64-element) symmetric int8 quantized activation block for `sdot.4s` SIMD.
 pub const QuantizedGroup64 = struct {
@@ -2827,7 +2827,7 @@ pub const HiggsTtsV3 = struct {
         gpu.ctx.endCommandPass(pass);
     }
 
-    /// Batched (`B ∈ 1..4`) single-CommandBuffer Apple Metal GPU decode:
+    /// Batched (`B ∈ 1..8`) single-CommandBuffer Apple Metal GPU decode:
     /// reads all model weights ONCE across all `B` tracks, running 36 layers + `final_norm` + `audioHead`.
     fn forwardStepAndAudioHeadBatchGpu(
         self: *HiggsTtsV3,
@@ -2846,7 +2846,7 @@ pub const HiggsTtsV3 = struct {
         const attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(cfg.head_dim)));
         const mm_rows_u32: u32 = @intCast(cfg.num_codebooks * cfg.audio_vocab_size);
 
-        var seq_len_arr: [MAX_BATCH]u32 = .{ 0, 0, 0, 0 };
+        var seq_len_arr: [MAX_BATCH]u32 = @splat(0);
         for (0..gpu.batch_size) |b| {
             seq_len_arr[b] = pos_arr[b] + 1;
         }
@@ -3557,13 +3557,13 @@ pub const HiggsTtsV3 = struct {
                 opts.ref_codes.?.len + NUM_CODEBOOKS;
         }
 
-        var suffix_tokens: [MAX_BATCH][]u32 = .{ &.{}, &.{}, &.{}, &.{} };
+        var suffix_tokens: [MAX_BATCH][]u32 = @splat(&.{});
         defer for (0..B) |b| {
             if (suffix_tokens[b].len > 0) allocator.free(suffix_tokens[b]);
         };
 
         const prefix_len = if (cache_hit) cached_prefix_len else (prefix_tokens.len + ref_delayed_len);
-        var prompt_lens: [MAX_BATCH]usize = .{ 0, 0, 0, 0 };
+        var prompt_lens: [MAX_BATCH]usize = @splat(0);
         var max_prompt_len: usize = 0;
 
         for (0..B) |b| {
@@ -3679,7 +3679,7 @@ pub const HiggsTtsV3 = struct {
 
         // 3. Unified batched autoregressive decode loop
         var prngs: [MAX_BATCH]std.Random.DefaultPrng = undefined;
-        var raw_codes: [MAX_BATCH]std.ArrayList([NUM_CODEBOOKS]u32) = .{ .empty, .empty, .empty, .empty };
+        var raw_codes: [MAX_BATCH]std.ArrayList([NUM_CODEBOOKS]u32) = @splat(.empty);
         defer for (0..B) |b| raw_codes[b].deinit(allocator);
 
         for (0..B) |b| {
@@ -3687,9 +3687,9 @@ pub const HiggsTtsV3 = struct {
             try raw_codes[b].ensureTotalCapacity(allocator, max_decode_steps);
         }
 
-        var eos_seen: [MAX_BATCH]bool = .{ false, false, false, false };
-        var tail_steps_left: [MAX_BATCH]usize = .{ 0, 0, 0, 0 };
-        var finished: [MAX_BATCH]bool = .{ false, false, false, false };
+        var eos_seen: [MAX_BATCH]bool = @splat(false);
+        var tail_steps_left: [MAX_BATCH]usize = @splat(0);
+        var finished: [MAX_BATCH]bool = @splat(false);
         var cur_codes: [MAX_BATCH][NUM_CODEBOOKS]u32 = undefined;
 
         for (0..max_decode_steps) |step| {
@@ -3751,7 +3751,7 @@ pub const HiggsTtsV3 = struct {
             if (all_finished) break;
 
             if (step + 1 < max_decode_steps) {
-                var pos_arr: [MAX_BATCH]u32 = .{ 0, 0, 0, 0 };
+                var pos_arr: [MAX_BATCH]u32 = @splat(0);
                 for (0..B) |b| {
                     if (!finished[b]) {
                         self.accumulateAudioFeedback(cur_codes[b], gpu.hiddenSlot(b));
@@ -4367,7 +4367,7 @@ test "higgs_tts_v3: forwardStepAndAudioHeadBatchGpu (B=2) parity vs single-strea
 
     try model.forwardStepAndAudioHeadGpu(0, &gpu0);
     try model.forwardStepAndAudioHeadGpu(0, &gpu1);
-    try model.forwardStepAndAudioHeadBatchGpu(.{ 0, 0, 0, 0 }, &gpu_batch);
+    try model.forwardStepAndAudioHeadBatchGpu(@splat(0), &gpu_batch);
 
     // Step 1
     model.accumulateAudioFeedback(t0_c1, gpu0.hidden_slice);
@@ -4377,7 +4377,7 @@ test "higgs_tts_v3: forwardStepAndAudioHeadBatchGpu (B=2) parity vs single-strea
 
     try model.forwardStepAndAudioHeadGpu(1, &gpu0);
     try model.forwardStepAndAudioHeadGpu(1, &gpu1);
-    try model.forwardStepAndAudioHeadBatchGpu(.{ 1, 1, 0, 0 }, &gpu_batch);
+    try model.forwardStepAndAudioHeadBatchGpu(.{ 1, 1, 0, 0, 0, 0, 0, 0 }, &gpu_batch);
 
     const cos0 = cosineSim(gpu_batch.logitsSlot(0), gpu0.logits_slice);
     const cos1 = cosineSim(gpu_batch.logitsSlot(1), gpu1.logits_slice);
