@@ -190,6 +190,49 @@ pub fn decodeWav(allocator: std.mem.Allocator, bytes: []const u8) (WavError || s
     };
 }
 
+/// Encode mono f32 samples in [-1.0, 1.0] into a 16-bit PCM RIFF/WAVE byte buffer.
+pub fn encodeWavPcm16(allocator: std.mem.Allocator, samples: []const f32, sample_rate: u32) ![]u8 {
+    const data_bytes: u32 = std.math.cast(u32, samples.len * 2) orelse return error.Overflow;
+    const total_bytes: usize = 44 + @as(usize, data_bytes);
+    const buf = try allocator.alloc(u8, total_bytes);
+    errdefer allocator.free(buf);
+
+    @memcpy(buf[0..4], "RIFF");
+    std.mem.writeInt(u32, buf[4..8], 36 + data_bytes, .little);
+    @memcpy(buf[8..12], "WAVE");
+    @memcpy(buf[12..16], "fmt ");
+    std.mem.writeInt(u32, buf[16..20], 16, .little); // PCM fmt chunk size
+    std.mem.writeInt(u16, buf[20..22], 1, .little); // PCM format
+    std.mem.writeInt(u16, buf[22..24], 1, .little); // mono
+    std.mem.writeInt(u32, buf[24..28], sample_rate, .little);
+    std.mem.writeInt(u32, buf[28..32], sample_rate * 2, .little); // byte rate
+    std.mem.writeInt(u16, buf[32..34], 2, .little); // block align
+    std.mem.writeInt(u16, buf[34..36], 16, .little); // bits per sample
+    @memcpy(buf[36..40], "data");
+    std.mem.writeInt(u32, buf[40..44], data_bytes, .little);
+
+    for (samples, 0..) |s, idx| {
+        const clamped = std.math.clamp(s, -1.0, 1.0);
+        const scaled = clamped * 32767.0;
+        const v: i16 = @intFromFloat(std.math.clamp(scaled, -32768.0, 32767.0));
+        std.mem.writeInt(i16, buf[44 + idx * 2 ..][0..2], v, .little);
+    }
+    return buf;
+}
+
+/// Write mono f32 samples in [-1.0, 1.0] as a 16-bit PCM WAV file.
+pub fn writeWavFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, samples: []const f32, sample_rate: u32) !void {
+    const bytes = try encodeWavPcm16(allocator, samples, sample_rate);
+    defer allocator.free(bytes);
+
+    const file = try std.Io.Dir.cwd().createFile(io, path, .{});
+    defer file.close(io);
+    var wbuf: [4096]u8 = undefined;
+    var writer = file.writer(io, &wbuf);
+    try writer.interface.writeAll(bytes);
+    try writer.interface.flush();
+}
+
 /// Read and decode a WAV file from disk using zero-copy mmap.
 pub fn readWavFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !WavAudio {
     const file = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only });

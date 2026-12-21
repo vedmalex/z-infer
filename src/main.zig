@@ -12,6 +12,7 @@ const usage =
     \\  z-infer stt     --model <ggml.bin|gguf> --audio <wav> [--lang <code>] [--threads <n>]
     \\  z-infer turn    --model <gguf> --audio <wav> [--threads <n>]
     \\  z-infer langid  --model <gguf> --audio <wav> [--top-k <n>] [--threads <n>]
+    \\  z-infer tts     --model <gguf> --text <text> --out <wav> [--threads <n>]
     \\  z-infer --help
     \\
 ;
@@ -50,6 +51,8 @@ pub fn main(init: std.process.Init) !void {
         try cmdTurn(gpa, io, args[2..], stdout, stderr);
     } else if (std.mem.eql(u8, cmd, "langid")) {
         try cmdLangId(gpa, io, args[2..], stdout, stderr);
+    } else if (std.mem.eql(u8, cmd, "tts")) {
+        try cmdTts(gpa, io, args[2..], stdout, stderr);
     } else {
         try stderr.print("Unknown command: {s}\n\n{s}", .{ cmd, usage });
         try stderr.flush();
@@ -427,6 +430,15 @@ fn cmdStt(
 
             try stdout.print("{s}\n", .{std.mem.trim(u8, res.text, " \r\n\t")});
             try stdout.flush();
+        } else if (std.mem.eql(u8, arch, "higgs_stt")) {
+            var model = try z_infer.higgs_stt.HiggsSttModel.initFromGenericGguf(allocator, io, &g, threads);
+            defer model.deinit();
+
+            var res = try model.transcribe(allocator, pcm_16k, .{});
+            defer res.deinit(allocator);
+
+            try stdout.print("{s}\n", .{std.mem.trim(u8, res.text, " \r\n\t")});
+            try stdout.flush();
         } else {
             try stderr.print("Unsupported GGUF STT architecture: {s}\n", .{arch});
             try stderr.flush();
@@ -577,6 +589,76 @@ fn cmdLangId(
 
     for (preds) |p| {
         try stdout.print("{{\"label\":\"{s}\",\"class_id\":{d},\"prob\":{d:.6}}}\n", .{ p.label, p.class_id, p.prob });
+    }
+    try stdout.flush();
+}
+
+fn cmdTts(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    args: []const []const u8,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+) !void {
+    var model_path: ?[]const u8 = null;
+    var text: ?[]const u8 = null;
+    var out_path: ?[]const u8 = null;
+    var threads: usize = 0;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--model") and i + 1 < args.len) {
+            i += 1;
+            model_path = args[i];
+        } else if (std.mem.eql(u8, args[i], "--text") and i + 1 < args.len) {
+            i += 1;
+            text = args[i];
+        } else if (std.mem.eql(u8, args[i], "--out") and i + 1 < args.len) {
+            i += 1;
+            out_path = args[i];
+        } else if (std.mem.eql(u8, args[i], "--threads") and i + 1 < args.len) {
+            i += 1;
+            threads = try std.fmt.parseInt(usize, args[i], 10);
+        } else {
+            try stderr.print("Unknown or incomplete flag: {s}\n", .{args[i]});
+            try stderr.flush();
+            std.process.exit(2);
+        }
+    }
+
+    if (model_path == null or text == null or out_path == null) {
+        try stderr.writeAll("tts requires --model <gguf>, --text <text>, and --out <wav>\n");
+        try stderr.flush();
+        std.process.exit(2);
+    }
+
+    var g = try z_infer.gguf.GenericGguf.open(allocator, io, model_path.?);
+    defer g.deinit();
+
+    const arch = g.getString("general.architecture") orelse {
+        try stderr.writeAll("Missing required GGUF metadata key: general.architecture\n");
+        try stderr.flush();
+        std.process.exit(2);
+    };
+
+    if (std.mem.eql(u8, arch, "qwen3_tts")) {
+        var model = try z_infer.qwen3_tts.Qwen3TtsModel.initFromGenericGguf(allocator, io, &g, threads);
+        defer model.deinit();
+        var res = try model.synthesize(allocator, text.?, .{});
+        defer res.deinit(allocator);
+        try z_infer.audio.writeWavFile(allocator, io, out_path.?, res.pcm, res.sample_rate);
+        try stdout.print("{{\"out\":\"{s}\",\"samples\":{d},\"sample_rate\":{d}}}\n", .{ out_path.?, res.pcm.len, res.sample_rate });
+    } else if (std.mem.eql(u8, arch, "higgs_tts")) {
+        var model = try z_infer.higgs_tts.HiggsTtsModel.initFromGenericGguf(allocator, io, &g, threads);
+        defer model.deinit();
+        var res = try model.synthesize(allocator, text.?, .{});
+        defer res.deinit(allocator);
+        try z_infer.audio.writeWavFile(allocator, io, out_path.?, res.pcm, res.sample_rate);
+        try stdout.print("{{\"out\":\"{s}\",\"samples\":{d},\"sample_rate\":{d}}}\n", .{ out_path.?, res.pcm.len, res.sample_rate });
+    } else {
+        try stderr.print("Unsupported TTS architecture: {s}\n", .{arch});
+        try stderr.flush();
+        std.process.exit(2);
     }
     try stdout.flush();
 }

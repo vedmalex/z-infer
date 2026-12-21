@@ -128,3 +128,16 @@
   - `zig build dst`: `model_manager_sim` (`50×1000`) + `aosc_sim` (`50×200`) — **0 violations**.
   - `zig build release` / `zig build -Doptimize=ReleaseFast`: **exit 0**.
 - **Риски:** parity-gate на реальных GGUF-весах (`Smart Turn`, `SAVA`, `ECAPA-TDNN`) зафиксирован в `R-011`.
+
+## 2026-12-21 — Wave 4e: Higgs Audio v3 STT + Qwen3-TTS-12Hz + Higgs TTS 3 4B + CLI `z-infer tts`
+
+- **Треки и файлы:**
+  - `W4E-A`: `src/models/higgs_stt.zig` (`HiggsSttModel`: Whisper 128-mel Audio Encoder + `causal_lm.CausalLm` + audio-token injection + byte-level BPE; `1t == 4t` побитово).
+  - `W4E-B`: `src/models/qwen3_tts.zig` (`Qwen3TtsModel`: Talker `causal_lm.CausalLm` → 12 Hz codec tokens → Neural Audio Codec Decoder → 24 kHz PCM `[]f32`).
+  - `W4E-C`: `src/models/higgs_tts.zig` (`HiggsTtsModel`: `causal_lm.CausalLm` + multi-codebook RVQ parallel/delay-pattern generation + RVQ Codec Decoder → 24 kHz PCM `[]f32`).
+  - `Coord`: `src/core/audio.zig` (`encodeWavPcm16` + `writeWavFile`), `src/root.zig` (`refAllDecls`), `src/main.zig` (`"higgs_stt"` в `z-infer stt` и новая команда `z-infer tts`).
+- **Проверки (Zig `0.17.1`):**
+  - `zig build test --summary all`: **72/72 pass, 0 fail** (0 утечек под `std.testing.allocator`).
+  - `zig build dst`: `model_manager_sim` (`50×1000`) + `aosc_sim` (`50×200`) — **0 violations**.
+  - `zig build release` / `zig build -Doptimize=ReleaseFast`: **exit 0**.
+- **Риски:** parity-gate на реальных GGUF-весах (`Higgs STT`, `Qwen3-TTS`, `Higgs TTS`) зафиксирован в `R-012`.

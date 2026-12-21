@@ -24,6 +24,9 @@ pub const models = struct {
     pub const smart_turn = @import("models/smart_turn.zig");
     pub const sava = @import("models/sava.zig");
     pub const ecapa_langid = @import("models/ecapa_langid.zig");
+    pub const higgs_stt = @import("models/higgs_stt.zig");
+    pub const qwen3_tts = @import("models/qwen3_tts.zig");
+    pub const higgs_tts = @import("models/higgs_tts.zig");
 };
 
 // Convenience top-level re-exports
@@ -45,6 +48,9 @@ pub const cohere_transcribe = models.cohere_transcribe;
 pub const smart_turn = models.smart_turn;
 pub const sava = models.sava;
 pub const ecapa_langid = models.ecapa_langid;
+pub const higgs_stt = models.higgs_stt;
+pub const qwen3_tts = models.qwen3_tts;
+pub const higgs_tts = models.higgs_tts;
 
 test {
     std.testing.refAllDecls(core.gguf);
@@ -65,4 +71,7 @@ test {
     std.testing.refAllDecls(models.smart_turn);
     std.testing.refAllDecls(models.sava);
     std.testing.refAllDecls(models.ecapa_langid);
+    std.testing.refAllDecls(models.higgs_stt);
+    std.testing.refAllDecls(models.qwen3_tts);
+    std.testing.refAllDecls(models.higgs_tts);
 }
