@@ -12,7 +12,7 @@ const usage =
     \\  z-infer stt     --model <ggml.bin|gguf> --audio <wav> [--lang <code>] [--threads <n>]
     \\  z-infer turn    --model <gguf> --audio <wav> [--threads <n>]
     \\  z-infer langid  --model <gguf> --audio <wav> [--top-k <n>] [--threads <n>]
-    \\  z-infer tts      --model <gguf|dir> --text <text> --out <wav> [--voice-cache <vcache> [--ref-codes <npy> --ref-text <txt>]] [--threads <n>]
+    \\  z-infer tts      --model <gguf|dir> --text <text> --out <wav> [--voice-cache <vcache> [--ref-codes <npy> --ref-text <txt>]] [--gpu] [--threads <n>]
     \\                   (Note: --voice-cache is REQUIRED whenever --ref-codes or --ref-text is used)
     \\  z-infer quantize --src <model_dir> --dst <out_dir> [--bits 2|3]
     \\  z-infer --help
@@ -615,6 +615,7 @@ fn cmdTts(
     var ref_codes_path: ?[]const u8 = null;
     var ref_text_arg: ?[]const u8 = null;
     var voice_cache_path: ?[]const u8 = null;
+    var use_gpu: bool = false;
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -651,6 +652,8 @@ fn cmdTts(
         } else if (std.mem.eql(u8, args[i], "--voice-cache") and i + 1 < args.len) {
             i += 1;
             voice_cache_path = args[i];
+        } else if (std.mem.eql(u8, args[i], "--gpu")) {
+            use_gpu = true;
         } else {
             try stderr.print("Unknown or incomplete flag: {s}\n", .{args[i]});
             try stderr.flush();
@@ -723,6 +726,7 @@ fn cmdTts(
             .ref_text = ref_text_slice,
             .ref_codes = ref_codes,
             .voice_cache_path = voice_cache_path,
+            .use_gpu = use_gpu,
         });
         defer res.deinit(allocator);
         const q = z_infer.audio.analyzeAudioQuality(res.pcm, 0.35);

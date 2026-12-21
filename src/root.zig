@@ -15,6 +15,7 @@ pub const core = struct {
     pub const hf_tokenizer = @import("core/hf_tokenizer.zig");
     pub const dac_decoder = @import("core/dac_decoder.zig");
     pub const quantize_safetensors = @import("core/quantize_safetensors.zig");
+    pub const metal = @import("core/metal.zig");
 };
 
 pub const models = struct {
@@ -47,6 +48,7 @@ pub const safetensors = core.safetensors;
 pub const hf_tokenizer = core.hf_tokenizer;
 pub const dac_decoder = core.dac_decoder;
 pub const quantize_safetensors = core.quantize_safetensors;
+pub const metal = core.metal;
 pub const embeddinggemma = models.embeddinggemma;
 pub const silero_vad = models.silero_vad;
 pub const nemotron_diarization = models.nemotron_diarization;
@@ -75,6 +77,7 @@ test {
     std.testing.refAllDecls(core.hf_tokenizer);
     std.testing.refAllDecls(core.dac_decoder);
     std.testing.refAllDecls(core.quantize_safetensors);
+    std.testing.refAllDecls(core.metal);
     std.testing.refAllDecls(models.embeddinggemma);
     std.testing.refAllDecls(models.silero_vad);
     std.testing.refAllDecls(models.nemotron_diarization);
