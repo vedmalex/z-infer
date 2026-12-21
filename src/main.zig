@@ -9,6 +9,7 @@ const usage =
     \\  z-infer search  --model <gguf> --index <npy> --query <text> [--ids <jsonl>] [--top-k <n>] [--threads <n>]
     \\  z-infer vad     --model <ggml.bin> --audio <wav> [--threshold <f>] [--min-speech-ms <n>] [--min-silence-ms <n>]
     \\  z-infer diarize --model <gguf> --audio <wav> [--format rttm|jsonl] [--onset <f>] [--offset <f>] [--min-duration-on <f>] [--min-duration-off <f>] [--threads <n>]
+    \\  z-infer stt     --model <ggml.bin> --audio <wav> [--lang <code>] [--threads <n>]
     \\  z-infer --help
     \\
 ;
@@ -41,6 +42,8 @@ pub fn main(init: std.process.Init) !void {
         try cmdVad(gpa, io, args[2..], stdout, stderr);
     } else if (std.mem.eql(u8, cmd, "diarize")) {
         try cmdDiarize(gpa, io, args[2..], stdout, stderr);
+    } else if (std.mem.eql(u8, cmd, "stt")) {
+        try cmdStt(gpa, io, args[2..], stdout, stderr);
     } else {
         try stderr.print("Unknown command: {s}\n\n{s}", .{ cmd, usage });
         try stderr.flush();
@@ -327,5 +330,63 @@ fn cmdDiarize(
             );
         }
     }
+    try stdout.flush();
+}
+
+fn cmdStt(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    args: []const []const u8,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+) !void {
+    var model_path: ?[]const u8 = null;
+    var audio_path: ?[]const u8 = null;
+    var lang: []const u8 = "en";
+    var threads: usize = 0;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--model") and i + 1 < args.len) {
+            i += 1;
+            model_path = args[i];
+        } else if (std.mem.eql(u8, args[i], "--audio") and i + 1 < args.len) {
+            i += 1;
+            audio_path = args[i];
+        } else if (std.mem.eql(u8, args[i], "--lang") and i + 1 < args.len) {
+            i += 1;
+            lang = args[i];
+        } else if (std.mem.eql(u8, args[i], "--threads") and i + 1 < args.len) {
+            i += 1;
+            threads = try std.fmt.parseInt(usize, args[i], 10);
+        } else {
+            try stderr.print("Unknown or incomplete flag: {s}\n", .{args[i]});
+            try stderr.flush();
+            std.process.exit(2);
+        }
+    }
+
+    if (model_path == null or audio_path == null) {
+        try stderr.writeAll("stt requires --model <ggml.bin> and --audio <wav>\n");
+        try stderr.flush();
+        std.process.exit(2);
+    }
+
+    var wav = try z_infer.audio.readWavFile(allocator, io, audio_path.?);
+    defer wav.deinit(allocator);
+
+    const pcm_16k = if (wav.sample_rate == 16000)
+        wav.samples
+    else
+        try z_infer.audio.resampleTo16k(allocator, wav.samples, wav.sample_rate);
+    defer if (wav.sample_rate != 16000) allocator.free(pcm_16k);
+
+    var model = try z_infer.whisper.WhisperModel.initFromGgml(allocator, io, model_path.?, threads);
+    defer model.deinit();
+
+    const text = try model.transcribe(allocator, pcm_16k, .{ .lang = lang });
+    defer allocator.free(text);
+
+    try stdout.print("{s}\n", .{std.mem.trim(u8, text, " \r\n\t")});
     try stdout.flush();
 }

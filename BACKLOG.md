@@ -33,6 +33,8 @@
 - [ ] `src/models/whisper.zig` — `whisper-large-v3-turbo-q5_0` (parity-тест)
 - [ ] CLI: `z-infer stt`
 
-## Wave 4 (P2) — Qwen3-ASR + Qwen3-TTS
+## Wave 4 (P2) — Qwen3-ASR + Qwen3-TTS + Higgs Audio v3 (STT & TTS)
 - [ ] `src/models/qwen3_asr.zig` — `Qwen3-ASR-0.6B-8bit` (основная STT-модель `audiobook-studio`, замена Python+MLX с 17с холодным стартом)
 - [ ] `src/models/qwen3_tts.zig` — `Qwen3-TTS-0.6B`
+- [ ] `src/models/higgs_stt.zig` — `Higgs Audio v3 STT` (`bosonai/higgs-audio-v3-stt`, переиспользует Whisper-энкодер из Wave 3)
+- [ ] `src/models/higgs_tts.zig` — `Higgs TTS 3 4B` (`bosonai/higgs-tts-3-4b`, 8/6/4 bit) + CLI `z-infer tts`

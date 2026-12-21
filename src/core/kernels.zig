@@ -1,5 +1,6 @@
 const std = @import("std");
 const gguf = @import("gguf.zig");
+pub const BlockQ5_0 = gguf.BlockQ5_0;
 const BlockQ8_0 = gguf.BlockQ8_0;
 
 /// Persistent spin-then-futex worker pool with dynamic tile stealing.
@@ -988,6 +989,147 @@ pub fn sigmoidInPlace(x: []f32) void {
     }
 }
 
+/// Dequantize a single GGML Q5_0 block (32 weights) into `out`.
+/// Exact GGML Q5_0 layout: low nibbles + qh[0..15] -> out[0..16], high nibbles + qh[16..31] -> out[16..32].
+pub fn dequantBlockQ5_0(blk: BlockQ5_0, out: *[32]f32) void {
+    const d: f32 = @floatCast(blk.d);
+    const qh: u32 = std.mem.readInt(u32, &blk.qh, .little);
+    inline for (0..16) |j| {
+        const xh_0: i32 = @intCast(((qh >> @intCast(j)) & 1) << 4);
+        const xh_1: i32 = @intCast(((qh >> @intCast(j + 16)) & 1) << 4);
+        out[j] = @as(f32, @floatFromInt((@as(i32, blk.qs[j] & 0x0F) | xh_0) - 16)) * d;
+        out[j + 16] = @as(f32, @floatFromInt((@as(i32, blk.qs[j] >> 4) | xh_1) - 16)) * d;
+    }
+}
+
+/// Q5_0 x F32 dot product using @Vector(8, f32) with 2 independent accumulators.
+pub fn dotQ5_0F32(blocks: [*]align(1) const BlockQ5_0, x: []const f32) f32 {
+    std.debug.assert(x.len % 32 == 0);
+    const n_blocks = x.len / 32;
+    const V8 = @Vector(8, f32);
+    var acc0: V8 = @splat(0.0);
+    var acc1: V8 = @splat(0.0);
+
+    var b: usize = 0;
+    while (b < n_blocks) : (b += 1) {
+        const blk = blocks[b];
+        const d: V8 = @splat(@as(f32, @floatCast(blk.d)));
+        const qh: u32 = std.mem.readInt(u32, &blk.qh, .little);
+        var q_lo: [16]f32 = undefined;
+        var q_hi: [16]f32 = undefined;
+        inline for (0..16) |j| {
+            const xh_0: i32 = @intCast(((qh >> @intCast(j)) & 1) << 4);
+            const xh_1: i32 = @intCast(((qh >> @intCast(j + 16)) & 1) << 4);
+            q_lo[j] = @floatFromInt((@as(i32, blk.qs[j] & 0x0F) | xh_0) - 16);
+            q_hi[j] = @floatFromInt((@as(i32, blk.qs[j] >> 4) | xh_1) - 16);
+        }
+        const base = b * 32;
+        const x0: V8 = x[base..][0..8].*;
+        const x1: V8 = x[base + 8 ..][0..8].*;
+        const x2: V8 = x[base + 16 ..][0..8].*;
+        const x3: V8 = x[base + 24 ..][0..8].*;
+
+        const w0: V8 = q_lo[0..8].*;
+        const w1: V8 = q_lo[8..16].*;
+        const w2: V8 = q_hi[0..8].*;
+        const w3: V8 = q_hi[8..16].*;
+
+        const p0 = @mulAdd(V8, w0, x0, w2 * x2);
+        const p1 = @mulAdd(V8, w1, x1, w3 * x3);
+        acc0 = @mulAdd(V8, p0, d, acc0);
+        acc1 = @mulAdd(V8, p1, d, acc1);
+    }
+    return @reduce(.Add, acc0 + acc1);
+}
+
+pub fn matMulQ5_0F32Range(
+    y_out: []f32,
+    y_stride: usize,
+    w_blocks: [*]align(1) const BlockQ5_0,
+    x_mat: []const f32,
+    n_tokens: usize,
+    in_dim: usize,
+    row_start: usize,
+    row_end: usize,
+) void {
+    std.debug.assert(in_dim % 32 == 0);
+    const n_blocks = in_dim / 32;
+    var r = row_start;
+    while (r < row_end) : (r += 1) {
+        const w = w_blocks + r * n_blocks;
+        for (0..n_tokens) |t| {
+            y_out[t * y_stride + r] = dotQ5_0F32(w, x_mat[t * in_dim ..][0..in_dim]);
+        }
+    }
+}
+
+/// F16 x F32 dot product using @Vector(8, f16) -> @Vector(8, f32) with 2 independent accumulators + scalar tail.
+pub fn dotF16F32(w: [*]align(1) const f16, x: []const f32) f32 {
+    const V8f = @Vector(8, f32);
+    const V8h = @Vector(8, f16);
+    var acc0: V8f = @splat(0.0);
+    var acc1: V8f = @splat(0.0);
+    var i: usize = 0;
+    while (i + 15 < x.len) : (i += 16) {
+        const h0: V8h = @as(*align(1) const V8h, @ptrCast(w + i)).*;
+        const h1: V8h = @as(*align(1) const V8h, @ptrCast(w + i + 8)).*;
+        const w0: V8f = @floatCast(h0);
+        const w1: V8f = @floatCast(h1);
+        const x0: V8f = x[i..][0..8].*;
+        const x1: V8f = x[i + 8 ..][0..8].*;
+        acc0 = @mulAdd(V8f, w0, x0, acc0);
+        acc1 = @mulAdd(V8f, w1, x1, acc1);
+    }
+    while (i + 7 < x.len) : (i += 8) {
+        const h0: V8h = @as(*align(1) const V8h, @ptrCast(w + i)).*;
+        const w0: V8f = @floatCast(h0);
+        const x0: V8f = x[i..][0..8].*;
+        acc0 = @mulAdd(V8f, w0, x0, acc0);
+    }
+    var sum = @reduce(.Add, acc0 + acc1);
+    while (i < x.len) : (i += 1) {
+        sum = @mulAdd(f32, @as(f32, @floatCast(w[i])), x[i], sum);
+    }
+    return sum;
+}
+
+pub fn matMulF16F32Range(
+    y_out: []f32,
+    y_stride: usize,
+    w_mat: [*]align(1) const f16,
+    x_mat: []const f32,
+    n_tokens: usize,
+    in_dim: usize,
+    row_start: usize,
+    row_end: usize,
+) void {
+    var r = row_start;
+    while (r < row_end) : (r += 1) {
+        const w = w_mat + r * in_dim;
+        for (0..n_tokens) |t| {
+            y_out[t * y_stride + r] = dotF16F32(w, x_mat[t * in_dim ..][0..in_dim]);
+        }
+    }
+}
+
+/// Tanh-approximated GELU in-place: 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
+/// Uses @Vector(8, f32) + scalar tail (matching ggml_gelu).
+pub fn geluApproxTanhInPlace(x: []f32) void {
+    const V8 = @Vector(8, f32);
+    const c1: V8 = @splat(1.5957691216057308); // 2 * sqrt(2 / pi)
+    const c2: V8 = @splat(0.07135481627260025); // 2 * sqrt(2 / pi) * 0.044715
+    const one_v: V8 = @splat(1.0);
+    var i: usize = 0;
+    while (i + 7 < x.len) : (i += 8) {
+        const v: V8 = x[i..][0..8].*;
+        const neg_2y = -(v * @mulAdd(V8, v * v, c2, c1));
+        x[i..][0..8].* = v / (one_v + @exp(neg_2y));
+    }
+    while (i < x.len) : (i += 1) {
+        x[i] = geluTanh(x[i]);
+    }
+}
+
 /// Vectorized in-place bias addition: y[i] += bias[i]
 pub fn addBiasInPlace(y: []f32, bias: []const f32) void {
     std.debug.assert(y.len == bias.len);
@@ -1195,5 +1337,87 @@ test "addBiasInPlace (len 13 and 192)" {
         for (0..192) |i| {
             try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(i)) - 0.25, y[i], 1e-6);
         }
+    }
+}
+
+test "dequantBlockQ5_0 and dotQ5_0F32: all 32 positions including -16 and +15" {
+    // Construct a block where element i has 5-bit unsigned value i (0..31), so signed value is i - 16 (-16..+15).
+    var blk = BlockQ5_0{
+        .d = @floatCast(@as(f32, 0.25)),
+        .qh = .{ 0, 0, 0, 0 },
+        .qs = @splat(0),
+    };
+    var qh_u32: u32 = 0;
+    for (0..16) |j| {
+        const v0: u32 = @intCast(j); // 0..15 -> -16..-1
+        const v1: u32 = @intCast(j + 16); // 16..31 -> 0..+15
+        blk.qs[j] = @intCast((v0 & 0x0F) | ((v1 & 0x0F) << 4));
+        if ((v0 & 0x10) != 0) qh_u32 |= (@as(u32, 1) << @intCast(j));
+        if ((v1 & 0x10) != 0) qh_u32 |= (@as(u32, 1) << @intCast(j + 16));
+    }
+    std.mem.writeInt(u32, &blk.qh, qh_u32, .little);
+
+    var out: [32]f32 = undefined;
+    dequantBlockQ5_0(blk, &out);
+    for (0..32) |i| {
+        const expected = @as(f32, @floatFromInt(@as(i32, @intCast(i)) - 16)) * 0.25;
+        try std.testing.expectApproxEqAbs(expected, out[i], 1e-6);
+    }
+
+    // Verify dotQ5_0F32 across 2 blocks against dequantized dotF32
+    const blocks = [2]BlockQ5_0{ blk, blk };
+    var x: [64]f32 = undefined;
+    var ref_w: [64]f32 = undefined;
+    for (0..32) |i| {
+        ref_w[i] = out[i];
+        ref_w[i + 32] = out[i];
+    }
+    for (0..64) |i| {
+        x[i] = @as(f32, @floatFromInt(i)) * 0.1 - 3.0;
+    }
+    const got = dotQ5_0F32(&blocks, &x);
+    const expected_dot = dotF32(&ref_w, &x);
+    try std.testing.expectApproxEqAbs(expected_dot, got, 1e-4);
+
+    // Verify matMulQ5_0F32Range
+    var y: [4]f32 = @splat(0.0);
+    matMulQ5_0F32Range(&y, 2, &blocks, &x, 1, 64, 0, 1);
+    try std.testing.expectApproxEqAbs(expected_dot, y[0], 1e-4);
+}
+
+test "dotF16F32 and matMulF16F32Range parity" {
+    // Non-multiple-of-16 length = 37 (exercises 16-wide, 8-wide, and scalar tail)
+    var w_f16: [37]f16 = undefined;
+    var w_f32: [37]f32 = undefined;
+    var x: [37]f32 = undefined;
+    for (0..37) |i| {
+        const v: f32 = @as(f32, @floatFromInt(i)) * 0.125 - 2.0;
+        w_f16[i] = @floatCast(v);
+        w_f32[i] = @floatCast(w_f16[i]);
+        x[i] = @as(f32, @floatFromInt(37 - i)) * 0.05 - 0.5;
+    }
+    const got = dotF16F32(&w_f16, &x);
+    const expected = dotF32(&w_f32, &x);
+    try std.testing.expectApproxEqAbs(expected, got, 1e-4);
+
+    var y: [2]f32 = .{ 0.0, 0.0 };
+    matMulF16F32Range(&y, 1, &w_f16, &x, 1, 37, 0, 1);
+    try std.testing.expectApproxEqAbs(expected, y[0], 1e-4);
+}
+
+test "geluApproxTanhInPlace at {-2, -1, 0, 1, 2} (SIMD + scalar tail)" {
+    const inputs = [_]f32{ -2.0, -1.0, 0.0, 1.0, 2.0 };
+    var expected: [5]f32 = undefined;
+    for (0..5) |i| expected[i] = geluTanh(inputs[i]);
+
+    // len = 13 exercises both @Vector(8, f32) lane and scalar tail
+    var buf: [13]f32 = .{
+        -2.0, -1.0, 0.0, 1.0, 2.0, -2.0, 1.0, 2.0,
+        -2.0, -1.0, 0.0, 1.0, 2.0,
+    };
+    geluApproxTanhInPlace(&buf);
+    for (0..5) |i| {
+        try std.testing.expectApproxEqAbs(expected[i], buf[i], 1e-5);
+        try std.testing.expectApproxEqAbs(expected[i], buf[8 + i], 1e-5);
     }
 }

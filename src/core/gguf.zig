@@ -12,6 +12,16 @@ pub const GgmlType = enum(u32) {
     _,
 };
 
+pub const BlockQ5_0 = extern struct {
+    d: f16,
+    qh: [4]u8,
+    qs: [16]u8,
+
+    comptime {
+        std.debug.assert(@sizeOf(BlockQ5_0) == 22);
+    }
+};
+
 pub const BlockQ8_0 = extern struct {
     d: f16,
     qs: [32]i8,
@@ -43,6 +53,10 @@ pub const TensorView = struct {
         return switch (self.dtype) {
             .f32 => std.math.mul(usize, ne, 4),
             .f16 => std.math.mul(usize, ne, 2),
+            .q5_0 => blk: {
+                if (ne % 32 != 0) return error.InvalidTensorShape;
+                break :blk std.math.mul(usize, ne / 32, @sizeOf(BlockQ5_0));
+            },
             .q8_0 => blk: {
                 if (ne % 32 != 0) return error.InvalidTensorShape;
                 break :blk std.math.mul(usize, ne / 32, @sizeOf(BlockQ8_0));
@@ -53,6 +67,11 @@ pub const TensorView = struct {
 
     pub fn asF32Ptr(self: TensorView) [*]align(1) const f32 {
         std.debug.assert(self.dtype == .f32);
+        return @ptrCast(self.data.ptr);
+    }
+
+    pub fn asQ5_0Ptr(self: TensorView) [*]align(1) const BlockQ5_0 {
+        std.debug.assert(self.dtype == .q5_0);
         return @ptrCast(self.data.ptr);
     }
 
@@ -667,6 +686,12 @@ const Cursor = struct {
 test "TensorView.byteSize: valid dtypes, UnsupportedDtype, InvalidTensorShape, Overflow" {
     const f32_tv = TensorView{ .name = "w", .n_dims = 2, .dims = .{ 4, 8, 1, 1 }, .dtype = .f32, .data = &.{} };
     try std.testing.expectEqual(@as(usize, 128), try f32_tv.byteSize());
+
+    const q5_tv = TensorView{ .name = "q5", .n_dims = 1, .dims = .{ 64, 1, 1, 1 }, .dtype = .q5_0, .data = &.{} };
+    try std.testing.expectEqual(@as(usize, 2 * @sizeOf(BlockQ5_0)), try q5_tv.byteSize());
+
+    const bad_q5 = TensorView{ .name = "bad_q5", .n_dims = 1, .dims = .{ 33, 1, 1, 1 }, .dtype = .q5_0, .data = &.{} };
+    try std.testing.expectError(error.InvalidTensorShape, bad_q5.byteSize());
 
     const q8_tv = TensorView{ .name = "q", .n_dims = 1, .dims = .{ 64, 1, 1, 1 }, .dtype = .q8_0, .data = &.{} };
     try std.testing.expectEqual(@as(usize, 2 * @sizeOf(BlockQ8_0)), try q8_tv.byteSize());

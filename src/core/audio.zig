@@ -1011,6 +1011,166 @@ pub fn computeLogMel(
     };
 }
 
+/// Whisper-exact Log-Mel spectrogram in mel-major layout `[n_mels][n_len]`.
+pub const WhisperMel = struct {
+    /// Mel-major `[n_mels * n_len]`, indexed as `data[m * n_len + frame]`.
+    data: []f32,
+    n_mels: usize,
+    n_len: usize,
+
+    pub fn deinit(self: *WhisperMel, allocator: std.mem.Allocator) void {
+        allocator.free(self.data);
+        self.data = &.{};
+        self.n_len = 0;
+    }
+};
+
+/// Compute Whisper-exact Log-Mel spectrogram matching `whisper.cpp` (`log_mel_spectrogram`).
+///
+/// - `n_fft = 400`, `hop = 160`, `n_bins = 201`, trailing zero pad = `480_000` (30.0 s).
+/// - `n_len = (pcm_16k.len + 480_000) / 160`.
+/// - Head-pad: reflect 200 samples from `pcm_16k[1..]` (clamped safely if `pcm_16k.len <= 1`); tail-pad: zeros.
+/// - Periodic Hann window (400) + `comptime`-twiddle `rfft400` + `|X|^2` power spectrum.
+/// - Sparse mel filterbank accumulation in `f64` for exact parity with `whisper.cpp:3143`.
+/// - Mel-major output layout `data[m * n_len + frame]`.
+/// - Whisper normalization: `v = log10(max(mel, 1e-10))`, then `v = (max(v, global_max - 8.0) + 4.0) / 4.0`.
+pub fn computeWhisperLogMel(
+    allocator: std.mem.Allocator,
+    pcm_16k: []const f32,
+    filters: []const f32,
+    n_mels: usize,
+) !WhisperMel {
+    const n_fft: usize = 400;
+    const half_fft: usize = n_fft / 2; // 200
+    const hop: usize = 160;
+    const n_bins: usize = n_fft / 2 + 1; // 201
+    const pad_samples: usize = 480_000; // 30.0 s at 16 kHz
+
+    if (n_mels == 0) return error.InvalidConfig;
+    if (filters.len != n_mels * n_bins) return error.InvalidFilterbank;
+
+    const n_len: usize = (pcm_16k.len + pad_samples) / hop;
+
+    // Padded input buffer: 200 reflected head samples + pcm_16k + trailing zeros.
+    const padded_len: usize = @max(half_fft + pcm_16k.len + pad_samples, (n_len - 1) * hop + n_fft);
+    const x_pad = try allocator.alloc(f32, padded_len);
+    defer allocator.free(x_pad);
+    @memset(x_pad, 0.0);
+
+    if (pcm_16k.len > 0) {
+        // Head-pad: reflect 200 samples from pcm_16k[1..] (clamped safely if pcm_16k.len <= 1).
+        for (0..half_fft) |i| {
+            const src_idx = @min(pcm_16k.len - 1, half_fft - i);
+            x_pad[i] = pcm_16k[src_idx];
+        }
+        @memcpy(x_pad[half_fft .. half_fft + pcm_16k.len], pcm_16k);
+    }
+
+    // Precompute periodic Hann window of length 400 on stack.
+    var hann: [n_fft]f32 = undefined;
+    for (0..n_fft) |i| {
+        const w = 0.5 * (1.0 - @cos(2.0 * std.math.pi * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(n_fft))));
+        hann[i] = @floatCast(w);
+    }
+
+    // Precompute sparse non-zero [start, end) spans for each mel row of filters [n_mels, 201].
+    const MelSpan = struct { start: u16, end: u16 };
+    var stack_spans: [256]MelSpan = undefined;
+    var heap_spans: ?[]MelSpan = null;
+    defer if (heap_spans) |s| allocator.free(s);
+    const spans: []MelSpan = if (n_mels <= stack_spans.len)
+        stack_spans[0..n_mels]
+    else blk: {
+        heap_spans = try allocator.alloc(MelSpan, n_mels);
+        break :blk heap_spans.?;
+    };
+
+    for (0..n_mels) |m| {
+        const fb_row = filters[m * n_bins .. (m + 1) * n_bins];
+        var s: usize = 0;
+        while (s < n_bins and fb_row[s] == 0.0) : (s += 1) {}
+        var e: usize = n_bins;
+        while (e > s and fb_row[e - 1] == 0.0) : (e -= 1) {}
+        spans[m] = .{ .start = @intCast(s), .end = @intCast(e) };
+    }
+
+    const total_elems = try std.math.mul(usize, n_mels, n_len);
+    const out = try allocator.alloc(f32, total_elems);
+    errdefer allocator.free(out);
+
+    var frame_buf: [n_fft]f32 = undefined;
+    var spec_buf: [n_bins]Complex = undefined;
+    var power_buf: [n_bins]f32 = undefined;
+
+    var global_max: f32 = -std.math.inf(f32);
+
+    for (0..n_len) |frame| {
+        const start = frame * hop;
+
+        // Vectorized Hann windowing (400 is divisible by 8).
+        var i: usize = 0;
+        while (i < n_fft) : (i += 8) {
+            const xv: @Vector(8, f32) = x_pad[start + i ..][0..8].*;
+            const wv: @Vector(8, f32) = hann[i..][0..8].*;
+            frame_buf[i..][0..8].* = xv * wv;
+        }
+
+        rfft400(&frame_buf, &spec_buf);
+
+        // Vectorized power spectrum |X|^2.
+        var k_spec: usize = 0;
+        while (k_spec + 8 <= n_bins) : (k_spec += 8) {
+            const re_v: @Vector(8, f32) = .{
+                spec_buf[k_spec + 0].re, spec_buf[k_spec + 1].re, spec_buf[k_spec + 2].re, spec_buf[k_spec + 3].re,
+                spec_buf[k_spec + 4].re, spec_buf[k_spec + 5].re, spec_buf[k_spec + 6].re, spec_buf[k_spec + 7].re,
+            };
+            const im_v: @Vector(8, f32) = .{
+                spec_buf[k_spec + 0].im, spec_buf[k_spec + 1].im, spec_buf[k_spec + 2].im, spec_buf[k_spec + 3].im,
+                spec_buf[k_spec + 4].im, spec_buf[k_spec + 5].im, spec_buf[k_spec + 6].im, spec_buf[k_spec + 7].im,
+            };
+            power_buf[k_spec..][0..8].* = re_v * re_v + im_v * im_v;
+        }
+        while (k_spec < n_bins) : (k_spec += 1) {
+            power_buf[k_spec] = spec_buf[k_spec].magSq();
+        }
+
+        // Sparse Mel filterbank accumulation in f64, stored in mel-major layout.
+        for (0..n_mels) |m| {
+            const sp = spans[m];
+            const fb_row = filters[m * n_bins .. (m + 1) * n_bins];
+            var acc: f64 = 0.0;
+            for (sp.start..sp.end) |k| {
+                acc += @as(f64, power_buf[k]) * @as(f64, fb_row[k]);
+            }
+            const clamped: f64 = @max(acc, 1e-10);
+            const v: f32 = @floatCast(std.math.log10(clamped));
+            out[m * n_len + frame] = v;
+            if (v > global_max) global_max = v;
+        }
+    }
+
+    // Whisper normalization pass: v = (max(v, global_max - 8.0) + 4.0) / 4.0
+    const floor_val: f32 = global_max - 8.0;
+    const floor_v: @Vector(8, f32) = @splat(floor_val);
+    const four_v: @Vector(8, f32) = @splat(4.0);
+    const inv_four_v: @Vector(8, f32) = @splat(0.25);
+
+    var idx: usize = 0;
+    while (idx + 8 <= total_elems) : (idx += 8) {
+        const vv: @Vector(8, f32) = out[idx..][0..8].*;
+        out[idx..][0..8].* = (@max(vv, floor_v) + four_v) * inv_four_v;
+    }
+    while (idx < total_elems) : (idx += 1) {
+        out[idx] = (@max(out[idx], floor_val) + 4.0) * 0.25;
+    }
+
+    return .{
+        .data = out,
+        .n_mels = n_mels,
+        .n_len = n_len,
+    };
+}
+
 // ---------------------------------------------------------------------------
 // 5. Unit Tests
 // ---------------------------------------------------------------------------
@@ -1341,4 +1501,56 @@ test "Log-Mel: NeMo 128-mel and Whisper 80-mel shape, finiteness, and energy" {
         whisper_max = @max(whisper_max, v);
     }
     try std.testing.expect(whisper_max > -5.0);
+}
+
+test "WhisperMel: mel-major layout, n_len=(N+480000)/160, and normalization" {
+    const allocator = std.testing.allocator;
+    const n_mels: usize = 128;
+
+    // 11.0 s (176,000 samples, same length as jfk.wav) of 1000 Hz sinusoid at 16 kHz.
+    const pcm = try allocator.alloc(f32, 176_000);
+    defer allocator.free(pcm);
+    for (0..pcm.len) |i| {
+        const t = @as(f64, @floatFromInt(i)) / 16000.0;
+        pcm[i] = @floatCast(0.5 * @sin(2.0 * std.math.pi * 1000.0 * t));
+    }
+
+    const fb = try buildMelFilterbank(allocator, 16000, 400, n_mels, 0.0, 8000.0, false);
+    defer allocator.free(fb);
+
+    var wmel = try computeWhisperLogMel(allocator, pcm, fb, n_mels);
+    defer wmel.deinit(allocator);
+
+    // n_len = (176_000 + 480_000) / 160 = 4100
+    try std.testing.expectEqual(@as(usize, 4100), wmel.n_len);
+    try std.testing.expectEqual(n_mels, wmel.n_mels);
+    try std.testing.expectEqual(@as(usize, n_mels * 4100), wmel.data.len);
+
+    var min_v: f32 = std.math.inf(f32);
+    var max_v: f32 = -std.math.inf(f32);
+    for (wmel.data) |v| {
+        try std.testing.expect(std.math.isFinite(v));
+        min_v = @min(min_v, v);
+        max_v = @max(max_v, v);
+    }
+
+    // Dynamic range after (max(v, global_max - 8) + 4) / 4 is at most 2.0 (8.0 / 4.0)
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), max_v - min_v, 1e-4);
+    try std.testing.expect(min_v >= -2.0 and max_v <= 3.0);
+
+    // Verify mel-major layout: at steady-state frame 500 (during the 1 kHz tone),
+    // the peak mel bin across m in 0..128 is around 1 kHz (bins ~38..50),
+    // whereas in the 30s zero-padded tail (frame 3500) all bins sit at the floor `min_v`.
+    var peak_mel: usize = 0;
+    var peak_val: f32 = -std.math.inf(f32);
+    for (0..n_mels) |m| {
+        const v = wmel.data[m * wmel.n_len + 500];
+        if (v > peak_val) {
+            peak_val = v;
+            peak_mel = m;
+        }
+    }
+    try std.testing.expect(peak_mel >= 38 and peak_mel <= 50);
+    try std.testing.expect(peak_val > wmel.data[100 * wmel.n_len + 500] + 0.5);
+    try std.testing.expectApproxEqAbs(min_v, wmel.data[peak_mel * wmel.n_len + 3500], 1e-5);
 }
