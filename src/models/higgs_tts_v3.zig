@@ -1617,6 +1617,7 @@ const KvCache = struct {
     n_kv_heads: usize,
     max_seq: usize,
     head_dim: usize,
+    owned: bool = true,
 
     fn init(allocator: std.mem.Allocator, cfg: HiggsV3Config, max_seq: usize) !KvCache {
         const total = cfg.n_layers * cfg.n_kv_heads * max_seq * cfg.head_dim;
@@ -1631,12 +1632,27 @@ const KvCache = struct {
             .n_kv_heads = cfg.n_kv_heads,
             .max_seq = max_seq,
             .head_dim = cfg.head_dim,
+            .owned = true,
+        };
+    }
+
+    fn initFromSlices(k: []f16, v: []f16, cfg: HiggsV3Config, max_seq: usize) KvCache {
+        return .{
+            .k = k,
+            .v = v,
+            .n_layers = cfg.n_layers,
+            .n_kv_heads = cfg.n_kv_heads,
+            .max_seq = max_seq,
+            .head_dim = cfg.head_dim,
+            .owned = false,
         };
     }
 
     fn deinit(self: *KvCache, allocator: std.mem.Allocator) void {
-        allocator.free(self.k);
-        allocator.free(self.v);
+        if (self.owned) {
+            allocator.free(self.k);
+            allocator.free(self.v);
+        }
         self.* = undefined;
     }
 
@@ -1947,97 +1963,171 @@ const MetalRuntime = struct {
     ctx: metal.MetalContext,
     weights_buf: *anyopaque,
     base_addr: usize,
-    x_buf: *anyopaque,
+    mm_embed_off: usize,
+    max_seq: usize,
+
+    hidden_buf: *anyopaque,
+    norm_buf: *anyopaque,
     q_buf: *anyopaque,
     k_buf: *anyopaque,
     v_buf: *anyopaque,
-    o_buf: *anyopaque,
+    attn_buf: *anyopaque,
+    proj_buf: *anyopaque,
     gate_buf: *anyopaque,
     up_buf: *anyopaque,
-    down_buf: *anyopaque,
-    x_slice: []f32,
-    q_slice: []f32,
-    k_slice: []f32,
-    v_slice: []f32,
-    o_slice: []f32,
-    gate_slice: []f32,
-    up_slice: []f32,
-    down_slice: []f32,
+    logits_buf: *anyopaque,
+    kv_k_buf: *anyopaque,
+    kv_v_buf: *anyopaque,
+    cos_buf: *anyopaque,
+    sin_buf: *anyopaque,
+    norms_buf: *anyopaque,
 
-    fn sliceFromBuf(ctx: *const metal.MetalContext, buf: *anyopaque, len: usize) ![]f32 {
+    hidden_slice: []f32,
+    logits_slice: []f32,
+    kv_k_slice: []f16,
+    kv_v_slice: []f16,
+
+    layer_norm_stride_bytes: usize,
+    q_norm_rel_bytes: usize,
+    k_norm_rel_bytes: usize,
+    post_ln_rel_bytes: usize,
+    final_norm_off_bytes: usize,
+
+    fn sliceF32(ctx: *const metal.MetalContext, buf: *anyopaque, len: usize) ![]f32 {
         const ptr = ctx.bufferContents(buf) orelse return error.BufferCreationFailed;
         const fptr: [*]f32 = @ptrCast(@alignCast(ptr));
         return fptr[0..len];
     }
 
+    fn sliceF16(ctx: *const metal.MetalContext, buf: *anyopaque, len: usize) ![]f16 {
+        const ptr = ctx.bufferContents(buf) orelse return error.BufferCreationFailed;
+        const hptr: [*]f16 = @ptrCast(@alignCast(ptr));
+        return hptr[0..len];
+    }
+
     fn init(
         allocator: std.mem.Allocator,
-        sf: *const safetensors.SafetensorsFile,
-        cfg: HiggsV3Config,
+        model: *const HiggsTtsV3,
+        rope: *const conformer.RopeTable,
+        max_seq: usize,
     ) !MetalRuntime {
+        const cfg = model.config;
         var ctx = try metal.MetalContext.init(allocator);
         errdefer ctx.deinit();
 
-        const mapped = sf.mapped orelse return error.BufferCreationFailed;
+        const mapped = model.sf.mapped orelse return error.BufferCreationFailed;
         const page_size = std.heap.pageSize();
         const aligned_len = std.mem.alignForward(usize, mapped.len, page_size);
         const weights_buf = ctx.createSharedBufferNoCopy(@constCast(@ptrCast(mapped.ptr)), aligned_len) catch
             try ctx.createSharedBufferNoCopy(@constCast(@ptrCast(mapped.ptr)), mapped.len);
         errdefer ctx.releaseBuffer(weights_buf);
 
+        const base_addr = @intFromPtr(mapped.ptr);
+        const mm_embed_off = @intFromPtr(model.multimodal_embed_bf16) - base_addr;
+
         const q_dim = cfg.n_heads * cfg.head_dim;
         const kv_dim = cfg.n_kv_heads * cfg.head_dim;
-        const max_x_len = @max(@max(cfg.hidden_size, q_dim), cfg.intermediate_size);
+        const logits_len = cfg.num_codebooks * cfg.audio_vocab_size;
+        const kv_total = cfg.n_layers * cfg.n_kv_heads * max_seq * cfg.head_dim;
 
-        const x_buf = try ctx.createSharedBuffer(max_x_len * @sizeOf(f32));
-        errdefer ctx.releaseBuffer(x_buf);
+        const hidden_buf = try ctx.createSharedBuffer(cfg.hidden_size * @sizeOf(f32));
+        errdefer ctx.releaseBuffer(hidden_buf);
+        const norm_buf = try ctx.createSharedBuffer(cfg.hidden_size * @sizeOf(f32));
+        errdefer ctx.releaseBuffer(norm_buf);
         const q_buf = try ctx.createSharedBuffer(q_dim * @sizeOf(f32));
         errdefer ctx.releaseBuffer(q_buf);
         const k_buf = try ctx.createSharedBuffer(kv_dim * @sizeOf(f32));
         errdefer ctx.releaseBuffer(k_buf);
         const v_buf = try ctx.createSharedBuffer(kv_dim * @sizeOf(f32));
         errdefer ctx.releaseBuffer(v_buf);
-        const o_buf = try ctx.createSharedBuffer(cfg.hidden_size * @sizeOf(f32));
-        errdefer ctx.releaseBuffer(o_buf);
+        const attn_buf = try ctx.createSharedBuffer(q_dim * @sizeOf(f32));
+        errdefer ctx.releaseBuffer(attn_buf);
+        const proj_buf = try ctx.createSharedBuffer(cfg.hidden_size * @sizeOf(f32));
+        errdefer ctx.releaseBuffer(proj_buf);
         const gate_buf = try ctx.createSharedBuffer(cfg.intermediate_size * @sizeOf(f32));
         errdefer ctx.releaseBuffer(gate_buf);
         const up_buf = try ctx.createSharedBuffer(cfg.intermediate_size * @sizeOf(f32));
         errdefer ctx.releaseBuffer(up_buf);
-        const down_buf = try ctx.createSharedBuffer(cfg.hidden_size * @sizeOf(f32));
-        errdefer ctx.releaseBuffer(down_buf);
+        const logits_buf = try ctx.createSharedBuffer(logits_len * @sizeOf(f32));
+        errdefer ctx.releaseBuffer(logits_buf);
+        const kv_k_buf = try ctx.createSharedBuffer(kv_total * @sizeOf(f16));
+        errdefer ctx.releaseBuffer(kv_k_buf);
+        const kv_v_buf = try ctx.createSharedBuffer(kv_total * @sizeOf(f16));
+        errdefer ctx.releaseBuffer(kv_v_buf);
+        const cos_buf = try ctx.createSharedBufferWithBytes(rope.cos_buf.ptr, rope.cos_buf.len * @sizeOf(f32));
+        errdefer ctx.releaseBuffer(cos_buf);
+        const sin_buf = try ctx.createSharedBufferWithBytes(rope.sin_buf.ptr, rope.sin_buf.len * @sizeOf(f32));
+        errdefer ctx.releaseBuffer(sin_buf);
+
+        // Pack all layer norms + final_norm into a single shared Metal buffer
+        const layer_norm_elems = 2 * cfg.hidden_size + 2 * cfg.head_dim;
+        const total_norm_elems = cfg.n_layers * layer_norm_elems + cfg.hidden_size;
+        const norms_buf = try ctx.createSharedBuffer(total_norm_elems * @sizeOf(f32));
+        errdefer ctx.releaseBuffer(norms_buf);
+
+        const norms_slice = try sliceF32(&ctx, norms_buf, total_norm_elems);
+        for (model.layers, 0..) |*layer, l| {
+            var off = l * layer_norm_elems;
+            @memcpy(norms_slice[off .. off + cfg.hidden_size], layer.input_layernorm);
+            off += cfg.hidden_size;
+            @memcpy(norms_slice[off .. off + cfg.head_dim], layer.q_norm);
+            off += cfg.head_dim;
+            @memcpy(norms_slice[off .. off + cfg.head_dim], layer.k_norm);
+            off += cfg.head_dim;
+            @memcpy(norms_slice[off .. off + cfg.hidden_size], layer.post_attention_layernorm);
+        }
+        const final_norm_start = cfg.n_layers * layer_norm_elems;
+        @memcpy(norms_slice[final_norm_start .. final_norm_start + cfg.hidden_size], model.final_norm);
 
         return .{
             .ctx = ctx,
             .weights_buf = weights_buf,
-            .base_addr = @intFromPtr(mapped.ptr),
-            .x_buf = x_buf,
+            .base_addr = base_addr,
+            .mm_embed_off = mm_embed_off,
+            .max_seq = max_seq,
+            .hidden_buf = hidden_buf,
+            .norm_buf = norm_buf,
             .q_buf = q_buf,
             .k_buf = k_buf,
             .v_buf = v_buf,
-            .o_buf = o_buf,
+            .attn_buf = attn_buf,
+            .proj_buf = proj_buf,
             .gate_buf = gate_buf,
             .up_buf = up_buf,
-            .down_buf = down_buf,
-            .x_slice = try sliceFromBuf(&ctx, x_buf, max_x_len),
-            .q_slice = try sliceFromBuf(&ctx, q_buf, q_dim),
-            .k_slice = try sliceFromBuf(&ctx, k_buf, kv_dim),
-            .v_slice = try sliceFromBuf(&ctx, v_buf, kv_dim),
-            .o_slice = try sliceFromBuf(&ctx, o_buf, cfg.hidden_size),
-            .gate_slice = try sliceFromBuf(&ctx, gate_buf, cfg.intermediate_size),
-            .up_slice = try sliceFromBuf(&ctx, up_buf, cfg.intermediate_size),
-            .down_slice = try sliceFromBuf(&ctx, down_buf, cfg.hidden_size),
+            .logits_buf = logits_buf,
+            .kv_k_buf = kv_k_buf,
+            .kv_v_buf = kv_v_buf,
+            .cos_buf = cos_buf,
+            .sin_buf = sin_buf,
+            .norms_buf = norms_buf,
+            .hidden_slice = try sliceF32(&ctx, hidden_buf, cfg.hidden_size),
+            .logits_slice = try sliceF32(&ctx, logits_buf, logits_len),
+            .kv_k_slice = try sliceF16(&ctx, kv_k_buf, kv_total),
+            .kv_v_slice = try sliceF16(&ctx, kv_v_buf, kv_total),
+            .layer_norm_stride_bytes = layer_norm_elems * @sizeOf(f32),
+            .q_norm_rel_bytes = cfg.hidden_size * @sizeOf(f32),
+            .k_norm_rel_bytes = (cfg.hidden_size + cfg.head_dim) * @sizeOf(f32),
+            .post_ln_rel_bytes = (cfg.hidden_size + 2 * cfg.head_dim) * @sizeOf(f32),
+            .final_norm_off_bytes = final_norm_start * @sizeOf(f32),
         };
     }
 
     fn deinit(self: *MetalRuntime) void {
-        self.ctx.releaseBuffer(self.down_buf);
+        self.ctx.releaseBuffer(self.norms_buf);
+        self.ctx.releaseBuffer(self.sin_buf);
+        self.ctx.releaseBuffer(self.cos_buf);
+        self.ctx.releaseBuffer(self.kv_v_buf);
+        self.ctx.releaseBuffer(self.kv_k_buf);
+        self.ctx.releaseBuffer(self.logits_buf);
         self.ctx.releaseBuffer(self.up_buf);
         self.ctx.releaseBuffer(self.gate_buf);
-        self.ctx.releaseBuffer(self.o_buf);
+        self.ctx.releaseBuffer(self.proj_buf);
+        self.ctx.releaseBuffer(self.attn_buf);
         self.ctx.releaseBuffer(self.v_buf);
         self.ctx.releaseBuffer(self.k_buf);
         self.ctx.releaseBuffer(self.q_buf);
-        self.ctx.releaseBuffer(self.x_buf);
+        self.ctx.releaseBuffer(self.norm_buf);
+        self.ctx.releaseBuffer(self.hidden_buf);
         self.ctx.releaseBuffer(self.weights_buf);
         self.ctx.deinit();
         self.* = undefined;
@@ -2049,88 +2139,6 @@ const MetalRuntime = struct {
             .s = @intFromPtr(lin.scales_bf16) - self.base_addr,
             .b = @intFromPtr(lin.biases_bf16) - self.base_addr,
         };
-    }
-
-    fn dispatchQKV(self: *MetalRuntime, layer: *const TransformerLayer) !void {
-        const qo = self.offsets(&layer.q_proj);
-        const ko = self.offsets(&layer.k_proj);
-        const vo = self.offsets(&layer.v_proj);
-        try self.ctx.dispatchMatVec3(
-            layer.q_proj.bits,
-            self.weights_buf,
-            qo.w,
-            qo.s,
-            qo.b,
-            self.q_buf,
-            @intCast(layer.q_proj.rows),
-            ko.w,
-            ko.s,
-            ko.b,
-            self.k_buf,
-            @intCast(layer.k_proj.rows),
-            vo.w,
-            vo.s,
-            vo.b,
-            self.v_buf,
-            @intCast(layer.v_proj.rows),
-            self.x_buf,
-            @intCast(layer.q_proj.cols),
-        );
-    }
-
-    fn dispatchO(self: *MetalRuntime, o_proj: *const MlxAffineLinear) !void {
-        const oo = self.offsets(o_proj);
-        try self.ctx.dispatchMatVec(
-            o_proj.bits,
-            self.weights_buf,
-            oo.w,
-            self.weights_buf,
-            oo.s,
-            self.weights_buf,
-            oo.b,
-            self.x_buf,
-            self.o_buf,
-            @intCast(o_proj.rows),
-            @intCast(o_proj.cols),
-        );
-    }
-
-    fn dispatchGateUp(self: *MetalRuntime, layer: *const TransformerLayer) !void {
-        const go = self.offsets(&layer.gate_proj);
-        const uo = self.offsets(&layer.up_proj);
-        try self.ctx.dispatchMatVec2(
-            layer.gate_proj.bits,
-            self.weights_buf,
-            go.w,
-            go.s,
-            go.b,
-            self.gate_buf,
-            @intCast(layer.gate_proj.rows),
-            uo.w,
-            uo.s,
-            uo.b,
-            self.up_buf,
-            @intCast(layer.up_proj.rows),
-            self.x_buf,
-            @intCast(layer.gate_proj.cols),
-        );
-    }
-
-    fn dispatchDown(self: *MetalRuntime, down_proj: *const MlxAffineLinear) !void {
-        const do = self.offsets(down_proj);
-        try self.ctx.dispatchMatVec(
-            down_proj.bits,
-            self.weights_buf,
-            do.w,
-            self.weights_buf,
-            do.s,
-            self.weights_buf,
-            do.b,
-            self.gate_buf,
-            self.down_buf,
-            @intCast(down_proj.rows),
-            @intCast(down_proj.cols),
-        );
     }
 };
 
@@ -2244,13 +2252,11 @@ pub const HiggsTtsV3 = struct {
         rope: *const conformer.RopeTable,
         kv: *KvCache,
         s: *ScratchBuffers,
-        gpu: ?*MetalRuntime,
-    ) !void {
+    ) void {
         const cfg = self.config;
         const head_dim = cfg.head_dim;
         const n_heads = cfg.n_heads;
         const n_kv_heads = cfg.n_kv_heads;
-        const q_dim = n_heads * head_dim;
         const gqa_ratio = n_heads / n_kv_heads;
         const attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
         const cos_row = rope.cosRow(pos);
@@ -2259,34 +2265,26 @@ pub const HiggsTtsV3 = struct {
 
         for (self.layers, 0..) |*layer, layer_idx| {
             // 1. Input RMSNorm
-            const norm_dst = if (gpu) |g| g.x_slice[0..cfg.hidden_size] else s.norm_buf;
-            kernels.rmsNorm(s.hidden, norm_dst, layer.input_layernorm.ptr, cfg.rms_norm_eps);
+            kernels.rmsNorm(s.hidden, s.norm_buf, layer.input_layernorm.ptr, cfg.rms_norm_eps);
 
-            // 2. Q, K, V projections (Metal GPU 1-cmdbuf or CPU fused 3-way)
-            const q_buf = if (gpu) |g| g.q_slice else s.q_buf;
-            const k_buf = if (gpu) |g| g.k_slice else s.k_buf;
-            const v_buf = if (gpu) |g| g.v_slice else s.v_buf;
-            if (gpu) |g| {
-                try g.dispatchQKV(layer);
-            } else {
-                MlxAffineLinear.matVec3Parallel(self.pool, &layer.q_proj, &layer.k_proj, &layer.v_proj, s.norm_buf, s.q_buf, s.k_buf, s.v_buf);
-            }
+            // 2. Q, K, V projections (CPU fused 3-way)
+            MlxAffineLinear.matVec3Parallel(self.pool, &layer.q_proj, &layer.k_proj, &layer.v_proj, s.norm_buf, s.q_buf, s.k_buf, s.v_buf);
 
             // 3. Per-head Q/K RMSNorm + NEOX RoPE
             for (0..n_heads) |h| {
-                const q_head = q_buf[h * head_dim ..][0..head_dim];
+                const q_head = s.q_buf[h * head_dim ..][0..head_dim];
                 kernels.rmsNorm(q_head, q_head, layer.q_norm.ptr, cfg.rms_norm_eps);
                 kernels.ropeNeoxInPlace(q_head, cos_row, sin_row);
             }
             for (0..n_kv_heads) |kvh| {
-                const k_head = k_buf[kvh * head_dim ..][0..head_dim];
+                const k_head = s.k_buf[kvh * head_dim ..][0..head_dim];
                 kernels.rmsNorm(k_head, k_head, layer.k_norm.ptr, cfg.rms_norm_eps);
                 kernels.ropeNeoxInPlace(k_head, cos_row, sin_row);
 
                 // Write K, V to f16 KV cache
                 const k_dst = kv.kAt(layer_idx, kvh, pos);
                 const v_dst = kv.vAt(layer_idx, kvh, pos);
-                const v_head = v_buf[kvh * head_dim ..][0..head_dim];
+                const v_head = s.v_buf[kvh * head_dim ..][0..head_dim];
                 const V8f32 = @Vector(8, f32);
                 const V8f16 = @Vector(8, f16);
                 var d: usize = 0;
@@ -2301,11 +2299,10 @@ pub const HiggsTtsV3 = struct {
             }
 
             // 4. Grouped-Query Attention (4 Q heads per KV head)
-            const attn_out = if (gpu) |g| g.x_slice[0..q_dim] else s.attn_out;
             for (0..n_heads) |h| {
                 const kvh = h / gqa_ratio;
-                const q_head = q_buf[h * head_dim ..][0..head_dim];
-                const out_head = attn_out[h * head_dim ..][0..head_dim];
+                const q_head = s.q_buf[h * head_dim ..][0..head_dim];
+                const out_head = s.attn_out[h * head_dim ..][0..head_dim];
 
                 var max_score: f32 = -std.math.inf(f32);
                 for (0..seq_len) |t| {
@@ -2341,30 +2338,118 @@ pub const HiggsTtsV3 = struct {
             }
 
             // 5. Output projection + residual
-            if (gpu) |g| {
-                try g.dispatchO(&layer.o_proj);
-                addInPlace(s.hidden, g.o_slice);
-            } else {
-                layer.o_proj.matVecParallel(self.pool, s.attn_out, s.proj_out);
-                addInPlace(s.hidden, s.proj_out);
-            }
+            layer.o_proj.matVecParallel(self.pool, s.attn_out, s.proj_out);
+            addInPlace(s.hidden, s.proj_out);
 
             // 6. Post-attention RMSNorm + SwiGLU MLP + residual
-            kernels.rmsNorm(s.hidden, norm_dst, layer.post_attention_layernorm.ptr, cfg.rms_norm_eps);
-            if (gpu) |g| {
-                try g.dispatchGateUp(layer);
-                kernels.siluInPlace(g.gate_slice);
-                mulInPlace(g.gate_slice, g.up_slice);
-                try g.dispatchDown(&layer.down_proj);
-                addInPlace(s.hidden, g.down_slice);
-            } else {
-                MlxAffineLinear.matVec2Parallel(self.pool, &layer.gate_proj, &layer.up_proj, s.norm_buf, s.gate_buf, s.up_buf);
-                kernels.siluInPlace(s.gate_buf);
-                mulInPlace(s.gate_buf, s.up_buf);
-                layer.down_proj.matVecParallel(self.pool, s.gate_buf, s.proj_out);
-                addInPlace(s.hidden, s.proj_out);
-            }
+            kernels.rmsNorm(s.hidden, s.norm_buf, layer.post_attention_layernorm.ptr, cfg.rms_norm_eps);
+            MlxAffineLinear.matVec2Parallel(self.pool, &layer.gate_proj, &layer.up_proj, s.norm_buf, s.gate_buf, s.up_buf);
+            kernels.siluInPlace(s.gate_buf);
+            mulInPlace(s.gate_buf, s.up_buf);
+            layer.down_proj.matVecParallel(self.pool, s.gate_buf, s.proj_out);
+            addInPlace(s.hidden, s.proj_out);
         }
+    }
+
+    /// Full-step single-CommandBuffer Apple Metal GPU decode:
+    /// encodes all 36 transformer layers + `final_norm` + `audioHead` (`bf16_matvec`)
+    /// into ONE `MTLCommandBuffer` (1 `commit` + 1 `waitUntilCompleted` per frame).
+    /// Expects input hidden state in `gpu.hidden_slice`; writes output logits to `gpu.logits_slice`.
+    fn forwardStepAndAudioHeadGpu(
+        self: *HiggsTtsV3,
+        pos: usize,
+        gpu: *MetalRuntime,
+    ) !void {
+        const cfg = self.config;
+        const hidden_u32: u32 = @intCast(cfg.hidden_size);
+        const inter_u32: u32 = @intCast(cfg.intermediate_size);
+        const n_heads_u32: u32 = @intCast(cfg.n_heads);
+        const n_kv_heads_u32: u32 = @intCast(cfg.n_kv_heads);
+        const head_dim_u32: u32 = @intCast(cfg.head_dim);
+        const max_seq_u32: u32 = @intCast(gpu.max_seq);
+        const pos_u32: u32 = @intCast(pos);
+        const seq_len_u32: u32 = pos_u32 + 1;
+        const attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(cfg.head_dim)));
+        const mm_rows_u32: u32 = @intCast(cfg.num_codebooks * cfg.audio_vocab_size);
+
+        const pass = try gpu.ctx.beginCommandPass();
+        const enc = pass.encoder;
+
+        for (self.layers, 0..) |*layer, layer_idx| {
+            const norm_base = layer_idx * gpu.layer_norm_stride_bytes;
+            const qo = gpu.offsets(&layer.q_proj);
+            const ko = gpu.offsets(&layer.k_proj);
+            const vo = gpu.offsets(&layer.v_proj);
+            const oo = gpu.offsets(&layer.o_proj);
+            const go = gpu.offsets(&layer.gate_proj);
+            const uo = gpu.offsets(&layer.up_proj);
+            const do = gpu.offsets(&layer.down_proj);
+
+            // 1. Input RMSNorm
+            gpu.ctx.encodeRmsNorm(enc, gpu.hidden_buf, gpu.norms_buf, norm_base, gpu.norm_buf, hidden_u32, cfg.rms_norm_eps);
+
+            // 2. Q, K, V projections
+            try gpu.ctx.encodeMatVec(enc, layer.q_proj.bits, gpu.weights_buf, qo.w, gpu.weights_buf, qo.s, gpu.weights_buf, qo.b, gpu.norm_buf, gpu.q_buf, @intCast(layer.q_proj.rows), @intCast(layer.q_proj.cols));
+            try gpu.ctx.encodeMatVec(enc, layer.k_proj.bits, gpu.weights_buf, ko.w, gpu.weights_buf, ko.s, gpu.weights_buf, ko.b, gpu.norm_buf, gpu.k_buf, @intCast(layer.k_proj.rows), @intCast(layer.k_proj.cols));
+            try gpu.ctx.encodeMatVec(enc, layer.v_proj.bits, gpu.weights_buf, vo.w, gpu.weights_buf, vo.s, gpu.weights_buf, vo.b, gpu.norm_buf, gpu.v_buf, @intCast(layer.v_proj.rows), @intCast(layer.v_proj.cols));
+
+            // 3. Per-head Q/K RMSNorm + NEOX RoPE + f16 KV cache write
+            gpu.ctx.encodeQkNormRopeKvWrite(
+                enc,
+                gpu.q_buf,
+                gpu.k_buf,
+                gpu.v_buf,
+                gpu.norms_buf,
+                norm_base + gpu.q_norm_rel_bytes,
+                gpu.norms_buf,
+                norm_base + gpu.k_norm_rel_bytes,
+                gpu.cos_buf,
+                gpu.sin_buf,
+                gpu.kv_k_buf,
+                gpu.kv_v_buf,
+                n_heads_u32,
+                n_kv_heads_u32,
+                head_dim_u32,
+                @intCast(layer_idx),
+                max_seq_u32,
+                pos_u32,
+                cfg.rms_norm_eps,
+            );
+
+            // 4. Grouped-Query Attention (online softmax over f16 KV cache)
+            gpu.ctx.encodeGqaAttention(
+                enc,
+                gpu.q_buf,
+                gpu.kv_k_buf,
+                gpu.kv_v_buf,
+                gpu.attn_buf,
+                n_heads_u32,
+                n_kv_heads_u32,
+                head_dim_u32,
+                @intCast(layer_idx),
+                max_seq_u32,
+                seq_len_u32,
+                attn_scale,
+            );
+
+            // 5. Output projection + residual
+            try gpu.ctx.encodeMatVec(enc, layer.o_proj.bits, gpu.weights_buf, oo.w, gpu.weights_buf, oo.s, gpu.weights_buf, oo.b, gpu.attn_buf, gpu.proj_buf, @intCast(layer.o_proj.rows), @intCast(layer.o_proj.cols));
+            gpu.ctx.encodeAddResidual(enc, gpu.hidden_buf, gpu.proj_buf, hidden_u32);
+
+            // 6. Post-attention RMSNorm + SwiGLU MLP + residual
+            gpu.ctx.encodeRmsNorm(enc, gpu.hidden_buf, gpu.norms_buf, norm_base + gpu.post_ln_rel_bytes, gpu.norm_buf, hidden_u32, cfg.rms_norm_eps);
+            try gpu.ctx.encodeMatVec(enc, layer.gate_proj.bits, gpu.weights_buf, go.w, gpu.weights_buf, go.s, gpu.weights_buf, go.b, gpu.norm_buf, gpu.gate_buf, @intCast(layer.gate_proj.rows), @intCast(layer.gate_proj.cols));
+            try gpu.ctx.encodeMatVec(enc, layer.up_proj.bits, gpu.weights_buf, uo.w, gpu.weights_buf, uo.s, gpu.weights_buf, uo.b, gpu.norm_buf, gpu.up_buf, @intCast(layer.up_proj.rows), @intCast(layer.up_proj.cols));
+            gpu.ctx.encodeSwiglu(enc, gpu.gate_buf, gpu.up_buf, inter_u32);
+            try gpu.ctx.encodeMatVec(enc, layer.down_proj.bits, gpu.weights_buf, do.w, gpu.weights_buf, do.s, gpu.weights_buf, do.b, gpu.gate_buf, gpu.proj_buf, @intCast(layer.down_proj.rows), @intCast(layer.down_proj.cols));
+            gpu.ctx.encodeAddResidual(enc, gpu.hidden_buf, gpu.proj_buf, hidden_u32);
+        }
+
+        // 7. Final RMSNorm + BF16 Audio Head
+        gpu.ctx.encodeRmsNorm(enc, gpu.hidden_buf, gpu.norms_buf, gpu.final_norm_off_bytes, gpu.norm_buf, hidden_u32, cfg.rms_norm_eps);
+        gpu.ctx.encodeBf16MatVec(enc, gpu.weights_buf, gpu.mm_embed_off, gpu.norm_buf, gpu.logits_buf, mm_rows_u32, hidden_u32);
+
+        gpu.ctx.endCommandPass(pass);
     }
 
     /// Batched prefill forward pass for `batch_size <= PREFILL_CHUNK` tokens starting at `start_pos`.
@@ -2672,7 +2757,17 @@ pub const HiggsTtsV3 = struct {
         var rope = try conformer.RopeTable.init(allocator, max_seq, self.config.head_dim, self.config.rope_theta);
         defer rope.deinit(allocator);
 
-        var kv = try KvCache.init(allocator, self.config, max_seq);
+        var gpu_rt: ?MetalRuntime = null;
+        defer if (gpu_rt) |*g| g.deinit();
+        if (opts.use_gpu and (model_bits == 4 or model_bits == 8)) {
+            gpu_rt = try MetalRuntime.init(allocator, self, &rope, max_seq);
+        }
+        const gpu_ptr: ?*MetalRuntime = if (gpu_rt != null) &gpu_rt.? else null;
+
+        var kv = if (gpu_ptr) |g|
+            KvCache.initFromSlices(g.kv_k_slice, g.kv_v_slice, self.config, max_seq)
+        else
+            try KvCache.init(allocator, self.config, max_seq);
         defer kv.deinit(allocator);
 
         var scratch = try ScratchBuffers.init(allocator, self.config, max_seq);
@@ -2680,13 +2775,6 @@ pub const HiggsTtsV3 = struct {
 
         var batch_scratch = try PrefillBatchScratch.init(allocator, self.config);
         defer batch_scratch.deinit(allocator);
-
-        var gpu_rt: ?MetalRuntime = null;
-        defer if (gpu_rt) |*g| g.deinit();
-        if (opts.use_gpu and (model_bits == 4 or model_bits == 8)) {
-            gpu_rt = try MetalRuntime.init(allocator, &self.sf, self.config);
-        }
-        const gpu_ptr: ?*MetalRuntime = if (gpu_rt != null) &gpu_rt.? else null;
 
         self.pool.beginBurst();
         defer self.pool.endBurst();
@@ -2767,8 +2855,13 @@ pub const HiggsTtsV3 = struct {
         var tail_steps_left: usize = 0;
 
         for (0..max_decode_steps) |step| {
-            kernels.rmsNorm(scratch.hidden, scratch.norm_buf, self.final_norm.ptr, self.config.rms_norm_eps);
-            self.computeAudioLogits(scratch.norm_buf, scratch.logits);
+            const step_logits: []f32 = if (gpu_ptr != null and step > 0)
+                gpu_ptr.?.logits_slice
+            else blk: {
+                kernels.rmsNorm(scratch.hidden, scratch.norm_buf, self.final_norm.ptr, self.config.rms_norm_eps);
+                self.computeAudioLogits(scratch.norm_buf, scratch.logits);
+                break :blk scratch.logits;
+            };
 
             var c: [NUM_CODEBOOKS]u32 = undefined;
             for (0..NUM_CODEBOOKS) |cb| {
@@ -2777,7 +2870,7 @@ pub const HiggsTtsV3 = struct {
                     if (cb < lock_until) {
                         c[cb] = EOC_ID;
                     } else {
-                        const cb_logits = scratch.logits[cb * AUDIO_VOCAB_SIZE ..][0..AUDIO_VOCAB_SIZE];
+                        const cb_logits = step_logits[cb * AUDIO_VOCAB_SIZE ..][0..AUDIO_VOCAB_SIZE];
                         cb_logits[BOC_ID] = -std.math.inf(f32);
                         cb_logits[EOC_ID] = -std.math.inf(f32);
                         c[cb] = sampleCodebook(cb_logits, opts.temperature, opts.top_k, rng);
@@ -2785,7 +2878,7 @@ pub const HiggsTtsV3 = struct {
                 } else if (step < cb) {
                     c[cb] = BOC_ID;
                 } else {
-                    const cb_logits = scratch.logits[cb * AUDIO_VOCAB_SIZE ..][0..AUDIO_VOCAB_SIZE];
+                    const cb_logits = step_logits[cb * AUDIO_VOCAB_SIZE ..][0..AUDIO_VOCAB_SIZE];
                     cb_logits[BOC_ID] = -std.math.inf(f32);
                     if (cb > 0) cb_logits[EOC_ID] = -std.math.inf(f32);
                     c[cb] = sampleCodebook(cb_logits, opts.temperature, opts.top_k, rng);
@@ -2805,8 +2898,13 @@ pub const HiggsTtsV3 = struct {
             }
 
             if (step + 1 < max_decode_steps) {
-                self.accumulateAudioFeedback(c, scratch.hidden);
-                try self.forwardStep(total_prompt_len + step, &rope, &kv, &scratch, gpu_ptr);
+                if (gpu_ptr) |g| {
+                    self.accumulateAudioFeedback(c, g.hidden_slice);
+                    try self.forwardStepAndAudioHeadGpu(total_prompt_len + step, g);
+                } else {
+                    self.accumulateAudioFeedback(c, scratch.hidden);
+                    self.forwardStep(total_prompt_len + step, &rope, &kv, &scratch);
+                }
             }
         }
 
@@ -3308,7 +3406,7 @@ test "higgs_tts_v3: initFromDir on real Higgs Audio v3 4B 8-bit checkpoint" {
     try std.testing.expectEqual(@as(usize, 2560), model.final_norm.len);
 }
 
-test "higgs_tts_v3: MetalRuntime q_proj parity vs CPU on real 4-bit checkpoint" {
+test "higgs_tts_v3: forwardStepAndAudioHeadGpu parity vs CPU on real 4-bit checkpoint" {
     if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
 
     const model_dir = "/Users/vedmalex/work/audiobook-studio/models/higgs-tts-3-4b-4bit";
@@ -3324,29 +3422,40 @@ test "higgs_tts_v3: MetalRuntime q_proj parity vs CPU on real 4-bit checkpoint" 
     var model = try HiggsTtsV3.initFromDir(alloc, std.testing.io, model_dir, 4);
     defer model.deinit();
 
-    var gpu = try MetalRuntime.init(alloc, &model.sf, model.config);
+    const max_seq: usize = 8;
+    var rope = try conformer.RopeTable.init(alloc, max_seq, model.config.head_dim, model.config.rope_theta);
+    defer rope.deinit(alloc);
+
+    var gpu = try MetalRuntime.init(alloc, &model, &rope, max_seq);
     defer gpu.deinit();
 
-    const layer = &model.layers[0];
-    const cols = layer.q_proj.cols;
-    const rows = layer.q_proj.rows;
+    var kv_cpu = try KvCache.init(alloc, model.config, max_seq);
+    defer kv_cpu.deinit(alloc);
+    @memset(kv_cpu.k, 0);
+    @memset(kv_cpu.v, 0);
+    @memset(gpu.kv_k_slice, 0);
+    @memset(gpu.kv_v_slice, 0);
 
-    var prng = std.Random.DefaultPrng.init(0x5A17_F301);
-    const rng = prng.random();
-    for (gpu.x_slice[0..cols]) |*v| v.* = (rng.float(f32) * 2.0) - 1.0;
+    var scratch = try ScratchBuffers.init(alloc, model.config, max_seq);
+    defer scratch.deinit(alloc);
 
-    try gpu.dispatchQKV(layer);
+    // Run 2 consecutive steps (pos=0, pos=1) to verify KV cache write + multi-token GQA attention + audioHead
+    const codes0 = [NUM_CODEBOOKS]u32{ 10, 20, 30, 40, 50, 60, 70, 80 };
+    const codes1 = [NUM_CODEBOOKS]u32{ 11, 22, 33, 44, 55, 66, 77, 88 };
 
-    const cpu_q = try alloc.alloc(f32, rows);
-    defer alloc.free(cpu_q);
-    for (0..rows) |r| {
-        cpu_q[r] = layer.q_proj.dotRow(r, gpu.x_slice[0..cols]);
-    }
+    model.accumulateAudioFeedback(codes0, scratch.hidden);
+    @memcpy(gpu.hidden_slice, scratch.hidden);
+    model.forwardStep(0, &rope, &kv_cpu, &scratch);
+    try model.forwardStepAndAudioHeadGpu(0, &gpu);
 
-    var max_diff: f32 = 0.0;
-    for (0..rows) |r| {
-        const diff = @abs(gpu.q_slice[r] - cpu_q[r]);
-        if (diff > max_diff) max_diff = diff;
-    }
-    try std.testing.expect(max_diff < 1e-3);
+    model.accumulateAudioFeedback(codes1, scratch.hidden);
+    @memcpy(gpu.hidden_slice, scratch.hidden);
+    model.forwardStep(1, &rope, &kv_cpu, &scratch);
+    kernels.rmsNorm(scratch.hidden, scratch.norm_buf, model.final_norm.ptr, model.config.rms_norm_eps);
+    model.computeAudioLogits(scratch.norm_buf, scratch.logits);
+
+    try model.forwardStepAndAudioHeadGpu(1, &gpu);
+
+    const cos = cosineSim(gpu.logits_slice, scratch.logits);
+    try std.testing.expect(cos >= 0.999);
 }

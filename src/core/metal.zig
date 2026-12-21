@@ -36,6 +36,41 @@ const MatVecParams = extern struct {
     cols: u32,
 };
 
+const RmsNormParams = extern struct {
+    n: u32,
+    eps: f32,
+};
+
+const QkNormRopeKvParams = extern struct {
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    layer_idx: u32,
+    max_seq: u32,
+    pos: u32,
+    eps: f32,
+};
+
+const GqaAttnParams = extern struct {
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    layer_idx: u32,
+    max_seq: u32,
+    seq_len: u32,
+    attn_scale: f32,
+};
+
+const ElemParams = extern struct {
+    n: u32,
+};
+
+pub const CommandPass = struct {
+    pool: *anyopaque,
+    cmd_buf: *anyopaque,
+    encoder: *anyopaque,
+};
+
 /// Embedded Metal Shading Language (MSL) compute kernels for MLX affine quantized matvec
 /// (`group_size = 64`, BF16 scales and biases, little-endian packed `u32` weights).
 const msl_source: [:0]const u8 =
@@ -159,6 +194,248 @@ const msl_source: [:0]const u8 =
     \\        acc = fma(scale, sum_qx, fma(bias, sum_x, acc));
     \\    }
     \\
+    \\    float total = simd_sum(acc);
+    \\    if (lane == 0u) {
+    \\        out[row] = total;
+    \\    }
+    \\}
+    \\
+    \\struct RmsNormParams {
+    \\    uint n;
+    \\    float eps;
+    \\};
+    \\
+    \\kernel void rms_norm_f32(
+    \\    device const float* x   [[buffer(0)]],
+    \\    device const float* w   [[buffer(1)]],
+    \\    device float*       out [[buffer(2)]],
+    \\    constant RmsNormParams& params [[buffer(3)]],
+    \\    uint tid   [[thread_index_in_threadgroup]],
+    \\    uint sg_id [[simdgroup_index_in_threadgroup]],
+    \\    uint lane  [[thread_index_in_simdgroup]]
+    \\) {
+    \\    uint n = params.n;
+    \\    float sq = 0.0f;
+    \\    for (uint i = tid; i < n; i += 256u) {
+    \\        float v = x[i];
+    \\        sq = fma(v, v, sq);
+    \\    }
+    \\    float sg_sum = simd_sum(sq);
+    \\    threadgroup float sg_sums[8];
+    \\    if (lane == 0u) {
+    \\        sg_sums[sg_id] = sg_sum;
+    \\    }
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\
+    \\    threadgroup float shared_inv_rms;
+    \\    if (tid == 0u) {
+    \\        float total = 0.0f;
+    \\        for (uint s = 0u; s < 8u; ++s) total += sg_sums[s];
+    \\        shared_inv_rms = rsqrt(total / float(n) + params.eps);
+    \\    }
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\
+    \\    float inv_rms = shared_inv_rms;
+    \\    for (uint i = tid; i < n; i += 256u) {
+    \\        out[i] = x[i] * inv_rms * w[i];
+    \\    }
+    \\}
+    \\
+    \\struct QkNormRopeKvParams {
+    \\    uint n_heads;
+    \\    uint n_kv_heads;
+    \\    uint head_dim;
+    \\    uint layer_idx;
+    \\    uint max_seq;
+    \\    uint pos;
+    \\    float eps;
+    \\};
+    \\
+    \\kernel void qk_norm_rope_kv_write(
+    \\    device float*       q         [[buffer(0)]],
+    \\    device float*       k         [[buffer(1)]],
+    \\    device const float* v         [[buffer(2)]],
+    \\    device const float* q_norm    [[buffer(3)]],
+    \\    device const float* k_norm    [[buffer(4)]],
+    \\    device const float* cos_table [[buffer(5)]],
+    \\    device const float* sin_table [[buffer(6)]],
+    \\    device half*        kv_k      [[buffer(7)]],
+    \\    device half*        kv_v      [[buffer(8)]],
+    \\    constant QkNormRopeKvParams& params [[buffer(9)]],
+    \\    uint tgid  [[threadgroup_position_in_grid]],
+    \\    uint tid   [[thread_index_in_threadgroup]],
+    \\    uint sg_id [[simdgroup_index_in_threadgroup]],
+    \\    uint lane  [[thread_index_in_simdgroup]]
+    \\) {
+    \\    uint head_dim = params.head_dim;
+    \\    if (tid >= head_dim) return;
+    \\
+    \\    bool is_q = (tgid < params.n_heads);
+    \\    uint h = is_q ? tgid : (tgid - params.n_heads);
+    \\    device float* vec = is_q ? (q + h * head_dim) : (k + h * head_dim);
+    \\    device const float* nw = is_q ? q_norm : k_norm;
+    \\
+    \\    float val = vec[tid];
+    \\    float sg_sum = simd_sum(val * val);
+    \\    threadgroup float sg_sums[8];
+    \\    if (lane == 0u) {
+    \\        sg_sums[sg_id] = sg_sum;
+    \\    }
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\
+    \\    threadgroup float shared_inv_rms;
+    \\    if (tid == 0u) {
+    \\        uint n_sg = (head_dim + 31u) >> 5u;
+    \\        float total = 0.0f;
+    \\        for (uint s = 0u; s < n_sg; ++s) total += sg_sums[s];
+    \\        shared_inv_rms = rsqrt(total / float(head_dim) + params.eps);
+    \\    }
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\
+    \\    threadgroup float normed[256];
+    \\    normed[tid] = val * shared_inv_rms * nw[tid];
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\
+    \\    uint half_dim = head_dim >> 1u;
+    \\    device const float* cos_row = cos_table + params.pos * half_dim;
+    \\    device const float* sin_row = sin_table + params.pos * half_dim;
+    \\
+    \\    float out_val;
+    \\    if (tid < half_dim) {
+    \\        float x0 = normed[tid];
+    \\        float x1 = normed[tid + half_dim];
+    \\        float c = cos_row[tid];
+    \\        float s = sin_row[tid];
+    \\        out_val = x0 * c - x1 * s;
+    \\    } else {
+    \\        uint d0 = tid - half_dim;
+    \\        float x0 = normed[d0];
+    \\        float x1 = normed[tid];
+    \\        float c = cos_row[d0];
+    \\        float s = sin_row[d0];
+    \\        out_val = x0 * s + x1 * c;
+    \\    }
+    \\
+    \\    vec[tid] = out_val;
+    \\    if (!is_q) {
+    \\        uint kv_off = ((params.layer_idx * params.n_kv_heads + h) * params.max_seq + params.pos) * head_dim + tid;
+    \\        kv_k[kv_off] = half(out_val);
+    \\        kv_v[kv_off] = half(v[h * head_dim + tid]);
+    \\    }
+    \\}
+    \\
+    \\struct GqaAttnParams {
+    \\    uint n_heads;
+    \\    uint n_kv_heads;
+    \\    uint head_dim;
+    \\    uint layer_idx;
+    \\    uint max_seq;
+    \\    uint seq_len;
+    \\    float attn_scale;
+    \\};
+    \\
+    \\kernel void gqa_attention_f16kv(
+    \\    device const float* q        [[buffer(0)]],
+    \\    device const half*  kv_k     [[buffer(1)]],
+    \\    device const half*  kv_v     [[buffer(2)]],
+    \\    device float*       attn_out [[buffer(3)]],
+    \\    constant GqaAttnParams& params [[buffer(4)]],
+    \\    uint tgid  [[threadgroup_position_in_grid]],
+    \\    uint tid   [[thread_index_in_threadgroup]],
+    \\    uint sg_id [[simdgroup_index_in_threadgroup]],
+    \\    uint lane  [[thread_index_in_simdgroup]]
+    \\) {
+    \\    uint head_dim = params.head_dim;
+    \\    if (tid >= head_dim) return;
+    \\
+    \\    uint h = tgid;
+    \\    uint gqa_ratio = params.n_heads / params.n_kv_heads;
+    \\    uint kvh = h / gqa_ratio;
+    \\    uint n_sg = (head_dim + 31u) >> 5u;
+    \\
+    \\    float q_val = q[h * head_dim + tid];
+    \\    uint kv_base = (params.layer_idx * params.n_kv_heads + kvh) * params.max_seq * head_dim;
+    \\
+    \\    threadgroup float sg_sums[8];
+    \\    threadgroup float shared_score;
+    \\
+    \\    float m = -INFINITY;
+    \\    float l = 0.0f;
+    \\    float acc = 0.0f;
+    \\
+    \\    for (uint t = 0u; t < params.seq_len; ++t) {
+    \\        uint off = kv_base + t * head_dim + tid;
+    \\        float prod = q_val * float(kv_k[off]);
+    \\        float sg_sum = simd_sum(prod);
+    \\        if (lane == 0u) {
+    \\            sg_sums[sg_id] = sg_sum;
+    \\        }
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\
+    \\        if (tid == 0u) {
+    \\            float dot = 0.0f;
+    \\            for (uint s = 0u; s < n_sg; ++s) dot += sg_sums[s];
+    \\            shared_score = dot * params.attn_scale;
+    \\        }
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\
+    \\        float score = shared_score;
+    \\        float m_new = max(m, score);
+    \\        float alpha = exp(m - m_new);
+    \\        float beta = exp(score - m_new);
+    \\        l = l * alpha + beta;
+    \\        acc = fma(acc, alpha, beta * float(kv_v[off]));
+    \\        m = m_new;
+    \\    }
+    \\
+    \\    attn_out[h * head_dim + tid] = acc / l;
+    \\}
+    \\
+    \\struct ElemParams {
+    \\    uint n;
+    \\};
+    \\
+    \\kernel void add_residual_f32(
+    \\    device float*       hidden [[buffer(0)]],
+    \\    device const float* proj   [[buffer(1)]],
+    \\    constant ElemParams& params [[buffer(2)]],
+    \\    uint gid [[thread_position_in_grid]]
+    \\) {
+    \\    if (gid < params.n) {
+    \\        hidden[gid] += proj[gid];
+    \\    }
+    \\}
+    \\
+    \\kernel void swiglu_f32(
+    \\    device float*       gate [[buffer(0)]],
+    \\    device const float* up   [[buffer(1)]],
+    \\    constant ElemParams& params [[buffer(2)]],
+    \\    uint gid [[thread_position_in_grid]]
+    \\) {
+    \\    if (gid < params.n) {
+    \\        float g = gate[gid];
+    \\        gate[gid] = (g / (1.0f + exp(-g))) * up[gid];
+    \\    }
+    \\}
+    \\
+    \\kernel void bf16_matvec(
+    \\    device const ushort* weights [[buffer(0)]],
+    \\    device const float*  x       [[buffer(1)]],
+    \\    device float*        out     [[buffer(2)]],
+    \\    constant MatVecParams& params [[buffer(3)]],
+    \\    uint tgid [[threadgroup_position_in_grid]],
+    \\    uint lane [[thread_index_in_simdgroup]]
+    \\) {
+    \\    uint row = tgid;
+    \\    if (row >= params.rows) return;
+    \\
+    \\    uint cols = params.cols;
+    \\    device const ushort* row_w = weights + row * cols;
+    \\    float acc = 0.0f;
+    \\    for (uint c = lane; c < cols; c += 32u) {
+    \\        float w = as_type<float>(uint(row_w[c]) << 16u);
+    \\        acc = fma(w, x[c], acc);
+    \\    }
     \\    float total = simd_sum(acc);
     \\    if (lane == 0u) {
     \\        out[row] = total;
@@ -306,6 +583,24 @@ pub const MetalContext = if (builtin.os.tag == .macos) struct {
     library: *anyopaque,
     pipeline_4bit: *anyopaque,
     pipeline_8bit: *anyopaque,
+    pipeline_rms_norm: *anyopaque,
+    pipeline_qk_norm_rope_kv: *anyopaque,
+    pipeline_gqa_attn: *anyopaque,
+    pipeline_add_residual: *anyopaque,
+    pipeline_swiglu: *anyopaque,
+    pipeline_bf16_matvec: *anyopaque,
+
+    fn makePipeline(objc: *const ObjCRuntime, device: *anyopaque, library: *anyopaque, name: [*:0]const u8) MetalError!*anyopaque {
+        const fn_name = objc.nsString(name) orelse return MetalError.KernelFunctionNotFound;
+        const func = objc.msgSendId1(library, objc.sel_newFunctionWithName, fn_name) orelse return MetalError.KernelFunctionNotFound;
+        defer objc.release(func);
+
+        const newPipeFn: *const fn (*anyopaque, ObjCRuntime.Sel, *anyopaque, *?*anyopaque) callconv(.c) ?*anyopaque =
+            @ptrCast(@alignCast(objc.objc_msgSend));
+        var err_obj: ?*anyopaque = null;
+        return newPipeFn(device, objc.sel_newComputePipelineStateWithFunction, func, &err_obj) orelse
+            MetalError.PipelineCreationFailed;
+    }
 
     pub fn init(allocator: std.mem.Allocator) MetalError!MetalContext {
         var objc = try ObjCRuntime.load();
@@ -328,26 +623,22 @@ pub const MetalContext = if (builtin.os.tag == .macos) struct {
             return MetalError.ShaderCompilationFailed;
         errdefer objc.release(library);
 
-        const fn4_name = objc.nsString("mlx_affine4_matvec") orelse return MetalError.KernelFunctionNotFound;
-        const fn4 = objc.msgSendId1(library, objc.sel_newFunctionWithName, fn4_name) orelse return MetalError.KernelFunctionNotFound;
-        defer objc.release(fn4);
-
-        const fn8_name = objc.nsString("mlx_affine8_matvec") orelse return MetalError.KernelFunctionNotFound;
-        const fn8 = objc.msgSendId1(library, objc.sel_newFunctionWithName, fn8_name) orelse return MetalError.KernelFunctionNotFound;
-        defer objc.release(fn8);
-
-        const newPipeFn: *const fn (*anyopaque, ObjCRuntime.Sel, *anyopaque, *?*anyopaque) callconv(.c) ?*anyopaque =
-            @ptrCast(@alignCast(objc.objc_msgSend));
-
-        err_obj = null;
-        const pipeline_4bit = newPipeFn(device, objc.sel_newComputePipelineStateWithFunction, fn4, &err_obj) orelse
-            return MetalError.PipelineCreationFailed;
+        const pipeline_4bit = try makePipeline(&objc, device, library, "mlx_affine4_matvec");
         errdefer objc.release(pipeline_4bit);
-
-        err_obj = null;
-        const pipeline_8bit = newPipeFn(device, objc.sel_newComputePipelineStateWithFunction, fn8, &err_obj) orelse
-            return MetalError.PipelineCreationFailed;
+        const pipeline_8bit = try makePipeline(&objc, device, library, "mlx_affine8_matvec");
         errdefer objc.release(pipeline_8bit);
+        const pipeline_rms_norm = try makePipeline(&objc, device, library, "rms_norm_f32");
+        errdefer objc.release(pipeline_rms_norm);
+        const pipeline_qk_norm_rope_kv = try makePipeline(&objc, device, library, "qk_norm_rope_kv_write");
+        errdefer objc.release(pipeline_qk_norm_rope_kv);
+        const pipeline_gqa_attn = try makePipeline(&objc, device, library, "gqa_attention_f16kv");
+        errdefer objc.release(pipeline_gqa_attn);
+        const pipeline_add_residual = try makePipeline(&objc, device, library, "add_residual_f32");
+        errdefer objc.release(pipeline_add_residual);
+        const pipeline_swiglu = try makePipeline(&objc, device, library, "swiglu_f32");
+        errdefer objc.release(pipeline_swiglu);
+        const pipeline_bf16_matvec = try makePipeline(&objc, device, library, "bf16_matvec");
+        errdefer objc.release(pipeline_bf16_matvec);
 
         return .{
             .allocator = allocator,
@@ -357,10 +648,22 @@ pub const MetalContext = if (builtin.os.tag == .macos) struct {
             .library = library,
             .pipeline_4bit = pipeline_4bit,
             .pipeline_8bit = pipeline_8bit,
+            .pipeline_rms_norm = pipeline_rms_norm,
+            .pipeline_qk_norm_rope_kv = pipeline_qk_norm_rope_kv,
+            .pipeline_gqa_attn = pipeline_gqa_attn,
+            .pipeline_add_residual = pipeline_add_residual,
+            .pipeline_swiglu = pipeline_swiglu,
+            .pipeline_bf16_matvec = pipeline_bf16_matvec,
         };
     }
 
     pub fn deinit(self: *MetalContext) void {
+        self.objc.release(self.pipeline_bf16_matvec);
+        self.objc.release(self.pipeline_swiglu);
+        self.objc.release(self.pipeline_add_residual);
+        self.objc.release(self.pipeline_gqa_attn);
+        self.objc.release(self.pipeline_qk_norm_rope_kv);
+        self.objc.release(self.pipeline_rms_norm);
         self.objc.release(self.pipeline_8bit);
         self.objc.release(self.pipeline_4bit);
         self.objc.release(self.library);
@@ -403,6 +706,255 @@ pub const MetalContext = if (builtin.os.tag == .macos) struct {
     /// Releases a Metal buffer created by this context.
     pub fn releaseBuffer(self: *const MetalContext, buf: *anyopaque) void {
         self.objc.release(buf);
+    }
+
+    /// Begins a single-CommandBuffer compute pass (call `endCommandPass` to commit & wait).
+    pub fn beginCommandPass(self: *MetalContext) MetalError!CommandPass {
+        const pool = self.objc.autoreleasePoolPush();
+        errdefer self.objc.autoreleasePoolPop(pool);
+
+        const cmd_buf = self.objc.msgSendId(self.command_queue, self.objc.sel_commandBuffer) orelse
+            return MetalError.CommandBufferCreationFailed;
+        const encoder = self.objc.msgSendId(cmd_buf, self.objc.sel_computeCommandEncoder) orelse
+            return MetalError.CommandEncoderCreationFailed;
+
+        return .{
+            .pool = pool,
+            .cmd_buf = cmd_buf,
+            .encoder = encoder,
+        };
+    }
+
+    /// Ends encoding, commits the command buffer, waits for GPU completion, and pops the autorelease pool.
+    pub fn endCommandPass(self: *MetalContext, pass: CommandPass) void {
+        self.objc.msgSendVoid(pass.encoder, self.objc.sel_endEncoding);
+        self.objc.msgSendVoid(pass.cmd_buf, self.objc.sel_commit);
+        self.objc.msgSendVoid(pass.cmd_buf, self.objc.sel_waitUntilCompleted);
+        self.objc.autoreleasePoolPop(pass.pool);
+    }
+
+    /// Encodes `rms_norm_f32` into an active compute encoder.
+    pub fn encodeRmsNorm(
+        self: *const MetalContext,
+        encoder: *anyopaque,
+        x_buf: *anyopaque,
+        w_buf: *anyopaque,
+        w_off: usize,
+        out_buf: *anyopaque,
+        n: u32,
+        eps: f32,
+    ) void {
+        if (n == 0) return;
+        self.objc.msgSendVoidId(encoder, self.objc.sel_setComputePipelineState, self.pipeline_rms_norm);
+
+        const setBufFn: *const fn (*anyopaque, ObjCRuntime.Sel, *anyopaque, usize, usize) callconv(.c) void =
+            @ptrCast(@alignCast(self.objc.objc_msgSend));
+        setBufFn(encoder, self.objc.sel_setBufferOffsetAtIndex, x_buf, 0, 0);
+        setBufFn(encoder, self.objc.sel_setBufferOffsetAtIndex, w_buf, w_off, 1);
+        setBufFn(encoder, self.objc.sel_setBufferOffsetAtIndex, out_buf, 0, 2);
+
+        const params = RmsNormParams{ .n = n, .eps = eps };
+        const setBytesFn: *const fn (*anyopaque, ObjCRuntime.Sel, *const anyopaque, usize, usize) callconv(.c) void =
+            @ptrCast(@alignCast(self.objc.objc_msgSend));
+        setBytesFn(encoder, self.objc.sel_setBytesLengthAtIndex, &params, @sizeOf(RmsNormParams), 3);
+
+        const dispatchFn: *const fn (*anyopaque, ObjCRuntime.Sel, MTLSize, MTLSize) callconv(.c) void =
+            @ptrCast(@alignCast(self.objc.objc_msgSend));
+        dispatchFn(encoder, self.objc.sel_dispatchThreadgroups, .{ .width = 1, .height = 1, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+    }
+
+    /// Encodes `qk_norm_rope_kv_write` into an active compute encoder.
+    pub fn encodeQkNormRopeKvWrite(
+        self: *const MetalContext,
+        encoder: *anyopaque,
+        q_buf: *anyopaque,
+        k_buf: *anyopaque,
+        v_buf: *anyopaque,
+        q_norm_buf: *anyopaque,
+        q_norm_off: usize,
+        k_norm_buf: *anyopaque,
+        k_norm_off: usize,
+        cos_buf: *anyopaque,
+        sin_buf: *anyopaque,
+        kv_k_buf: *anyopaque,
+        kv_v_buf: *anyopaque,
+        n_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        layer_idx: u32,
+        max_seq: u32,
+        pos: u32,
+        eps: f32,
+    ) void {
+        self.objc.msgSendVoidId(encoder, self.objc.sel_setComputePipelineState, self.pipeline_qk_norm_rope_kv);
+
+        const setBufFn: *const fn (*anyopaque, ObjCRuntime.Sel, *anyopaque, usize, usize) callconv(.c) void =
+            @ptrCast(@alignCast(self.objc.objc_msgSend));
+        setBufFn(encoder, self.objc.sel_setBufferOffsetAtIndex, q_buf, 0, 0);
+        setBufFn(encoder, self.objc.sel_setBufferOffsetAtIndex, k_buf, 0, 1);
+        setBufFn(encoder, self.objc.sel_setBufferOffsetAtIndex, v_buf, 0, 2);
+        setBufFn(encoder, self.objc.sel_setBufferOffsetAtIndex, q_norm_buf, q_norm_off, 3);
+        setBufFn(encoder, self.objc.sel_setBufferOffsetAtIndex, k_norm_buf, k_norm_off, 4);
+        setBufFn(encoder, self.objc.sel_setBufferOffsetAtIndex, cos_buf, 0, 5);
+        setBufFn(encoder, self.objc.sel_setBufferOffsetAtIndex, sin_buf, 0, 6);
+        setBufFn(encoder, self.objc.sel_setBufferOffsetAtIndex, kv_k_buf, 0, 7);
+        setBufFn(encoder, self.objc.sel_setBufferOffsetAtIndex, kv_v_buf, 0, 8);
+
+        const params = QkNormRopeKvParams{
+            .n_heads = n_heads,
+            .n_kv_heads = n_kv_heads,
+            .head_dim = head_dim,
+            .layer_idx = layer_idx,
+            .max_seq = max_seq,
+            .pos = pos,
+            .eps = eps,
+        };
+        const setBytesFn: *const fn (*anyopaque, ObjCRuntime.Sel, *const anyopaque, usize, usize) callconv(.c) void =
+            @ptrCast(@alignCast(self.objc.objc_msgSend));
+        setBytesFn(encoder, self.objc.sel_setBytesLengthAtIndex, &params, @sizeOf(QkNormRopeKvParams), 9);
+
+        const dispatchFn: *const fn (*anyopaque, ObjCRuntime.Sel, MTLSize, MTLSize) callconv(.c) void =
+            @ptrCast(@alignCast(self.objc.objc_msgSend));
+        dispatchFn(
+            encoder,
+            self.objc.sel_dispatchThreadgroups,
+            .{ .width = n_heads + n_kv_heads, .height = 1, .depth = 1 },
+            .{ .width = head_dim, .height = 1, .depth = 1 },
+        );
+    }
+
+    /// Encodes `gqa_attention_f16kv` into an active compute encoder.
+    pub fn encodeGqaAttention(
+        self: *const MetalContext,
+        encoder: *anyopaque,
+        q_buf: *anyopaque,
+        kv_k_buf: *anyopaque,
+        kv_v_buf: *anyopaque,
+        attn_out_buf: *anyopaque,
+        n_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        layer_idx: u32,
+        max_seq: u32,
+        seq_len: u32,
+        attn_scale: f32,
+    ) void {
+        self.objc.msgSendVoidId(encoder, self.objc.sel_setComputePipelineState, self.pipeline_gqa_attn);
+
+        const setBufFn: *const fn (*anyopaque, ObjCRuntime.Sel, *anyopaque, usize, usize) callconv(.c) void =
+            @ptrCast(@alignCast(self.objc.objc_msgSend));
+        setBufFn(encoder, self.objc.sel_setBufferOffsetAtIndex, q_buf, 0, 0);
+        setBufFn(encoder, self.objc.sel_setBufferOffsetAtIndex, kv_k_buf, 0, 1);
+        setBufFn(encoder, self.objc.sel_setBufferOffsetAtIndex, kv_v_buf, 0, 2);
+        setBufFn(encoder, self.objc.sel_setBufferOffsetAtIndex, attn_out_buf, 0, 3);
+
+        const params = GqaAttnParams{
+            .n_heads = n_heads,
+            .n_kv_heads = n_kv_heads,
+            .head_dim = head_dim,
+            .layer_idx = layer_idx,
+            .max_seq = max_seq,
+            .seq_len = seq_len,
+            .attn_scale = attn_scale,
+        };
+        const setBytesFn: *const fn (*anyopaque, ObjCRuntime.Sel, *const anyopaque, usize, usize) callconv(.c) void =
+            @ptrCast(@alignCast(self.objc.objc_msgSend));
+        setBytesFn(encoder, self.objc.sel_setBytesLengthAtIndex, &params, @sizeOf(GqaAttnParams), 4);
+
+        const dispatchFn: *const fn (*anyopaque, ObjCRuntime.Sel, MTLSize, MTLSize) callconv(.c) void =
+            @ptrCast(@alignCast(self.objc.objc_msgSend));
+        dispatchFn(
+            encoder,
+            self.objc.sel_dispatchThreadgroups,
+            .{ .width = n_heads, .height = 1, .depth = 1 },
+            .{ .width = head_dim, .height = 1, .depth = 1 },
+        );
+    }
+
+    /// Encodes `add_residual_f32` (`hidden[i] += proj[i]`) into an active compute encoder.
+    pub fn encodeAddResidual(
+        self: *const MetalContext,
+        encoder: *anyopaque,
+        hidden_buf: *anyopaque,
+        proj_buf: *anyopaque,
+        n: u32,
+    ) void {
+        if (n == 0) return;
+        self.objc.msgSendVoidId(encoder, self.objc.sel_setComputePipelineState, self.pipeline_add_residual);
+
+        const setBufFn: *const fn (*anyopaque, ObjCRuntime.Sel, *anyopaque, usize, usize) callconv(.c) void =
+            @ptrCast(@alignCast(self.objc.objc_msgSend));
+        setBufFn(encoder, self.objc.sel_setBufferOffsetAtIndex, hidden_buf, 0, 0);
+        setBufFn(encoder, self.objc.sel_setBufferOffsetAtIndex, proj_buf, 0, 1);
+
+        const params = ElemParams{ .n = n };
+        const setBytesFn: *const fn (*anyopaque, ObjCRuntime.Sel, *const anyopaque, usize, usize) callconv(.c) void =
+            @ptrCast(@alignCast(self.objc.objc_msgSend));
+        setBytesFn(encoder, self.objc.sel_setBytesLengthAtIndex, &params, @sizeOf(ElemParams), 2);
+
+        const dispatchFn: *const fn (*anyopaque, ObjCRuntime.Sel, MTLSize, MTLSize) callconv(.c) void =
+            @ptrCast(@alignCast(self.objc.objc_msgSend));
+        const tg_size: usize = 256;
+        const n_tg: usize = (@as(usize, n) + tg_size - 1) / tg_size;
+        dispatchFn(encoder, self.objc.sel_dispatchThreadgroups, .{ .width = n_tg, .height = 1, .depth = 1 }, .{ .width = tg_size, .height = 1, .depth = 1 });
+    }
+
+    /// Encodes `swiglu_f32` (`gate[i] = silu(gate[i]) * up[i]`) into an active compute encoder.
+    pub fn encodeSwiglu(
+        self: *const MetalContext,
+        encoder: *anyopaque,
+        gate_buf: *anyopaque,
+        up_buf: *anyopaque,
+        n: u32,
+    ) void {
+        if (n == 0) return;
+        self.objc.msgSendVoidId(encoder, self.objc.sel_setComputePipelineState, self.pipeline_swiglu);
+
+        const setBufFn: *const fn (*anyopaque, ObjCRuntime.Sel, *anyopaque, usize, usize) callconv(.c) void =
+            @ptrCast(@alignCast(self.objc.objc_msgSend));
+        setBufFn(encoder, self.objc.sel_setBufferOffsetAtIndex, gate_buf, 0, 0);
+        setBufFn(encoder, self.objc.sel_setBufferOffsetAtIndex, up_buf, 0, 1);
+
+        const params = ElemParams{ .n = n };
+        const setBytesFn: *const fn (*anyopaque, ObjCRuntime.Sel, *const anyopaque, usize, usize) callconv(.c) void =
+            @ptrCast(@alignCast(self.objc.objc_msgSend));
+        setBytesFn(encoder, self.objc.sel_setBytesLengthAtIndex, &params, @sizeOf(ElemParams), 2);
+
+        const dispatchFn: *const fn (*anyopaque, ObjCRuntime.Sel, MTLSize, MTLSize) callconv(.c) void =
+            @ptrCast(@alignCast(self.objc.objc_msgSend));
+        const tg_size: usize = 256;
+        const n_tg: usize = (@as(usize, n) + tg_size - 1) / tg_size;
+        dispatchFn(encoder, self.objc.sel_dispatchThreadgroups, .{ .width = n_tg, .height = 1, .depth = 1 }, .{ .width = tg_size, .height = 1, .depth = 1 });
+    }
+
+    /// Encodes `bf16_matvec` into an active compute encoder.
+    pub fn encodeBf16MatVec(
+        self: *const MetalContext,
+        encoder: *anyopaque,
+        w_buf: *anyopaque,
+        w_off: usize,
+        x_buf: *anyopaque,
+        out_buf: *anyopaque,
+        rows: u32,
+        cols: u32,
+    ) void {
+        if (rows == 0 or cols == 0) return;
+        self.objc.msgSendVoidId(encoder, self.objc.sel_setComputePipelineState, self.pipeline_bf16_matvec);
+
+        const setBufFn: *const fn (*anyopaque, ObjCRuntime.Sel, *anyopaque, usize, usize) callconv(.c) void =
+            @ptrCast(@alignCast(self.objc.objc_msgSend));
+        setBufFn(encoder, self.objc.sel_setBufferOffsetAtIndex, w_buf, w_off, 0);
+        setBufFn(encoder, self.objc.sel_setBufferOffsetAtIndex, x_buf, 0, 1);
+        setBufFn(encoder, self.objc.sel_setBufferOffsetAtIndex, out_buf, 0, 2);
+
+        const params = MatVecParams{ .rows = rows, .cols = cols };
+        const setBytesFn: *const fn (*anyopaque, ObjCRuntime.Sel, *const anyopaque, usize, usize) callconv(.c) void =
+            @ptrCast(@alignCast(self.objc.objc_msgSend));
+        setBytesFn(encoder, self.objc.sel_setBytesLengthAtIndex, &params, @sizeOf(MatVecParams), 3);
+
+        const dispatchFn: *const fn (*anyopaque, ObjCRuntime.Sel, MTLSize, MTLSize) callconv(.c) void =
+            @ptrCast(@alignCast(self.objc.objc_msgSend));
+        dispatchFn(encoder, self.objc.sel_dispatchThreadgroups, .{ .width = rows, .height = 1, .depth = 1 }, .{ .width = 32, .height = 1, .depth = 1 });
     }
 
     /// Encodes a single `mlx_affine{4,8}_matvec` dispatch into an active `MTLComputeCommandEncoder`.
@@ -585,6 +1137,28 @@ pub const MetalContext = if (builtin.os.tag == .macos) struct {
     }
 
     pub fn releaseBuffer(_: *const MetalContext, _: *anyopaque) void {}
+
+    pub fn beginCommandPass(_: *MetalContext) MetalError!CommandPass {
+        return MetalError.MetalUnavailable;
+    }
+
+    pub fn endCommandPass(_: *MetalContext, _: CommandPass) void {}
+
+    pub fn encodeMatVec(_: *const MetalContext, _: *anyopaque, _: u8, _: *anyopaque, _: usize, _: *anyopaque, _: usize, _: *anyopaque, _: usize, _: *anyopaque, _: *anyopaque, _: u32, _: u32) MetalError!void {
+        return MetalError.MetalUnavailable;
+    }
+
+    pub fn encodeRmsNorm(_: *const MetalContext, _: *anyopaque, _: *anyopaque, _: *anyopaque, _: usize, _: *anyopaque, _: u32, _: f32) void {}
+
+    pub fn encodeQkNormRopeKvWrite(_: *const MetalContext, _: *anyopaque, _: *anyopaque, _: *anyopaque, _: *anyopaque, _: *anyopaque, _: usize, _: *anyopaque, _: usize, _: *anyopaque, _: *anyopaque, _: *anyopaque, _: *anyopaque, _: u32, _: u32, _: u32, _: u32, _: u32, _: u32, _: f32) void {}
+
+    pub fn encodeGqaAttention(_: *const MetalContext, _: *anyopaque, _: *anyopaque, _: *anyopaque, _: *anyopaque, _: *anyopaque, _: u32, _: u32, _: u32, _: u32, _: u32, _: u32, _: f32) void {}
+
+    pub fn encodeAddResidual(_: *const MetalContext, _: *anyopaque, _: *anyopaque, _: *anyopaque, _: u32) void {}
+
+    pub fn encodeSwiglu(_: *const MetalContext, _: *anyopaque, _: *anyopaque, _: *anyopaque, _: u32) void {}
+
+    pub fn encodeBf16MatVec(_: *const MetalContext, _: *anyopaque, _: *anyopaque, _: usize, _: *anyopaque, _: *anyopaque, _: u32, _: u32) void {}
 
     pub fn dispatchMatVec(
         _: *MetalContext,
