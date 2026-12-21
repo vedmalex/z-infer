@@ -46,16 +46,19 @@ pub const SynthesizeResult = struct {
     }
 };
 
-/// Zero-copy MLX affine 8-bit quantized linear layer.
+/// Zero-copy MLX affine 4-bit / 8-bit quantized linear layer.
 /// Stores pointers directly into the mmap'd safetensors buffer.
-/// Weight packing: 4 little-endian u8 values per u32.
+/// Weight packing:
+///   - `bits == 8`: 4 little-endian u8 values per u32.
+///   - `bits == 4`: 8 little-endian 4-bit nibbles per u32.
 /// Per-group dequantization: `w = @as(f32, @floatFromInt(q)) * scale + bias`.
-pub const MlxAffine8Linear = struct {
+pub const MlxAffineLinear = struct {
     weight_u32: [*]align(1) const u32,
     scales_bf16: [*]align(1) const u16,
     biases_bf16: [*]align(1) const u16,
     rows: usize,
     cols: usize,
+    bits: u8 = 8,
     group_size: usize = DEFAULT_GROUP_SIZE,
 
     pub fn initFromSafetensors(
@@ -64,7 +67,7 @@ pub const MlxAffine8Linear = struct {
         expected_rows: usize,
         expected_cols: usize,
         group_size: usize,
-    ) !MlxAffine8Linear {
+    ) !MlxAffineLinear {
         std.debug.assert(expected_cols % 4 == 0);
         std.debug.assert(expected_cols % group_size == 0);
 
@@ -73,10 +76,18 @@ pub const MlxAffine8Linear = struct {
         const w_name = try std.fmt.bufPrint(&name_buf, "{s}.weight", .{base_name});
         const w_info = try sf.requireTensor(w_name);
         if (w_info.dtype != .u32) return error.UnexpectedTensorDtype;
-        if (w_info.n_dims != 2 or w_info.dims[0] != expected_rows or w_info.dims[1] != expected_cols / 4) {
+        if (w_info.n_dims != 2 or w_info.dims[0] != expected_rows) {
             return error.UnexpectedTensorShape;
         }
-        if (w_info.data.len < expected_rows * (expected_cols / 4) * @sizeOf(u32)) {
+        const packed_cols = w_info.dims[1];
+        const bits: u8 = if (expected_cols % 8 == 0 and packed_cols == expected_cols / 8)
+            4
+        else if (expected_cols % 4 == 0 and packed_cols == expected_cols / 4)
+            8
+        else
+            return error.UnexpectedTensorShape;
+
+        if (w_info.data.len < expected_rows * packed_cols * @sizeOf(u32)) {
             return error.TruncatedTensorData;
         }
 
@@ -108,93 +119,202 @@ pub const MlxAffine8Linear = struct {
             .biases_bf16 = @ptrCast(b_info.data.ptr),
             .rows = expected_rows,
             .cols = expected_cols,
+            .bits = bits,
             .group_size = group_size,
         };
     }
 
+    inline fn unpack8x4(p: u32) @Vector(8, f32) {
+        return .{
+            @floatFromInt(p & 0xF),
+            @floatFromInt((p >> 4) & 0xF),
+            @floatFromInt((p >> 8) & 0xF),
+            @floatFromInt((p >> 12) & 0xF),
+            @floatFromInt((p >> 16) & 0xF),
+            @floatFromInt((p >> 20) & 0xF),
+            @floatFromInt((p >> 24) & 0xF),
+            @floatFromInt((p >> 28) & 0xF),
+        };
+    }
+
+    inline fn unpack8x8(p0: u32, p1: u32) @Vector(8, f32) {
+        return .{
+            @floatFromInt(@as(u8, @truncate(p0))),
+            @floatFromInt(@as(u8, @truncate(p0 >> 8))),
+            @floatFromInt(@as(u8, @truncate(p0 >> 16))),
+            @floatFromInt(@as(u8, @truncate(p0 >> 24))),
+            @floatFromInt(@as(u8, @truncate(p1))),
+            @floatFromInt(@as(u8, @truncate(p1 >> 8))),
+            @floatFromInt(@as(u8, @truncate(p1 >> 16))),
+            @floatFromInt(@as(u8, @truncate(p1 >> 24))),
+        };
+    }
+
     /// On-the-fly SIMD `@Vector(8, f32)` dequantize + dot product for a single row.
-    pub inline fn dotRow(self: *const MlxAffine8Linear, row: usize, x: []const f32) f32 {
+    pub inline fn dotRow(self: *const MlxAffineLinear, row: usize, x: []const f32) f32 {
         std.debug.assert(row < self.rows);
         std.debug.assert(x.len >= self.cols);
 
         const V8 = @Vector(8, f32);
-        const packed_stride = self.cols / 4;
         const n_groups = self.cols / self.group_size;
-
-        const w_row = self.weight_u32 + row * packed_stride;
         const s_row = self.scales_bf16 + row * n_groups;
         const b_row = self.biases_bf16 + row * n_groups;
 
         var acc0: V8 = @splat(0.0);
         var acc1: V8 = @splat(0.0);
 
-        for (0..n_groups) |g| {
-            const scale = safetensors.bf16ToF32(s_row[g]);
-            const bias = safetensors.bf16ToF32(b_row[g]);
-            const scale_v: V8 = @splat(scale);
-            const bias_v: V8 = @splat(bias);
+        if (self.bits == 4) {
+            const packed_stride = self.cols / 8;
+            const w_row = self.weight_u32 + row * packed_stride;
 
-            const g_start = g * self.group_size;
-            const g_end = g_start + self.group_size;
+            for (0..n_groups) |g| {
+                const scale_v: V8 = @splat(safetensors.bf16ToF32(s_row[g]));
+                const bias_v: V8 = @splat(safetensors.bf16ToF32(b_row[g]));
+                const g_start = g * self.group_size;
+                const g_end = g_start + self.group_size;
 
-            var i = g_start;
-            while (i + 16 <= g_end) : (i += 16) {
-                const p0 = w_row[i / 4];
-                const p1 = w_row[i / 4 + 1];
-                const q0: V8 = .{
-                    @floatFromInt(@as(u8, @truncate(p0))),
-                    @floatFromInt(@as(u8, @truncate(p0 >> 8))),
-                    @floatFromInt(@as(u8, @truncate(p0 >> 16))),
-                    @floatFromInt(@as(u8, @truncate(p0 >> 24))),
-                    @floatFromInt(@as(u8, @truncate(p1))),
-                    @floatFromInt(@as(u8, @truncate(p1 >> 8))),
-                    @floatFromInt(@as(u8, @truncate(p1 >> 16))),
-                    @floatFromInt(@as(u8, @truncate(p1 >> 24))),
-                };
-                const w0 = @mulAdd(V8, q0, scale_v, bias_v);
-                const x0: V8 = x[i..][0..8].*;
-                acc0 = @mulAdd(V8, w0, x0, acc0);
+                var i = g_start;
+                while (i + 16 <= g_end) : (i += 16) {
+                    const w0 = @mulAdd(V8, unpack8x4(w_row[i / 8]), scale_v, bias_v);
+                    const x0: V8 = x[i..][0..8].*;
+                    acc0 = @mulAdd(V8, w0, x0, acc0);
 
-                const p2 = w_row[i / 4 + 2];
-                const p3 = w_row[i / 4 + 3];
-                const q1: V8 = .{
-                    @floatFromInt(@as(u8, @truncate(p2))),
-                    @floatFromInt(@as(u8, @truncate(p2 >> 8))),
-                    @floatFromInt(@as(u8, @truncate(p2 >> 16))),
-                    @floatFromInt(@as(u8, @truncate(p2 >> 24))),
-                    @floatFromInt(@as(u8, @truncate(p3))),
-                    @floatFromInt(@as(u8, @truncate(p3 >> 8))),
-                    @floatFromInt(@as(u8, @truncate(p3 >> 16))),
-                    @floatFromInt(@as(u8, @truncate(p3 >> 24))),
-                };
-                const w1 = @mulAdd(V8, q1, scale_v, bias_v);
-                const x1: V8 = x[i + 8 ..][0..8].*;
-                acc1 = @mulAdd(V8, w1, x1, acc1);
+                    const w1 = @mulAdd(V8, unpack8x4(w_row[i / 8 + 1]), scale_v, bias_v);
+                    const x1: V8 = x[i + 8 ..][0..8].*;
+                    acc1 = @mulAdd(V8, w1, x1, acc1);
+                }
+                while (i + 8 <= g_end) : (i += 8) {
+                    const w0 = @mulAdd(V8, unpack8x4(w_row[i / 8]), scale_v, bias_v);
+                    const x0: V8 = x[i..][0..8].*;
+                    acc0 = @mulAdd(V8, w0, x0, acc0);
+                }
             }
-            while (i + 8 <= g_end) : (i += 8) {
-                const p0 = w_row[i / 4];
-                const p1 = w_row[i / 4 + 1];
-                const q0: V8 = .{
-                    @floatFromInt(@as(u8, @truncate(p0))),
-                    @floatFromInt(@as(u8, @truncate(p0 >> 8))),
-                    @floatFromInt(@as(u8, @truncate(p0 >> 16))),
-                    @floatFromInt(@as(u8, @truncate(p0 >> 24))),
-                    @floatFromInt(@as(u8, @truncate(p1))),
-                    @floatFromInt(@as(u8, @truncate(p1 >> 8))),
-                    @floatFromInt(@as(u8, @truncate(p1 >> 16))),
-                    @floatFromInt(@as(u8, @truncate(p1 >> 24))),
-                };
-                const w0 = @mulAdd(V8, q0, scale_v, bias_v);
-                const x0: V8 = x[i..][0..8].*;
-                acc0 = @mulAdd(V8, w0, x0, acc0);
+        } else {
+            const packed_stride = self.cols / 4;
+            const w_row = self.weight_u32 + row * packed_stride;
+
+            for (0..n_groups) |g| {
+                const scale_v: V8 = @splat(safetensors.bf16ToF32(s_row[g]));
+                const bias_v: V8 = @splat(safetensors.bf16ToF32(b_row[g]));
+                const g_start = g * self.group_size;
+                const g_end = g_start + self.group_size;
+
+                var i = g_start;
+                while (i + 16 <= g_end) : (i += 16) {
+                    const w0 = @mulAdd(V8, unpack8x8(w_row[i / 4], w_row[i / 4 + 1]), scale_v, bias_v);
+                    const x0: V8 = x[i..][0..8].*;
+                    acc0 = @mulAdd(V8, w0, x0, acc0);
+
+                    const w1 = @mulAdd(V8, unpack8x8(w_row[i / 4 + 2], w_row[i / 4 + 3]), scale_v, bias_v);
+                    const x1: V8 = x[i + 8 ..][0..8].*;
+                    acc1 = @mulAdd(V8, w1, x1, acc1);
+                }
+                while (i + 8 <= g_end) : (i += 8) {
+                    const w0 = @mulAdd(V8, unpack8x8(w_row[i / 4], w_row[i / 4 + 1]), scale_v, bias_v);
+                    const x0: V8 = x[i..][0..8].*;
+                    acc0 = @mulAdd(V8, w0, x0, acc0);
+                }
             }
         }
 
         return @reduce(.Add, acc0 + acc1);
     }
 
+    /// 4-row SIMD unrolled dequantize + dot product: reads `x` once per 4 weight rows.
+    pub inline fn dot4Rows(self: *const MlxAffineLinear, row0: usize, x: []const f32, out4: *[4]f32) void {
+        std.debug.assert(row0 + 4 <= self.rows);
+        std.debug.assert(x.len >= self.cols);
+
+        const V8 = @Vector(8, f32);
+        const n_groups = self.cols / self.group_size;
+
+        const s0 = self.scales_bf16 + row0 * n_groups;
+        const s1 = self.scales_bf16 + (row0 + 1) * n_groups;
+        const s2 = self.scales_bf16 + (row0 + 2) * n_groups;
+        const s3 = self.scales_bf16 + (row0 + 3) * n_groups;
+
+        const b0 = self.biases_bf16 + row0 * n_groups;
+        const b1 = self.biases_bf16 + (row0 + 1) * n_groups;
+        const b2 = self.biases_bf16 + (row0 + 2) * n_groups;
+        const b3 = self.biases_bf16 + (row0 + 3) * n_groups;
+
+        var acc0: V8 = @splat(0.0);
+        var acc1: V8 = @splat(0.0);
+        var acc2: V8 = @splat(0.0);
+        var acc3: V8 = @splat(0.0);
+
+        if (self.bits == 4) {
+            const packed_stride = self.cols / 8;
+            const w0 = self.weight_u32 + row0 * packed_stride;
+            const w1 = self.weight_u32 + (row0 + 1) * packed_stride;
+            const w2 = self.weight_u32 + (row0 + 2) * packed_stride;
+            const w3 = self.weight_u32 + (row0 + 3) * packed_stride;
+
+            for (0..n_groups) |g| {
+                const sv0: V8 = @splat(safetensors.bf16ToF32(s0[g]));
+                const sv1: V8 = @splat(safetensors.bf16ToF32(s1[g]));
+                const sv2: V8 = @splat(safetensors.bf16ToF32(s2[g]));
+                const sv3: V8 = @splat(safetensors.bf16ToF32(s3[g]));
+
+                const bv0: V8 = @splat(safetensors.bf16ToF32(b0[g]));
+                const bv1: V8 = @splat(safetensors.bf16ToF32(b1[g]));
+                const bv2: V8 = @splat(safetensors.bf16ToF32(b2[g]));
+                const bv3: V8 = @splat(safetensors.bf16ToF32(b3[g]));
+
+                const g_start = g * self.group_size;
+                const g_end = g_start + self.group_size;
+
+                var i = g_start;
+                while (i + 8 <= g_end) : (i += 8) {
+                    const xv: V8 = x[i..][0..8].*;
+                    const wi = i / 8;
+                    acc0 = @mulAdd(V8, @mulAdd(V8, unpack8x4(w0[wi]), sv0, bv0), xv, acc0);
+                    acc1 = @mulAdd(V8, @mulAdd(V8, unpack8x4(w1[wi]), sv1, bv1), xv, acc1);
+                    acc2 = @mulAdd(V8, @mulAdd(V8, unpack8x4(w2[wi]), sv2, bv2), xv, acc2);
+                    acc3 = @mulAdd(V8, @mulAdd(V8, unpack8x4(w3[wi]), sv3, bv3), xv, acc3);
+                }
+            }
+        } else {
+            const packed_stride = self.cols / 4;
+            const w0 = self.weight_u32 + row0 * packed_stride;
+            const w1 = self.weight_u32 + (row0 + 1) * packed_stride;
+            const w2 = self.weight_u32 + (row0 + 2) * packed_stride;
+            const w3 = self.weight_u32 + (row0 + 3) * packed_stride;
+
+            for (0..n_groups) |g| {
+                const sv0: V8 = @splat(safetensors.bf16ToF32(s0[g]));
+                const sv1: V8 = @splat(safetensors.bf16ToF32(s1[g]));
+                const sv2: V8 = @splat(safetensors.bf16ToF32(s2[g]));
+                const sv3: V8 = @splat(safetensors.bf16ToF32(s3[g]));
+
+                const bv0: V8 = @splat(safetensors.bf16ToF32(b0[g]));
+                const bv1: V8 = @splat(safetensors.bf16ToF32(b1[g]));
+                const bv2: V8 = @splat(safetensors.bf16ToF32(b2[g]));
+                const bv3: V8 = @splat(safetensors.bf16ToF32(b3[g]));
+
+                const g_start = g * self.group_size;
+                const g_end = g_start + self.group_size;
+
+                var i = g_start;
+                while (i + 8 <= g_end) : (i += 8) {
+                    const xv: V8 = x[i..][0..8].*;
+                    const wi = i / 4;
+                    acc0 = @mulAdd(V8, @mulAdd(V8, unpack8x8(w0[wi], w0[wi + 1]), sv0, bv0), xv, acc0);
+                    acc1 = @mulAdd(V8, @mulAdd(V8, unpack8x8(w1[wi], w1[wi + 1]), sv1, bv1), xv, acc1);
+                    acc2 = @mulAdd(V8, @mulAdd(V8, unpack8x8(w2[wi], w2[wi + 1]), sv2, bv2), xv, acc2);
+                    acc3 = @mulAdd(V8, @mulAdd(V8, unpack8x8(w3[wi], w3[wi + 1]), sv3, bv3), xv, acc3);
+                }
+            }
+        }
+
+        out4[0] = @reduce(.Add, acc0);
+        out4[1] = @reduce(.Add, acc1);
+        out4[2] = @reduce(.Add, acc2);
+        out4[3] = @reduce(.Add, acc3);
+    }
+
     const MatVecCtx = struct {
-        linear: *const MlxAffine8Linear,
+        linear: *const MlxAffineLinear,
         x: []const f32,
         out: []f32,
         next_row: std.atomic.Value(usize),
@@ -209,7 +329,11 @@ pub const MlxAffine8Linear = struct {
             const start = ctx.next_row.fetchAdd(TILE_ROWS, .monotonic);
             if (start >= rows) break;
             const end = @min(start + TILE_ROWS, rows);
-            for (start..end) |r| {
+            var r = start;
+            while (r + 4 <= end) : (r += 4) {
+                ctx.linear.dot4Rows(r, ctx.x, ctx.out[r..][0..4]);
+            }
+            while (r < end) : (r += 1) {
                 ctx.out[r] = ctx.linear.dotRow(r, ctx.x);
             }
         }
@@ -218,7 +342,7 @@ pub const MlxAffine8Linear = struct {
     /// Parallel matrix-vector multiply with dynamic 32-row tile stealing.
     /// Zero allocations, zero full-matrix dequantization.
     pub fn matVecParallel(
-        self: *const MlxAffine8Linear,
+        self: *const MlxAffineLinear,
         pool: *kernels.ThreadPool,
         x: []const f32,
         out: []f32,
@@ -236,35 +360,54 @@ pub const MlxAffine8Linear = struct {
     }
 
     /// Dequantizes a single embedding row into `out[0..self.cols]`.
-    pub fn lookupRow(self: *const MlxAffine8Linear, token_id: usize, out: []f32) void {
+    pub fn lookupRow(self: *const MlxAffineLinear, token_id: usize, out: []f32) void {
         std.debug.assert(token_id < self.rows);
         std.debug.assert(out.len >= self.cols);
 
-        const packed_stride = self.cols / 4;
         const n_groups = self.cols / self.group_size;
-        safetensors.dequantMlxAffine8BitRow(
-            out[0..self.cols],
-            self.weight_u32 + token_id * packed_stride,
-            self.scales_bf16 + token_id * n_groups,
-            self.biases_bf16 + token_id * n_groups,
-            self.cols,
-            self.group_size,
-        );
+        if (self.bits == 4) {
+            const V8 = @Vector(8, f32);
+            const packed_stride = self.cols / 8;
+            const w_row = self.weight_u32 + token_id * packed_stride;
+            const s_row = self.scales_bf16 + token_id * n_groups;
+            const b_row = self.biases_bf16 + token_id * n_groups;
+
+            for (0..n_groups) |g| {
+                const scale_v: V8 = @splat(safetensors.bf16ToF32(s_row[g]));
+                const bias_v: V8 = @splat(safetensors.bf16ToF32(b_row[g]));
+                const g_start = g * self.group_size;
+                const g_end = g_start + self.group_size;
+                var i = g_start;
+                while (i + 8 <= g_end) : (i += 8) {
+                    out[i..][0..8].* = @mulAdd(V8, unpack8x4(w_row[i / 8]), scale_v, bias_v);
+                }
+            }
+        } else {
+            const packed_stride = self.cols / 4;
+            safetensors.dequantMlxAffine8BitRow(
+                out[0..self.cols],
+                self.weight_u32 + token_id * packed_stride,
+                self.scales_bf16 + token_id * n_groups,
+                self.biases_bf16 + token_id * n_groups,
+                self.cols,
+                self.group_size,
+            );
+        }
     }
 };
 
 const TransformerLayer = struct {
     input_layernorm: []f32, // [2560]
-    q_proj: MlxAffine8Linear, // [4096, 2560]
-    k_proj: MlxAffine8Linear, // [1024, 2560]
-    v_proj: MlxAffine8Linear, // [1024, 2560]
-    o_proj: MlxAffine8Linear, // [2560, 4096]
+    q_proj: MlxAffineLinear, // [4096, 2560]
+    k_proj: MlxAffineLinear, // [1024, 2560]
+    v_proj: MlxAffineLinear, // [1024, 2560]
+    o_proj: MlxAffineLinear, // [2560, 4096]
     q_norm: []f32, // [128]
     k_norm: []f32, // [128]
     post_attention_layernorm: []f32, // [2560]
-    gate_proj: MlxAffine8Linear, // [9728, 2560]
-    up_proj: MlxAffine8Linear, // [9728, 2560]
-    down_proj: MlxAffine8Linear, // [2560, 9728]
+    gate_proj: MlxAffineLinear, // [9728, 2560]
+    up_proj: MlxAffineLinear, // [9728, 2560]
+    down_proj: MlxAffineLinear, // [2560, 9728]
 
     fn loadTensorF32(
         sf: *const safetensors.SafetensorsFile,
@@ -306,25 +449,25 @@ const TransformerLayer = struct {
         errdefer allocator.free(post_attention_layernorm);
 
         const q_proj_name = try std.fmt.bufPrint(&name_buf, "backbone.layers.{d}.self_attn.q_proj", .{layer_idx});
-        const q_proj = try MlxAffine8Linear.initFromSafetensors(sf, q_proj_name, q_dim, cfg.hidden_size, cfg.group_size);
+        const q_proj = try MlxAffineLinear.initFromSafetensors(sf, q_proj_name, q_dim, cfg.hidden_size, cfg.group_size);
 
         const k_proj_name = try std.fmt.bufPrint(&name_buf, "backbone.layers.{d}.self_attn.k_proj", .{layer_idx});
-        const k_proj = try MlxAffine8Linear.initFromSafetensors(sf, k_proj_name, kv_dim, cfg.hidden_size, cfg.group_size);
+        const k_proj = try MlxAffineLinear.initFromSafetensors(sf, k_proj_name, kv_dim, cfg.hidden_size, cfg.group_size);
 
         const v_proj_name = try std.fmt.bufPrint(&name_buf, "backbone.layers.{d}.self_attn.v_proj", .{layer_idx});
-        const v_proj = try MlxAffine8Linear.initFromSafetensors(sf, v_proj_name, kv_dim, cfg.hidden_size, cfg.group_size);
+        const v_proj = try MlxAffineLinear.initFromSafetensors(sf, v_proj_name, kv_dim, cfg.hidden_size, cfg.group_size);
 
         const o_proj_name = try std.fmt.bufPrint(&name_buf, "backbone.layers.{d}.self_attn.o_proj", .{layer_idx});
-        const o_proj = try MlxAffine8Linear.initFromSafetensors(sf, o_proj_name, cfg.hidden_size, q_dim, cfg.group_size);
+        const o_proj = try MlxAffineLinear.initFromSafetensors(sf, o_proj_name, cfg.hidden_size, q_dim, cfg.group_size);
 
         const gate_proj_name = try std.fmt.bufPrint(&name_buf, "backbone.layers.{d}.mlp.gate_proj", .{layer_idx});
-        const gate_proj = try MlxAffine8Linear.initFromSafetensors(sf, gate_proj_name, cfg.intermediate_size, cfg.hidden_size, cfg.group_size);
+        const gate_proj = try MlxAffineLinear.initFromSafetensors(sf, gate_proj_name, cfg.intermediate_size, cfg.hidden_size, cfg.group_size);
 
         const up_proj_name = try std.fmt.bufPrint(&name_buf, "backbone.layers.{d}.mlp.up_proj", .{layer_idx});
-        const up_proj = try MlxAffine8Linear.initFromSafetensors(sf, up_proj_name, cfg.intermediate_size, cfg.hidden_size, cfg.group_size);
+        const up_proj = try MlxAffineLinear.initFromSafetensors(sf, up_proj_name, cfg.intermediate_size, cfg.hidden_size, cfg.group_size);
 
         const down_proj_name = try std.fmt.bufPrint(&name_buf, "backbone.layers.{d}.mlp.down_proj", .{layer_idx});
-        const down_proj = try MlxAffine8Linear.initFromSafetensors(sf, down_proj_name, cfg.hidden_size, cfg.intermediate_size, cfg.group_size);
+        const down_proj = try MlxAffineLinear.initFromSafetensors(sf, down_proj_name, cfg.hidden_size, cfg.intermediate_size, cfg.group_size);
 
         return .{
             .input_layernorm = input_layernorm,
@@ -349,10 +492,10 @@ const TransformerLayer = struct {
     }
 };
 
-/// KV cache laid out as `[n_layers][n_kv_heads][max_seq][head_dim]` for contiguous per-head dot products.
+/// KV cache laid out as `[n_layers][n_kv_heads][max_seq][head_dim]` in `f16` for -50% RAM/bandwidth.
 const KvCache = struct {
-    k: []f32,
-    v: []f32,
+    k: []f16,
+    v: []f16,
     n_layers: usize,
     n_kv_heads: usize,
     max_seq: usize,
@@ -360,9 +503,9 @@ const KvCache = struct {
 
     fn init(allocator: std.mem.Allocator, cfg: HiggsV3Config, max_seq: usize) !KvCache {
         const total = cfg.n_layers * cfg.n_kv_heads * max_seq * cfg.head_dim;
-        const k = try allocator.alloc(f32, total);
+        const k = try allocator.alloc(f16, total);
         errdefer allocator.free(k);
-        const v = try allocator.alloc(f32, total);
+        const v = try allocator.alloc(f16, total);
         errdefer allocator.free(v);
         return .{
             .k = k,
@@ -384,12 +527,12 @@ const KvCache = struct {
         return ((layer * self.n_kv_heads + kv_head) * self.max_seq) * self.head_dim;
     }
 
-    inline fn kAt(self: *KvCache, layer: usize, kv_head: usize, pos: usize) []f32 {
+    inline fn kAt(self: *KvCache, layer: usize, kv_head: usize, pos: usize) []f16 {
         const off = self.headBase(layer, kv_head) + pos * self.head_dim;
         return self.k[off .. off + self.head_dim];
     }
 
-    inline fn vAt(self: *KvCache, layer: usize, kv_head: usize, pos: usize) []f32 {
+    inline fn vAt(self: *KvCache, layer: usize, kv_head: usize, pos: usize) []f16 {
         const off = self.headBase(layer, kv_head) + pos * self.head_dim;
         return self.v[off .. off + self.head_dim];
     }
@@ -474,7 +617,7 @@ pub const HiggsTtsV3 = struct {
     dac: dac_decoder.DacDecoder,
     pool: *kernels.ThreadPool,
 
-    embed_tokens: MlxAffine8Linear,
+    embed_tokens: MlxAffineLinear,
     layers: []TransformerLayer,
     final_norm: []f32, // [2560]
     multimodal_embed_bf16: [*]align(1) const u16, // [8208, 2560]
@@ -502,7 +645,7 @@ pub const HiggsTtsV3 = struct {
         var dac = try dac_decoder.DacDecoder.initFromSafetensors(allocator, &sf);
         errdefer dac.deinit();
 
-        const embed_tokens = try MlxAffine8Linear.initFromSafetensors(
+        const embed_tokens = try MlxAffineLinear.initFromSafetensors(
             &sf,
             "backbone.embed_tokens",
             cfg.vocab_size,
@@ -605,9 +748,21 @@ pub const HiggsTtsV3 = struct {
                 kernels.rmsNorm(k_head, k_head, layer.k_norm.ptr, cfg.rms_norm_eps);
                 kernels.ropeNeoxInPlace(k_head, cos_row, sin_row);
 
-                // Write K, V to KV cache
-                @memcpy(kv.kAt(layer_idx, kvh, pos), k_head);
-                @memcpy(kv.vAt(layer_idx, kvh, pos), s.v_buf[kvh * head_dim ..][0..head_dim]);
+                // Write K, V to f16 KV cache
+                const k_dst = kv.kAt(layer_idx, kvh, pos);
+                const v_dst = kv.vAt(layer_idx, kvh, pos);
+                const v_head = s.v_buf[kvh * head_dim ..][0..head_dim];
+                const V8f32 = @Vector(8, f32);
+                const V8f16 = @Vector(8, f16);
+                var d: usize = 0;
+                while (d + 8 <= head_dim) : (d += 8) {
+                    const kv_vec: V8f32 = k_head[d..][0..8].*;
+                    const kv_f16: V8f16 = @floatCast(kv_vec);
+                    k_dst[d..][0..8].* = kv_f16;
+                    const vv_vec: V8f32 = v_head[d..][0..8].*;
+                    const vv_f16: V8f16 = @floatCast(vv_vec);
+                    v_dst[d..][0..8].* = vv_f16;
+                }
             }
 
             // 4. Grouped-Query Attention (4 Q heads per KV head)
@@ -619,7 +774,7 @@ pub const HiggsTtsV3 = struct {
                 var max_score: f32 = -std.math.inf(f32);
                 for (0..seq_len) |t| {
                     const k_t = kv.kAt(layer_idx, kvh, t);
-                    const sc = kernels.dotF32(q_head, k_t) * attn_scale;
+                    const sc = dotF32F16(q_head, k_t) * attn_scale;
                     s.scores[t] = sc;
                     if (sc > max_score) max_score = sc;
                 }
@@ -633,16 +788,18 @@ pub const HiggsTtsV3 = struct {
                 const inv_sum = 1.0 / sum_exp;
 
                 @memset(out_head, 0.0);
-                const V8 = @Vector(8, f32);
+                const V8f32 = @Vector(8, f32);
+                const V8f16 = @Vector(8, f16);
                 for (0..seq_len) |t| {
                     const prob = s.scores[t] * inv_sum;
-                    const pv: V8 = @splat(prob);
+                    const pv: V8f32 = @splat(prob);
                     const v_t = kv.vAt(layer_idx, kvh, t);
                     var d: usize = 0;
                     while (d + 8 <= head_dim) : (d += 8) {
-                        const acc: V8 = out_head[d..][0..8].*;
-                        const vv: V8 = v_t[d..][0..8].*;
-                        out_head[d..][0..8].* = @mulAdd(V8, pv, vv, acc);
+                        const acc: V8f32 = out_head[d..][0..8].*;
+                        const vh: V8f16 = v_t[d..][0..8].*;
+                        const vv: V8f32 = @floatCast(vh);
+                        out_head[d..][0..8].* = @mulAdd(V8f32, pv, vv, acc);
                     }
                 }
             }
@@ -682,37 +839,46 @@ pub const HiggsTtsV3 = struct {
             const start = ctx.next_row.fetchAdd(TILE, .monotonic);
             if (start >= ctx.rows) break;
             const end = @min(start + TILE, ctx.rows);
-            for (start..end) |r| {
+            var r = start;
+            while (r + 4 <= end) : (r += 4) {
+                const r0 = ctx.embed_bf16 + r * ctx.cols;
+                const r1 = ctx.embed_bf16 + (r + 1) * ctx.cols;
+                const r2 = ctx.embed_bf16 + (r + 2) * ctx.cols;
+                const r3 = ctx.embed_bf16 + (r + 3) * ctx.cols;
+
+                var acc0: V8 = @splat(0.0);
+                var acc1: V8 = @splat(0.0);
+                var acc2: V8 = @splat(0.0);
+                var acc3: V8 = @splat(0.0);
+
+                var i: usize = 0;
+                while (i + 8 <= ctx.cols) : (i += 8) {
+                    const xv: V8 = ctx.hidden[i..][0..8].*;
+                    acc0 = @mulAdd(V8, loadBf16x8(r0 + i), xv, acc0);
+                    acc1 = @mulAdd(V8, loadBf16x8(r1 + i), xv, acc1);
+                    acc2 = @mulAdd(V8, loadBf16x8(r2 + i), xv, acc2);
+                    acc3 = @mulAdd(V8, loadBf16x8(r3 + i), xv, acc3);
+                }
+
+                ctx.logits[r] = @reduce(.Add, acc0);
+                ctx.logits[r + 1] = @reduce(.Add, acc1);
+                ctx.logits[r + 2] = @reduce(.Add, acc2);
+                ctx.logits[r + 3] = @reduce(.Add, acc3);
+            }
+            while (r < end) : (r += 1) {
                 const row_ptr = ctx.embed_bf16 + r * ctx.cols;
                 var acc0: V8 = @splat(0.0);
                 var acc1: V8 = @splat(0.0);
                 var i: usize = 0;
                 while (i + 16 <= ctx.cols) : (i += 16) {
-                    const w0: V8 = .{
-                        safetensors.bf16ToF32(row_ptr[i]),
-                        safetensors.bf16ToF32(row_ptr[i + 1]),
-                        safetensors.bf16ToF32(row_ptr[i + 2]),
-                        safetensors.bf16ToF32(row_ptr[i + 3]),
-                        safetensors.bf16ToF32(row_ptr[i + 4]),
-                        safetensors.bf16ToF32(row_ptr[i + 5]),
-                        safetensors.bf16ToF32(row_ptr[i + 6]),
-                        safetensors.bf16ToF32(row_ptr[i + 7]),
-                    };
                     const x0: V8 = ctx.hidden[i..][0..8].*;
-                    acc0 = @mulAdd(V8, w0, x0, acc0);
-
-                    const w1: V8 = .{
-                        safetensors.bf16ToF32(row_ptr[i + 8]),
-                        safetensors.bf16ToF32(row_ptr[i + 9]),
-                        safetensors.bf16ToF32(row_ptr[i + 10]),
-                        safetensors.bf16ToF32(row_ptr[i + 11]),
-                        safetensors.bf16ToF32(row_ptr[i + 12]),
-                        safetensors.bf16ToF32(row_ptr[i + 13]),
-                        safetensors.bf16ToF32(row_ptr[i + 14]),
-                        safetensors.bf16ToF32(row_ptr[i + 15]),
-                    };
                     const x1: V8 = ctx.hidden[i + 8 ..][0..8].*;
-                    acc1 = @mulAdd(V8, w1, x1, acc1);
+                    acc0 = @mulAdd(V8, loadBf16x8(row_ptr + i), x0, acc0);
+                    acc1 = @mulAdd(V8, loadBf16x8(row_ptr + i + 8), x1, acc1);
+                }
+                while (i + 8 <= ctx.cols) : (i += 8) {
+                    const x0: V8 = ctx.hidden[i..][0..8].*;
+                    acc0 = @mulAdd(V8, loadBf16x8(row_ptr + i), x0, acc0);
                 }
                 ctx.logits[r] = @reduce(.Add, acc0 + acc1);
             }
@@ -742,16 +908,7 @@ pub const HiggsTtsV3 = struct {
             const row_ptr = self.multimodal_embed_bf16 + row_idx * cols;
             var i: usize = 0;
             while (i + 8 <= cols) : (i += 8) {
-                const w: V8 = .{
-                    safetensors.bf16ToF32(row_ptr[i]),
-                    safetensors.bf16ToF32(row_ptr[i + 1]),
-                    safetensors.bf16ToF32(row_ptr[i + 2]),
-                    safetensors.bf16ToF32(row_ptr[i + 3]),
-                    safetensors.bf16ToF32(row_ptr[i + 4]),
-                    safetensors.bf16ToF32(row_ptr[i + 5]),
-                    safetensors.bf16ToF32(row_ptr[i + 6]),
-                    safetensors.bf16ToF32(row_ptr[i + 7]),
-                };
+                const w = loadBf16x8(row_ptr + i);
                 const cur: V8 = out_hidden[i..][0..8].*;
                 out_hidden[i..][0..8].* = cur + w;
             }
@@ -866,6 +1023,42 @@ pub const HiggsTtsV3 = struct {
     }
 };
 
+inline fn loadBf16x8(ptr: [*]align(1) const u16) @Vector(8, f32) {
+    const raw: @Vector(8, u16) = ptr[0..8].*;
+    const shifted: @Vector(8, u32) = @as(@Vector(8, u32), raw) << @splat(16);
+    return @bitCast(shifted);
+}
+
+inline fn dotF32F16(a: []const f32, b: []const f16) f32 {
+    const V8f32 = @Vector(8, f32);
+    const V8f16 = @Vector(8, f16);
+    var acc0: V8f32 = @splat(0.0);
+    var acc1: V8f32 = @splat(0.0);
+    var i: usize = 0;
+    while (i + 16 <= a.len) : (i += 16) {
+        const a0: V8f32 = a[i..][0..8].*;
+        const b0_h: V8f16 = b[i..][0..8].*;
+        const b0: V8f32 = @floatCast(b0_h);
+        acc0 = @mulAdd(V8f32, a0, b0, acc0);
+
+        const a1: V8f32 = a[i + 8 ..][0..8].*;
+        const b1_h: V8f16 = b[i + 8 ..][0..8].*;
+        const b1: V8f32 = @floatCast(b1_h);
+        acc1 = @mulAdd(V8f32, a1, b1, acc1);
+    }
+    while (i + 8 <= a.len) : (i += 8) {
+        const a0: V8f32 = a[i..][0..8].*;
+        const b0_h: V8f16 = b[i..][0..8].*;
+        const b0: V8f32 = @floatCast(b0_h);
+        acc0 = @mulAdd(V8f32, a0, b0, acc0);
+    }
+    var sum = @reduce(.Add, acc0 + acc1);
+    while (i < a.len) : (i += 1) {
+        sum += a[i] * @as(f32, @floatCast(b[i]));
+    }
+    return sum;
+}
+
 fn addInPlace(dst: []f32, src: []const f32) void {
     const V8 = @Vector(8, f32);
     var i: usize = 0;
@@ -952,9 +1145,9 @@ fn f32ToBf16(val: f32) u16 {
     return @truncate(bits >> 16);
 }
 
-test "higgs_tts_v3: MlxAffine8Linear SIMD matVecParallel vs scalar dequantMlxAffine8BitRow" {
+test "higgs_tts_v3: MlxAffineLinear 8-bit SIMD matVecParallel vs scalar dequantMlxAffine8BitRow" {
     const alloc = std.testing.allocator;
-    const rows: usize = 64;
+    const rows: usize = 66;
     const cols: usize = 128;
     const group_size: usize = 64;
     const n_groups = cols / group_size;
@@ -981,12 +1174,13 @@ test "higgs_tts_v3: MlxAffine8Linear SIMD matVecParallel vs scalar dequantMlxAff
     for (biases) |*b| b.* = f32ToBf16((rng.float(f32) - 0.5) * 0.01);
     for (x) |*xv| xv.* = (rng.float(f32) - 0.5) * 1.0;
 
-    const linear = MlxAffine8Linear{
+    const linear = MlxAffineLinear{
         .weight_u32 = weights.ptr,
         .scales_bf16 = scales.ptr,
         .biases_bf16 = biases.ptr,
         .rows = rows,
         .cols = cols,
+        .bits = 8,
         .group_size = group_size,
     };
 
@@ -1008,6 +1202,96 @@ test "higgs_tts_v3: MlxAffine8Linear SIMD matVecParallel vs scalar dequantMlxAff
     }
 
     try std.testing.expect(max_diff < 1e-5);
+}
+
+test "higgs_tts_v3: MlxAffineLinear 4-bit SIMD dot4Rows vs scalar reference" {
+    const alloc = std.testing.allocator;
+    const rows: usize = 66;
+    const cols: usize = 128;
+    const group_size: usize = 64;
+    const n_groups = cols / group_size;
+    const packed_cols = cols / 8;
+
+    const weights = try alloc.alloc(u32, rows * packed_cols);
+    defer alloc.free(weights);
+    const scales = try alloc.alloc(u16, rows * n_groups);
+    defer alloc.free(scales);
+    const biases = try alloc.alloc(u16, rows * n_groups);
+    defer alloc.free(biases);
+    const x = try alloc.alloc(f32, cols);
+    defer alloc.free(x);
+    const out_simd = try alloc.alloc(f32, rows);
+    defer alloc.free(out_simd);
+    const deq_row = try alloc.alloc(f32, cols);
+    defer alloc.free(deq_row);
+
+    var prng = std.Random.DefaultPrng.init(67890);
+    const rng = prng.random();
+
+    for (weights) |*w| w.* = rng.int(u32);
+    for (scales) |*s| s.* = f32ToBf16((rng.float(f32) - 0.5) * 0.05);
+    for (biases) |*b| b.* = f32ToBf16((rng.float(f32) - 0.5) * 0.1);
+    for (x) |*xv| xv.* = (rng.float(f32) - 0.5) * 1.0;
+
+    const linear = MlxAffineLinear{
+        .weight_u32 = weights.ptr,
+        .scales_bf16 = scales.ptr,
+        .biases_bf16 = biases.ptr,
+        .rows = rows,
+        .cols = cols,
+        .bits = 4,
+        .group_size = group_size,
+    };
+
+    var pool: kernels.ThreadPool = undefined;
+    try pool.init(std.testing.io, 2);
+    defer pool.deinit();
+
+    linear.matVecParallel(&pool, x, out_simd);
+
+    var max_diff: f32 = 0.0;
+    for (0..rows) |r| {
+        linear.lookupRow(r, deq_row);
+        var ref_sum: f32 = 0.0;
+        for (0..n_groups) |g| {
+            const scale = safetensors.bf16ToF32(scales[r * n_groups + g]);
+            const bias = safetensors.bf16ToF32(biases[r * n_groups + g]);
+            const g_start = g * group_size;
+            for (0..group_size) |k| {
+                const c = g_start + k;
+                const word = weights[r * packed_cols + c / 8];
+                const shift: u5 = @intCast((c % 8) * 4);
+                const nibble: f32 = @floatFromInt((word >> shift) & 0xF);
+                const w_val = nibble * scale + bias;
+                try std.testing.expectApproxEqAbs(w_val, deq_row[c], 1e-6);
+                ref_sum += w_val * x[c];
+            }
+        }
+        const diff = @abs(out_simd[r] - ref_sum);
+        if (diff > max_diff) max_diff = diff;
+    }
+
+    try std.testing.expect(max_diff < 1e-5);
+}
+
+test "higgs_tts_v3: initFromDir on real Higgs Audio v3 4B 4-bit checkpoint" {
+    const model_dir = "/Users/vedmalex/work/audiobook-studio/models/higgs-tts-3-4b-4bit";
+    const model_path = model_dir ++ "/model.safetensors";
+
+    // Skip gracefully if checkpoint is not present on disk
+    const file = std.Io.Dir.cwd().openFile(std.testing.io, model_path, .{ .mode = .read_only }) catch |err| switch (err) {
+        error.FileNotFound => return error.SkipZigTest,
+        else => return err,
+    };
+    file.close(std.testing.io);
+
+    var model = try HiggsTtsV3.initFromDir(std.testing.allocator, std.testing.io, model_dir, 4);
+    defer model.deinit();
+
+    try std.testing.expectEqual(@as(u8, 4), model.embed_tokens.bits);
+    try std.testing.expectEqual(@as(usize, 36), model.layers.len);
+    try std.testing.expectEqual(@as(u8, 4), model.layers[0].q_proj.bits);
+    try std.testing.expectEqual(@as(usize, 2560), model.final_norm.len);
 }
 
 test "higgs_tts_v3: initFromDir on real Higgs Audio v3 4B 8-bit checkpoint" {

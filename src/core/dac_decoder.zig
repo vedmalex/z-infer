@@ -116,6 +116,24 @@ pub const DacDecoder = struct {
         const info = try sf.requireTensor(name);
         const ne = try info.numElements();
         if (ne != expected_elems) return error.UnexpectedTensorShape;
+        if (info.dtype == .bf16) {
+            if (info.data.len < ne * 2) return error.InvalidTensorData;
+            const out = try allocator.alloc(f32, ne);
+            const src: [*]align(1) const u16 = @ptrCast(info.data.ptr);
+            const V8u16 = @Vector(8, u16);
+            const V8u32 = @Vector(8, u32);
+            const shift: V8u32 = @splat(16);
+            var i: usize = 0;
+            while (i + 8 <= ne) : (i += 8) {
+                const bits16: V8u16 = src[i..][0..8].*;
+                const bits32: V8u32 = @as(V8u32, bits16) << shift;
+                out[i..][0..8].* = @bitCast(bits32);
+            }
+            while (i < ne) : (i += 1) {
+                out[i] = safetensors.bf16ToF32(src[i]);
+            }
+            return out;
+        }
         return try info.copyToF32(allocator);
     }
 
@@ -482,7 +500,9 @@ inline fn addInPlace(dst: []f32, src: []const f32) void {
     }
 }
 
-/// Snake1d activation: `x + (1 / alpha) * sin^2(alpha * x)`.
+pub const SNAKE_EPS: f32 = 1e-9;
+
+/// Snake1d activation: `x + (1 / (alpha + 1e-9)) * sin^2(alpha * x)`.
 pub fn snake1d(out: []f32, in: []const f32, alpha: []const f32, channels: usize, length: usize) void {
     std.debug.assert(out.len == channels * length);
     std.debug.assert(in.len == channels * length);
@@ -491,7 +511,7 @@ pub fn snake1d(out: []f32, in: []const f32, alpha: []const f32, channels: usize,
     const V8 = @Vector(8, f32);
     for (0..channels) |c| {
         const a = alpha[c];
-        const inv_a: f32 = if (a != 0.0) 1.0 / a else 0.0;
+        const inv_a: f32 = 1.0 / (a + SNAKE_EPS);
         const va: V8 = @splat(a);
         const vinv_a: V8 = @splat(inv_a);
 
@@ -648,6 +668,30 @@ test "dac_decoder: snake1d known values" {
     try std.testing.expectApproxEqAbs(@as(f32, 0.0), y[4], 1e-6);
     // x=pi/4 -> pi/4 + 0.5 * sin^2(pi/2) = pi/4 + 0.5
     try std.testing.expectApproxEqAbs(half_pi / 2.0 + 0.5, y[5], 1e-5);
+}
+
+test "dac_decoder: convTranspose1d matches PyTorch reference" {
+    // stride=2, k=4, pad=(2+1)/2=1, L_in=2 -> L_out=4
+    // t = t_in * 2 + ki - 1
+    // t_in=0 (x=1): ki=1->t=0 (w[1]=2), ki=2->t=1 (w[2]=3), ki=3->t=2 (w[3]=4)
+    // t_in=1 (x=2): ki=0->t=1 (w[0]=1), ki=1->t=2 (w[1]=2), ki=2->t=3 (w[2]=3)
+    var w_data = [_]f32{ 1.0, 2.0, 3.0, 4.0 };
+    var b_data = [_]f32{0.5};
+    const w = ConvTranspose1dWeights{
+        .weight = &w_data,
+        .bias = &b_data,
+        .in_ch = 1,
+        .out_ch = 1,
+        .kernel_size = 4,
+        .stride = 2,
+    };
+    const x = [_]f32{ 1.0, 2.0 };
+    var out: [4]f32 = undefined;
+    convTranspose1d(&out, &x, &w, 2);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.5), out[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 5.5), out[1], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 8.5), out[2], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 6.5), out[3], 1e-6);
 }
 
 test "dac_decoder: real higgs-tts-3-4b-8bit Stage 1 weights load + 2-frame decode" {

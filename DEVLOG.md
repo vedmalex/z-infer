@@ -191,6 +191,21 @@
   - `zig build dst`: **0 violations** (`0xeb679cf89ce4833d` / `0x318527f7d2d8d4b6`).
   - `zig build release` / `zig build -Doptimize=ReleaseFast`: **exit 0**.
 
+## 2026-12-21 — Wave 6b + Perf Pass: Pure-Zig Higgs Audio v3 4B (`4-bit` & `8-bit` Safetensors, `is_clean = true`, 5.38× ускорение)
+
+- **Новые модули и оптимизации:**
+  - `src/core/hf_tokenizer.zig`: pure-Zig потоковый парсер HuggingFace `tokenizer.json` (Qwen3 byte-level BPE + `added_tokens`, exact longest-match для `<|tts|>`, `<|emotion:*|>`, `<|prosody:*|>`, `<|style:*|>`).
+  - `src/core/dac_decoder.zig`: pure-Zig Stage 1 Code2Wav (`HiggsAudioRVQ` + `fc2` + `BosonDacDecoder`, 5× upsampling `8×5×4×2×3 = 960`, `24 kHz`, строго `f32`, `Snake1d` с `1 / (alpha + 1e-9)`, SIMD `BF16→F32`).
+  - `src/models/higgs_tts_v3.zig`: pure-Zig Stage 0 Talker (`Qwen3-4B`, 36 слоёв, GQA `32/8`, QK-RMSNorm, NEOX RoPE `1e6`, MusicGen delay pattern `[0..7]`) с поддержкой **MLX affine 4-bit и 8-bit** (`MlxAffineLinear`, `dot4Rows` 4-row SIMD unroll), `f16` KV Cache (−50% RAM/bandwidth), векторным `BF16` audio head и `ThreadPool.beginBurst/endBurst`.
+  - `skills/performance-optimization-util/ZIG_CHECKLIST.md`: добавлен паттерн `2.8` (By-Value Move → ThreadPool Deadlock).
+- **Замеры на реальных весах (Apple M1 CPU `ReleaseFast`, `--threads 8`, 36 фреймов / 1.44 с аудио):**
+  - `higgs-tts-3-4b-8bit` (baseline): `249.86 s` (`sys 179.67 s`, своп).
+  - **`higgs-tts-3-4b-4bit` (после P0/P1):** **`46.44 s`** (`sys 9.31 s`, **5.38× ускорение**, **19.3×** меньше системного времени, `is_clean = true`, `click_count = 0`, `clipped = 0`, `full_scale_fraction = 0.000000`, `is_silent = false`).
+- **Проверки (Zig `0.17.1`):**
+  - `zig build test --summary all`: **86/86 pass, 0 fail**.
+  - `zig build dst`: **0 violations**.
+  - `zig build release` / `zig build -Doptimize=ReleaseFast`: **exit 0**.
+
 ## 2026-12-21 — Wave 5 Perf Pass (`ECAPA-TDNN` 7.7×, `Nemotron-3-Diarization` 11.2×, `Qwen3-ASR-0.6B` 1.73×)
 
 - **Что оптимизировано (по `Wave 5 Perf Audit` на `vedmalex / gemini-4-neon`, `thought_level=high`):**
@@ -225,4 +240,19 @@
 - **Проверки (Zig `0.17.1`):**
   - `zig build test --summary all`: **77/77 pass, 0 fail**.
   - `zig build dst`: **0 violations** (`0xeb679cf89ce4833d` / `0x318527f7d2d8d4b6`).
+  - `zig build release` / `zig build -Doptimize=ReleaseFast`: **exit 0**.
+
+## 2026-12-21 — Wave 6b + Perf Pass: Pure-Zig Higgs Audio v3 4B (`4-bit` & `8-bit` Safetensors, `is_clean = true`, 5.38× ускорение)
+
+- **Новые модули и оптимизации:**
+  - `src/core/hf_tokenizer.zig`: pure-Zig потоковый парсер HuggingFace `tokenizer.json` (Qwen3 byte-level BPE + `added_tokens`, exact longest-match для `<|tts|>`, `<|emotion:*|>`, `<|prosody:*|>`, `<|style:*|>`).
+  - `src/core/dac_decoder.zig`: pure-Zig Stage 1 Code2Wav (`HiggsAudioRVQ` + `fc2` + `BosonDacDecoder`, 5× upsampling `8×5×4×2×3 = 960`, `24 kHz`, строго `f32`, `Snake1d` с `1 / (alpha + 1e-9)`, SIMD `BF16→F32`).
+  - `src/models/higgs_tts_v3.zig`: pure-Zig Stage 0 Talker (`Qwen3-4B`, 36 слоёв, GQA `32/8`, QK-RMSNorm, NEOX RoPE `1e6`, MusicGen delay pattern `[0..7]`) с поддержкой **MLX affine 4-bit и 8-bit** (`MlxAffineLinear`, `dot4Rows` 4-row SIMD unroll), `f16` KV Cache (−50% RAM/bandwidth), векторным `BF16` audio head и `ThreadPool.beginBurst/endBurst`.
+  - `skills/performance-optimization-util/ZIG_CHECKLIST.md`: добавлен паттерн `2.8` (By-Value Move → ThreadPool Deadlock).
+- **Замеры на реальных весах (Apple M1 CPU `ReleaseFast`, `--threads 8`, 36 фреймов / 1.44 с аудио):**
+  - `higgs-tts-3-4b-8bit` (baseline): `249.86 s` (`sys 179.67 s`, своп).
+  - **`higgs-tts-3-4b-4bit` (после P0/P1):** **`46.44 s`** (`sys 9.31 s`, **5.38× ускорение**, **19.3×** меньше системного времени, `is_clean = true`, `click_count = 0`, `clipped = 0`, `full_scale_fraction = 0.000000`, `is_silent = false`).
+- **Проверки (Zig `0.17.1`):**
+  - `zig build test --summary all`: **86/86 pass, 0 fail**.
+  - `zig build dst`: **0 violations**.
   - `zig build release` / `zig build -Doptimize=ReleaseFast`: **exit 0**.
