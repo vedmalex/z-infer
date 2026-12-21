@@ -15,7 +15,7 @@ const RopeTable = conformer.RopeTable;
 const ConformerScratch = conformer.ConformerScratch;
 
 // ============================================================================
-// 1. HeadKind & GigaamHParams
+// 1. HeadKind, EncoderKind & GigaamHParams
 // ============================================================================
 
 pub const HeadKind = enum {
@@ -23,8 +23,30 @@ pub const HeadKind = enum {
     ctc,
 };
 
+pub const EncoderKind = enum {
+    conformer,
+    zapformer,
+};
+
+pub const max_zap_stages = 8;
+pub const max_zap_stage_layers = 32;
+
+pub const ZapformerStageConfig = struct {
+    n_layers: u32 = 0,
+    dim: u32 = 0,
+    n_heads: u32 = 0,
+    qdim: u32 = 0,
+    vdim: u32 = 0,
+    ff_mult: u32 = 4,
+    conv_kernel: u32 = 0,
+    downsampling: u32 = 1,
+    input_scale: f32 = 1.0,
+    residual_scales: [max_zap_stage_layers + 1]f32 = @splat(0.0),
+};
+
 pub const GigaamHParams = struct {
     // Encoder
+    encoder_kind: EncoderKind = .conformer,
     n_layers: u32 = 16,
     d_model: u32 = 768,
     n_heads: u32 = 16,
@@ -33,8 +55,19 @@ pub const GigaamHParams = struct {
     feat_in: u32 = 64,
     subs_kernel_size: u32 = 5,
 
+    // Zapformer-specific
+    zap_causal_frontend: bool = true,
+    zap_frontend_channels: [3]u32 = .{ 16, 32, 64 },
+    zap_n_stages: u32 = 0,
+    zap_stages: [max_zap_stages]ZapformerStageConfig = @splat(.{}),
+    zap_max_downsampling: u32 = 1,
+    zap_rope_base: f32 = 10000.0,
+    zap_out_norm_scale: f32 = 1.0,
+    zap_out_norm_eps: f32 = 1e-6,
+
     // Head
     head_kind: HeadKind = .rnnt,
+    blank_token_id: ?u32 = null,
 
     // RNN-T predictor & joint
     pred_hidden: u32 = 320,
@@ -53,6 +86,38 @@ pub const GigaamHParams = struct {
     win_length: u32 = 320,
     hop_length: u32 = 160,
 
+    fn getU32Alt(g: *const gguf.GenericGguf, k1: []const u8, k2: []const u8, default_val: u32) u32 {
+        if (g.metadata.get(k1)) |v| {
+            return switch (v) {
+                .u32 => |x| x,
+                .i32 => |x| if (x >= 0) @intCast(x) else default_val,
+                .u64 => |x| std.math.cast(u32, x) orelse default_val,
+                else => default_val,
+            };
+        }
+        return g.getU32(k2, default_val);
+    }
+
+    fn getF32Alt(g: *const gguf.GenericGguf, k1: []const u8, k2: []const u8, default_val: f32) f32 {
+        if (g.metadata.get(k1)) |v| {
+            return switch (v) {
+                .f32 => |x| x,
+                else => default_val,
+            };
+        }
+        return g.getF32(k2, default_val);
+    }
+
+    fn getBoolAlt(g: *const gguf.GenericGguf, k1: []const u8, default_val: bool) bool {
+        if (g.metadata.get(k1)) |v| {
+            return switch (v) {
+                .bool => |x| x,
+                else => default_val,
+            };
+        }
+        return default_val;
+    }
+
     pub fn fromGguf(g: *const gguf.GenericGguf) !GigaamHParams {
         if (g.getString("general.architecture")) |arch| {
             if (!std.mem.eql(u8, arch, "gigaam")) {
@@ -60,47 +125,119 @@ pub const GigaamHParams = struct {
             }
         }
 
+        const encoder_kind: EncoderKind = blk: {
+            const ek = g.getString("stt.gigaam.encoder.type") orelse g.getString("gigaam.encoder.type");
+            if (ek) |s| {
+                if (std.mem.eql(u8, s, "zapformer")) break :blk .zapformer;
+                if (std.mem.eql(u8, s, "conformer")) break :blk .conformer;
+                return error.UnsupportedArchitecture;
+            }
+            break :blk .conformer;
+        };
+
         const head_kind: HeadKind = blk: {
-            if (g.getString("gigaam.head_kind")) |hk| {
-                if (std.mem.eql(u8, hk, "rnnt")) break :blk .rnnt;
-                if (std.mem.eql(u8, hk, "ctc")) break :blk .ctc;
+            const hk = g.getString("stt.gigaam.head_kind") orelse g.getString("gigaam.head_kind");
+            if (hk) |s| {
+                if (std.mem.eql(u8, s, "rnnt")) break :blk .rnnt;
+                if (std.mem.eql(u8, s, "ctc")) break :blk .ctc;
                 return error.UnsupportedHeadKind;
             }
             break :blk .rnnt;
         };
 
-        const hp = GigaamHParams{
-            .n_layers = g.getU32("gigaam.encoder.n_layers", 16),
-            .d_model = g.getU32("gigaam.encoder.d_model", 768),
-            .n_heads = g.getU32("gigaam.encoder.n_heads", 16),
-            .d_ff = g.getU32("gigaam.encoder.d_ff", 3072),
-            .conv_kernel = g.getU32("gigaam.encoder.conv_kernel", 5),
-            .feat_in = g.getU32("gigaam.encoder.feat_in", 64),
-            .subs_kernel_size = g.getU32("gigaam.encoder.subs_kernel_size", 5),
+        var hp = GigaamHParams{
+            .encoder_kind = encoder_kind,
+            .n_layers = getU32Alt(g, "stt.gigaam.encoder.n_layers", "gigaam.encoder.n_layers", 16),
+            .d_model = getU32Alt(g, "stt.gigaam.encoder.d_model", "gigaam.encoder.d_model", 768),
+            .n_heads = getU32Alt(g, "stt.gigaam.encoder.n_heads", "gigaam.encoder.n_heads", 16),
+            .d_ff = getU32Alt(g, "stt.gigaam.encoder.d_ff", "gigaam.encoder.d_ff", 3072),
+            .conv_kernel = getU32Alt(g, "stt.gigaam.encoder.conv_kernel", "gigaam.encoder.conv_kernel", 5),
+            .feat_in = getU32Alt(g, "stt.gigaam.encoder.feat_in", "gigaam.encoder.feat_in", 64),
+            .subs_kernel_size = getU32Alt(g, "stt.gigaam.encoder.subs_kernel_size", "gigaam.encoder.subs_kernel_size", 5),
+            .zap_causal_frontend = getBoolAlt(g, "stt.gigaam.encoder.causal_frontend", true),
+            .zap_rope_base = getF32Alt(g, "stt.gigaam.encoder.rope_base", "gigaam.encoder.rope_base", 10000.0),
+            .zap_out_norm_scale = getF32Alt(g, "stt.gigaam.encoder.out_norm.scale", "gigaam.encoder.out_norm.scale", 1.0),
+            .zap_out_norm_eps = getF32Alt(g, "stt.gigaam.encoder.out_norm.eps", "gigaam.encoder.out_norm.eps", 1e-6),
             .head_kind = head_kind,
-            .pred_hidden = g.getU32("gigaam.predictor.hidden", 320),
-            .pred_n_layers = g.getU32("gigaam.predictor.n_layers", 1),
-            .pred_vocab = g.getU32("gigaam.predictor.vocab", 257),
-            .joint_hidden = g.getU32("gigaam.joint.hidden", 320),
-            .joint_n_classes = g.getU32("gigaam.joint.n_classes", 257),
-            .rnnt_max_symbols = g.getU32("gigaam.rnnt.max_symbols", 10),
-            .ctc_n_classes = g.getU32("gigaam.ctc.n_classes", 257),
-            .n_mels = g.getU32("gigaam.frontend.n_mels", 64),
-            .n_fft = g.getU32("gigaam.frontend.n_fft", 320),
-            .win_length = g.getU32("gigaam.frontend.win_length", 320),
-            .hop_length = g.getU32("gigaam.frontend.hop_length", 160),
+            .blank_token_id = if (g.metadata.get("tokenizer.ggml.blank_token_id")) |_| getU32Alt(g, "tokenizer.ggml.blank_token_id", "tokenizer.ggml.blank_token_id", 0) else null,
+            .pred_hidden = getU32Alt(g, "stt.gigaam.predictor.hidden", "gigaam.predictor.hidden", 320),
+            .pred_n_layers = getU32Alt(g, "stt.gigaam.predictor.n_layers", "gigaam.predictor.n_layers", 1),
+            .pred_vocab = getU32Alt(g, "stt.gigaam.predictor.vocab", "gigaam.predictor.vocab", 257),
+            .joint_hidden = getU32Alt(g, "stt.gigaam.joint.hidden", "gigaam.joint.hidden", 320),
+            .joint_n_classes = getU32Alt(g, "stt.gigaam.joint.num_classes", "gigaam.joint.n_classes", 257),
+            .rnnt_max_symbols = getU32Alt(g, "stt.gigaam.rnnt.max_symbols", "gigaam.rnnt.max_symbols", 10),
+            .ctc_n_classes = getU32Alt(g, "stt.gigaam.ctc.num_classes", "gigaam.ctc.n_classes", 257),
+            .n_mels = getU32Alt(g, "stt.frontend.num_mels", "gigaam.frontend.n_mels", 64),
+            .n_fft = getU32Alt(g, "stt.frontend.n_fft", "gigaam.frontend.n_fft", 320),
+            .win_length = getU32Alt(g, "stt.frontend.win_length", "gigaam.frontend.win_length", 320),
+            .hop_length = getU32Alt(g, "stt.frontend.hop_length", "gigaam.frontend.hop_length", 160),
         };
 
-        if (hp.d_model == 0 or hp.n_heads == 0 or hp.d_model % hp.n_heads != 0) {
-            return error.InvalidHParams;
+        if (encoder_kind == .zapformer) {
+            var fe_ch: [3]i32 = .{ 16, 32, 64 };
+            if (readGgufI32Array(g.bytes, "stt.gigaam.encoder.frontend_channels", &fe_ch) == 3) {
+                for (0..3) |i| hp.zap_frontend_channels[i] = @intCast(fe_ch[i]);
+            }
+
+            var stage_layers: [max_zap_stages]i32 = @splat(0);
+            var stage_dims: [max_zap_stages]i32 = @splat(0);
+            var stage_heads: [max_zap_stages]i32 = @splat(0);
+            var stage_qdim: [max_zap_stages]i32 = @splat(0);
+            var stage_vdim: [max_zap_stages]i32 = @splat(0);
+            var stage_ff_mult: [max_zap_stages]i32 = @splat(4);
+            var stage_conv_k: [max_zap_stages]i32 = @splat(0);
+            var stage_ds: [max_zap_stages]i32 = @splat(1);
+            var stage_in_scales: [max_zap_stages]f32 = @splat(1.0);
+
+            const n_stages = readGgufI32Array(g.bytes, "stt.gigaam.encoder.stage_layers", &stage_layers);
+            if (n_stages == 0 or n_stages > max_zap_stages) return error.InvalidHParams;
+            _ = readGgufI32Array(g.bytes, "stt.gigaam.encoder.stage_dims", &stage_dims);
+            _ = readGgufI32Array(g.bytes, "stt.gigaam.encoder.stage_heads", &stage_heads);
+            _ = readGgufI32Array(g.bytes, "stt.gigaam.encoder.stage_qdim", &stage_qdim);
+            _ = readGgufI32Array(g.bytes, "stt.gigaam.encoder.stage_vdim", &stage_vdim);
+            _ = readGgufI32Array(g.bytes, "stt.gigaam.encoder.stage_ff_mult", &stage_ff_mult);
+            _ = readGgufI32Array(g.bytes, "stt.gigaam.encoder.stage_conv_kernel", &stage_conv_k);
+            _ = readGgufI32Array(g.bytes, "stt.gigaam.encoder.stage_downsampling", &stage_ds);
+            _ = readGgufF32Array(g.bytes, "stt.gigaam.encoder.stage_input_scales", &stage_in_scales);
+
+            hp.zap_n_stages = @intCast(n_stages);
+            var max_ds: u32 = 1;
+            var key_buf: [64]u8 = undefined;
+            for (0..n_stages) |s| {
+                if (stage_layers[s] <= 0 or stage_layers[s] > max_zap_stage_layers) return error.InvalidHParams;
+                if (stage_dims[s] <= 0 or stage_heads[s] <= 0 or stage_qdim[s] <= 0 or stage_vdim[s] <= 0 or stage_ds[s] <= 0) {
+                    return error.InvalidHParams;
+                }
+                const ds: u32 = @intCast(stage_ds[s]);
+                if (ds > max_ds) max_ds = ds;
+                hp.zap_stages[s] = .{
+                    .n_layers = @intCast(stage_layers[s]),
+                    .dim = @intCast(stage_dims[s]),
+                    .n_heads = @intCast(stage_heads[s]),
+                    .qdim = @intCast(stage_qdim[s]),
+                    .vdim = @intCast(stage_vdim[s]),
+                    .ff_mult = @intCast(stage_ff_mult[s]),
+                    .conv_kernel = @intCast(stage_conv_k[s]),
+                    .downsampling = ds,
+                    .input_scale = stage_in_scales[s],
+                };
+                const rkey = std.fmt.bufPrint(&key_buf, "stt.gigaam.encoder.stage_{d}.residual_scales", .{s}) catch unreachable;
+                _ = readGgufF32Array(g.bytes, rkey, &hp.zap_stages[s].residual_scales);
+            }
+            hp.zap_max_downsampling = max_ds;
+        } else {
+            if (hp.d_model == 0 or hp.n_heads == 0 or hp.d_model % hp.n_heads != 0) {
+                return error.InvalidHParams;
+            }
+            if ((hp.d_model / hp.n_heads) % 2 != 0) {
+                return error.InvalidHParams;
+            }
+            if (hp.subs_kernel_size == 0 or hp.conv_kernel == 0) {
+                return error.InvalidHParams;
+            }
         }
-        if ((hp.d_model / hp.n_heads) % 2 != 0) {
-            return error.InvalidHParams;
-        }
+
         if (hp.n_fft == 0 or hp.win_length == 0 or hp.win_length > hp.n_fft or hp.hop_length == 0 or hp.n_mels == 0) {
-            return error.InvalidHParams;
-        }
-        if (hp.subs_kernel_size == 0 or hp.conv_kernel == 0) {
             return error.InvalidHParams;
         }
         if (hp.head_kind == .rnnt and (hp.joint_n_classes == 0 or hp.pred_vocab == 0 or hp.pred_hidden == 0 or hp.joint_hidden == 0)) {
@@ -392,6 +529,75 @@ const HeadWeights = union(HeadKind) {
     ctc: conformer.CtcWeights,
 };
 
+const ZapformerFrontendWeights = struct {
+    conv0_w: []const f32, // [c0, 1, 3, 3]
+    conv0_b: []const f32, // [c0]
+    conv1_w: []const f32, // [c1, c0, 3, 3]
+    conv1_b: []const f32, // [c1]
+    conv2_w: []const f32, // [c2, c1, 3, 3]
+    conv2_b: []const f32, // [c2]
+    cn_dw_w: []const f32, // [c2, 3, 3]
+    cn_dw_b: []const f32, // [c2]
+    cn_pw1_w: []const f32, // [c2_mid, c2]
+    cn_pw1_b: []const f32, // [c2_mid]
+    cn_pw2_w: []const f32, // [c2, c2_mid]
+    cn_pw2_b: []const f32, // [c2]
+    cn_mid_ch: usize,
+    out_w: WeightMatrix, // [d_model, c2 * W_out]
+    out_b: []const f32, // [d_model]
+};
+
+const ZapformerLayerWeights = struct {
+    ff1_in_w: WeightMatrix,
+    ff1_in_b: []const f32,
+    ff1_out_w: WeightMatrix,
+    ff1_out_b: []const f32,
+
+    attn_in_norm_w: []const f32,
+    attn_qk_in_w: WeightMatrix,
+    attn_qk_in_b: []const f32,
+    attn_vg_in_w: WeightMatrix,
+    attn_vg_in_b: []const f32,
+    attn_out_w: WeightMatrix,
+    attn_out_b: []const f32,
+
+    // Optional conv + ff2 (present when stage.conv_kernel > 0)
+    conv_in_w: ?WeightMatrix = null,
+    conv_in_b: ?[]const f32 = null,
+    conv_dw_w: ?[]const f32 = null,
+    conv_dw_b: ?[]const f32 = null,
+    conv_weighted_mean_w: ?[]const f32 = null,
+    conv_out_w: ?WeightMatrix = null,
+    conv_out_b: ?[]const f32 = null,
+
+    ff2_in_w: ?WeightMatrix = null,
+    ff2_in_b: ?[]const f32 = null,
+    ff2_out_w: ?WeightMatrix = null,
+    ff2_out_b: ?[]const f32 = null,
+
+    out_norm_w: []const f32,
+};
+
+const ZapformerStageWeights = struct {
+    proj_w: WeightMatrix,
+    proj_out_w: WeightMatrix,
+    layers: []ZapformerLayerWeights,
+};
+
+const EncoderWeights = union(EncoderKind) {
+    conformer: struct {
+        conv0_w: []f32,
+        conv0_b: []const f32,
+        conv2_w: []f32,
+        conv2_b: []const f32,
+        layers: []ConformerBlockWeights,
+    },
+    zapformer: struct {
+        frontend: ZapformerFrontendWeights,
+        stages: []ZapformerStageWeights,
+    },
+};
+
 pub const GigaamModel = struct {
     allocator: std.mem.Allocator,
     owned_gguf: ?gguf.GenericGguf = null,
@@ -402,14 +608,8 @@ pub const GigaamModel = struct {
     mel_fb: []const f32,
     window: []const f32,
 
-    // Pre-encode repacked Conv1d weights & biases
-    conv0_w: []f32,
-    conv0_b: []const f32,
-    conv2_w: []f32,
-    conv2_b: []const f32,
-
-    // Conformer layers
-    layers: []ConformerBlockWeights,
+    // Encoder (Conformer or Zapformer)
+    encoder: EncoderWeights,
 
     // Decoder head (RNN-T or CTC)
     head: HeadWeights,
@@ -455,76 +655,201 @@ pub const GigaamModel = struct {
         const win_len: usize = hp.win_length;
         const n_bins: usize = n_fft / 2 + 1;
         const d_model: usize = hp.d_model;
-        const d_ff: usize = hp.d_ff;
-        const conv_k: usize = hp.conv_kernel;
-        const subs_k: usize = hp.subs_kernel_size;
 
         // Frontend tensors
         const mel_fb = try loadF32Alloc(allocator, g, &f32_allocs, "frontend.mel_filterbank", n_mels * n_bins);
         const window = try loadF32Alloc(allocator, g, &f32_allocs, "frontend.window", win_len);
 
-        // Pre-encode Conv1d weights & biases
-        const conv0_raw = try (try g.requireTensor("pre_encode.conv0.weight")).copyToF32(allocator);
-        defer allocator.free(conv0_raw);
-        if (conv0_raw.len != d_model * n_mels * subs_k) return error.InvalidShape;
-        const conv0_w = try repackConv1dWeight(allocator, conv0_raw, d_model, n_mels, subs_k);
-        errdefer allocator.free(conv0_w);
-        const conv0_b = try loadF32Alloc(allocator, g, &f32_allocs, "pre_encode.conv0.bias", d_model);
-
-        const conv2_raw = try (try g.requireTensor("pre_encode.conv2.weight")).copyToF32(allocator);
-        defer allocator.free(conv2_raw);
-        if (conv2_raw.len != d_model * d_model * subs_k) return error.InvalidShape;
-        const conv2_w = try repackConv1dWeight(allocator, conv2_raw, d_model, d_model, subs_k);
-        errdefer allocator.free(conv2_w);
-        const conv2_b = try loadF32Alloc(allocator, g, &f32_allocs, "pre_encode.conv2.bias", d_model);
-
-        // Conformer encoder layers
-        const layers = try allocator.alloc(ConformerBlockWeights, hp.n_layers);
-        errdefer allocator.free(layers);
-
         var name_buf: [128]u8 = undefined;
-        for (0..hp.n_layers) |li| {
-            layers[li] = .{
-                .norm_ff1_w = try loadLayerF32(allocator, g, &f32_allocs, &name_buf, li, "norm_ff1.weight", d_model),
-                .norm_ff1_b = try loadLayerF32(allocator, g, &f32_allocs, &name_buf, li, "norm_ff1.bias", d_model),
-                .ff1_lin1_w = try loadLayerMat(g, &name_buf, li, "ff1.lin1.weight", d_ff, d_model),
-                .ff1_lin1_b = try loadLayerOptF32(allocator, g, &f32_allocs, &name_buf, li, "ff1.lin1.bias", d_ff),
-                .ff1_lin2_w = try loadLayerMat(g, &name_buf, li, "ff1.lin2.weight", d_model, d_ff),
-                .ff1_lin2_b = try loadLayerOptF32(allocator, g, &f32_allocs, &name_buf, li, "ff1.lin2.bias", d_model),
 
-                .norm_attn_w = try loadLayerF32(allocator, g, &f32_allocs, &name_buf, li, "norm_attn.weight", d_model),
-                .norm_attn_b = try loadLayerF32(allocator, g, &f32_allocs, &name_buf, li, "norm_attn.bias", d_model),
-                .attn_q_w = try loadLayerMat(g, &name_buf, li, "attn.q.weight", d_model, d_model),
-                .attn_q_b = try loadLayerOptF32(allocator, g, &f32_allocs, &name_buf, li, "attn.q.bias", d_model),
-                .attn_k_w = try loadLayerMat(g, &name_buf, li, "attn.k.weight", d_model, d_model),
-                .attn_k_b = try loadLayerOptF32(allocator, g, &f32_allocs, &name_buf, li, "attn.k.bias", d_model),
-                .attn_v_w = try loadLayerMat(g, &name_buf, li, "attn.v.weight", d_model, d_model),
-                .attn_v_b = try loadLayerOptF32(allocator, g, &f32_allocs, &name_buf, li, "attn.v.bias", d_model),
-                .attn_out_w = try loadLayerMat(g, &name_buf, li, "attn.out.weight", d_model, d_model),
-                .attn_out_b = try loadLayerOptF32(allocator, g, &f32_allocs, &name_buf, li, "attn.out.bias", d_model),
+        const encoder: EncoderWeights = switch (hp.encoder_kind) {
+            .conformer => blk: {
+                const d_ff: usize = hp.d_ff;
+                const conv_k: usize = hp.conv_kernel;
+                const subs_k: usize = hp.subs_kernel_size;
 
-                .norm_conv_w = try loadLayerF32(allocator, g, &f32_allocs, &name_buf, li, "norm_conv.weight", d_model),
-                .norm_conv_b = try loadLayerF32(allocator, g, &f32_allocs, &name_buf, li, "norm_conv.bias", d_model),
-                .conv_pw1_w = try loadLayerMat(g, &name_buf, li, "conv.pw1.weight", 2 * d_model, d_model),
-                .conv_pw1_b = try loadLayerOptF32(allocator, g, &f32_allocs, &name_buf, li, "conv.pw1.bias", 2 * d_model),
-                .conv_dw_w = try loadLayerF32(allocator, g, &f32_allocs, &name_buf, li, "conv.dw.weight", d_model * conv_k),
-                .conv_dw_b = try loadLayerOptF32(allocator, g, &f32_allocs, &name_buf, li, "conv.dw.bias", d_model),
-                .conv_ln_w = try loadLayerF32(allocator, g, &f32_allocs, &name_buf, li, "conv.ln.weight", d_model),
-                .conv_ln_b = try loadLayerF32(allocator, g, &f32_allocs, &name_buf, li, "conv.ln.bias", d_model),
-                .conv_pw2_w = try loadLayerMat(g, &name_buf, li, "conv.pw2.weight", d_model, d_model),
-                .conv_pw2_b = try loadLayerOptF32(allocator, g, &f32_allocs, &name_buf, li, "conv.pw2.bias", d_model),
+                const conv0_raw = try dequantTensorToF32(allocator, try g.requireTensor("pre_encode.conv0.weight"));
+                defer allocator.free(conv0_raw);
+                if (conv0_raw.len != d_model * n_mels * subs_k) return error.InvalidShape;
+                const conv0_w = try repackConv1dWeight(allocator, conv0_raw, d_model, n_mels, subs_k);
+                errdefer allocator.free(conv0_w);
+                const conv0_b = try loadF32Alloc(allocator, g, &f32_allocs, "pre_encode.conv0.bias", d_model);
 
-                .norm_ff2_w = try loadLayerF32(allocator, g, &f32_allocs, &name_buf, li, "norm_ff2.weight", d_model),
-                .norm_ff2_b = try loadLayerF32(allocator, g, &f32_allocs, &name_buf, li, "norm_ff2.bias", d_model),
-                .ff2_lin1_w = try loadLayerMat(g, &name_buf, li, "ff2.lin1.weight", d_ff, d_model),
-                .ff2_lin1_b = try loadLayerOptF32(allocator, g, &f32_allocs, &name_buf, li, "ff2.lin1.bias", d_ff),
-                .ff2_lin2_w = try loadLayerMat(g, &name_buf, li, "ff2.lin2.weight", d_model, d_ff),
-                .ff2_lin2_b = try loadLayerOptF32(allocator, g, &f32_allocs, &name_buf, li, "ff2.lin2.bias", d_model),
+                const conv2_raw = try dequantTensorToF32(allocator, try g.requireTensor("pre_encode.conv2.weight"));
+                defer allocator.free(conv2_raw);
+                if (conv2_raw.len != d_model * d_model * subs_k) return error.InvalidShape;
+                const conv2_w = try repackConv1dWeight(allocator, conv2_raw, d_model, d_model, subs_k);
+                errdefer allocator.free(conv2_w);
+                const conv2_b = try loadF32Alloc(allocator, g, &f32_allocs, "pre_encode.conv2.bias", d_model);
 
-                .norm_out_w = try loadLayerF32(allocator, g, &f32_allocs, &name_buf, li, "norm_out.weight", d_model),
-                .norm_out_b = try loadLayerF32(allocator, g, &f32_allocs, &name_buf, li, "norm_out.bias", d_model),
-            };
-        }
+                const layers = try allocator.alloc(ConformerBlockWeights, hp.n_layers);
+                errdefer allocator.free(layers);
+
+                for (0..hp.n_layers) |li| {
+                    layers[li] = .{
+                        .norm_ff1_w = try loadLayerF32(allocator, g, &f32_allocs, &name_buf, li, "norm_ff1.weight", d_model),
+                        .norm_ff1_b = try loadLayerF32(allocator, g, &f32_allocs, &name_buf, li, "norm_ff1.bias", d_model),
+                        .ff1_lin1_w = try loadLayerMat(g, &name_buf, li, "ff1.lin1.weight", d_ff, d_model),
+                        .ff1_lin1_b = try loadLayerOptF32(allocator, g, &f32_allocs, &name_buf, li, "ff1.lin1.bias", d_ff),
+                        .ff1_lin2_w = try loadLayerMat(g, &name_buf, li, "ff1.lin2.weight", d_model, d_ff),
+                        .ff1_lin2_b = try loadLayerOptF32(allocator, g, &f32_allocs, &name_buf, li, "ff1.lin2.bias", d_model),
+
+                        .norm_attn_w = try loadLayerF32(allocator, g, &f32_allocs, &name_buf, li, "norm_attn.weight", d_model),
+                        .norm_attn_b = try loadLayerF32(allocator, g, &f32_allocs, &name_buf, li, "norm_attn.bias", d_model),
+                        .attn_q_w = try loadLayerMat(g, &name_buf, li, "attn.q.weight", d_model, d_model),
+                        .attn_q_b = try loadLayerOptF32(allocator, g, &f32_allocs, &name_buf, li, "attn.q.bias", d_model),
+                        .attn_k_w = try loadLayerMat(g, &name_buf, li, "attn.k.weight", d_model, d_model),
+                        .attn_k_b = try loadLayerOptF32(allocator, g, &f32_allocs, &name_buf, li, "attn.k.bias", d_model),
+                        .attn_v_w = try loadLayerMat(g, &name_buf, li, "attn.v.weight", d_model, d_model),
+                        .attn_v_b = try loadLayerOptF32(allocator, g, &f32_allocs, &name_buf, li, "attn.v.bias", d_model),
+                        .attn_out_w = try loadLayerMat(g, &name_buf, li, "attn.out.weight", d_model, d_model),
+                        .attn_out_b = try loadLayerOptF32(allocator, g, &f32_allocs, &name_buf, li, "attn.out.bias", d_model),
+
+                        .norm_conv_w = try loadLayerF32(allocator, g, &f32_allocs, &name_buf, li, "norm_conv.weight", d_model),
+                        .norm_conv_b = try loadLayerF32(allocator, g, &f32_allocs, &name_buf, li, "norm_conv.bias", d_model),
+                        .conv_pw1_w = try loadLayerMat(g, &name_buf, li, "conv.pw1.weight", 2 * d_model, d_model),
+                        .conv_pw1_b = try loadLayerOptF32(allocator, g, &f32_allocs, &name_buf, li, "conv.pw1.bias", 2 * d_model),
+                        .conv_dw_w = try loadLayerF32(allocator, g, &f32_allocs, &name_buf, li, "conv.dw.weight", d_model * conv_k),
+                        .conv_dw_b = try loadLayerOptF32(allocator, g, &f32_allocs, &name_buf, li, "conv.dw.bias", d_model),
+                        .conv_ln_w = try loadLayerF32(allocator, g, &f32_allocs, &name_buf, li, "conv.ln.weight", d_model),
+                        .conv_ln_b = try loadLayerF32(allocator, g, &f32_allocs, &name_buf, li, "conv.ln.bias", d_model),
+                        .conv_pw2_w = try loadLayerMat(g, &name_buf, li, "conv.pw2.weight", d_model, d_model),
+                        .conv_pw2_b = try loadLayerOptF32(allocator, g, &f32_allocs, &name_buf, li, "conv.pw2.bias", d_model),
+
+                        .norm_ff2_w = try loadLayerF32(allocator, g, &f32_allocs, &name_buf, li, "norm_ff2.weight", d_model),
+                        .norm_ff2_b = try loadLayerF32(allocator, g, &f32_allocs, &name_buf, li, "norm_ff2.bias", d_model),
+                        .ff2_lin1_w = try loadLayerMat(g, &name_buf, li, "ff2.lin1.weight", d_ff, d_model),
+                        .ff2_lin1_b = try loadLayerOptF32(allocator, g, &f32_allocs, &name_buf, li, "ff2.lin1.bias", d_ff),
+                        .ff2_lin2_w = try loadLayerMat(g, &name_buf, li, "ff2.lin2.weight", d_model, d_ff),
+                        .ff2_lin2_b = try loadLayerOptF32(allocator, g, &f32_allocs, &name_buf, li, "ff2.lin2.bias", d_model),
+
+                        .norm_out_w = try loadLayerF32(allocator, g, &f32_allocs, &name_buf, li, "norm_out.weight", d_model),
+                        .norm_out_b = try loadLayerF32(allocator, g, &f32_allocs, &name_buf, li, "norm_out.bias", d_model),
+                    };
+                }
+
+                break :blk .{ .conformer = .{
+                    .conv0_w = conv0_w,
+                    .conv0_b = conv0_b,
+                    .conv2_w = conv2_w,
+                    .conv2_b = conv2_b,
+                    .layers = layers,
+                } };
+            },
+            .zapformer => blk: {
+                const c0: usize = hp.zap_frontend_channels[0];
+                const c1: usize = hp.zap_frontend_channels[1];
+                const c2: usize = hp.zap_frontend_channels[2];
+                const w1 = (n_mels - 3) / 2 + 1;
+                const w2 = (w1 - 3) / 2 + 1;
+                const flat_dim = c2 * w2;
+
+                const pw1_tv = try g.requireTensor("enc.frontend.convnext.conv.pw1.weight");
+                const cn_mid_ch: usize = @intCast(pw1_tv.dims[3]);
+
+                const fe = ZapformerFrontendWeights{
+                    .conv0_w = try loadF32Alloc(allocator, g, &f32_allocs, "enc.frontend.conv.0.weight", c0 * 1 * 3 * 3),
+                    .conv0_b = try loadF32Alloc(allocator, g, &f32_allocs, "enc.frontend.conv.0.bias", c0),
+                    .conv1_w = try loadF32Alloc(allocator, g, &f32_allocs, "enc.frontend.conv.1.weight", c1 * c0 * 3 * 3),
+                    .conv1_b = try loadF32Alloc(allocator, g, &f32_allocs, "enc.frontend.conv.1.bias", c1),
+                    .conv2_w = try loadF32Alloc(allocator, g, &f32_allocs, "enc.frontend.conv.2.weight", c2 * c1 * 3 * 3),
+                    .conv2_b = try loadF32Alloc(allocator, g, &f32_allocs, "enc.frontend.conv.2.bias", c2),
+                    .cn_dw_w = try loadF32Alloc(allocator, g, &f32_allocs, "enc.frontend.convnext.conv.dw.weight", c2 * 3 * 3),
+                    .cn_dw_b = try loadF32Alloc(allocator, g, &f32_allocs, "enc.frontend.convnext.conv.dw.bias", c2),
+                    .cn_pw1_w = try loadF32Alloc(allocator, g, &f32_allocs, "enc.frontend.convnext.conv.pw1.weight", cn_mid_ch * c2),
+                    .cn_pw1_b = try loadF32Alloc(allocator, g, &f32_allocs, "enc.frontend.convnext.conv.pw1.bias", cn_mid_ch),
+                    .cn_pw2_w = try loadF32Alloc(allocator, g, &f32_allocs, "enc.frontend.convnext.conv.pw2.weight", c2 * cn_mid_ch),
+                    .cn_pw2_b = try loadF32Alloc(allocator, g, &f32_allocs, "enc.frontend.convnext.conv.pw2.bias", c2),
+                    .cn_mid_ch = cn_mid_ch,
+                    .out_w = try WeightMatrix.fromTensorView(try g.requireTensor("enc.frontend.out.weight"), d_model, flat_dim),
+                    .out_b = try loadF32Alloc(allocator, g, &f32_allocs, "enc.frontend.out.bias", d_model),
+                };
+
+                const stages = try allocator.alloc(ZapformerStageWeights, hp.zap_n_stages);
+                var loaded_stages: usize = 0;
+                errdefer {
+                    for (stages[0..loaded_stages]) |st| allocator.free(st.layers);
+                    allocator.free(stages);
+                }
+
+                for (0..hp.zap_n_stages) |s| {
+                    const scfg = hp.zap_stages[s];
+                    const dim: usize = scfg.dim;
+                    const ds: usize = scfg.downsampling;
+                    const in_dim: usize = d_model * ds;
+                    const ff_dim: usize = dim * scfg.ff_mult;
+                    const dq: usize = @as(usize, scfg.n_heads) * scfg.qdim;
+                    const dv: usize = @as(usize, scfg.n_heads) * scfg.vdim;
+
+                    const proj_name = std.fmt.bufPrint(&name_buf, "enc.stages.{d}.proj.weight", .{s}) catch unreachable;
+                    const proj_w = try WeightMatrix.fromTensorView(try g.requireTensor(proj_name), dim, in_dim);
+                    const proj_out_name = std.fmt.bufPrint(&name_buf, "enc.stages.{d}.proj_out.weight", .{s}) catch unreachable;
+                    const proj_out_w = try WeightMatrix.fromTensorView(try g.requireTensor(proj_out_name), in_dim, dim);
+
+                    const layers = try allocator.alloc(ZapformerLayerWeights, scfg.n_layers);
+                    errdefer allocator.free(layers);
+
+                    for (0..scfg.n_layers) |l| {
+                        var lw = ZapformerLayerWeights{
+                            .ff1_in_w = try loadZapLayerMat(g, &name_buf, s, l, "ff1.in.weight", ff_dim, dim),
+                            .ff1_in_b = try loadZapLayerF32(allocator, g, &f32_allocs, &name_buf, s, l, "ff1.in.bias", ff_dim),
+                            .ff1_out_w = try loadZapLayerMat(g, &name_buf, s, l, "ff1.out.weight", dim, ff_dim),
+                            .ff1_out_b = try loadZapLayerF32(allocator, g, &f32_allocs, &name_buf, s, l, "ff1.out.bias", dim),
+
+                            .attn_in_norm_w = try loadZapLayerF32(allocator, g, &f32_allocs, &name_buf, s, l, "attn.in_norm.weight", dim),
+                            .attn_qk_in_w = try loadZapLayerMat(g, &name_buf, s, l, "attn.qk_in.weight", 2 * dq, dim),
+                            .attn_qk_in_b = try loadZapLayerF32(allocator, g, &f32_allocs, &name_buf, s, l, "attn.qk_in.bias", 2 * dq),
+                            .attn_vg_in_w = try loadZapLayerMat(g, &name_buf, s, l, "attn.vg_in.weight", 3 * dv, dim),
+                            .attn_vg_in_b = try loadZapLayerF32(allocator, g, &f32_allocs, &name_buf, s, l, "attn.vg_in.bias", 3 * dv),
+                            .attn_out_w = try loadZapLayerMat(g, &name_buf, s, l, "attn.out.weight", dim, dv),
+                            .attn_out_b = try loadZapLayerF32(allocator, g, &f32_allocs, &name_buf, s, l, "attn.out.bias", dim),
+
+                            .out_norm_w = try loadZapLayerF32(allocator, g, &f32_allocs, &name_buf, s, l, "out_norm.weight", dim),
+                        };
+
+                        if (scfg.conv_kernel > 0) {
+                            lw.conv_in_w = try loadZapLayerMat(g, &name_buf, s, l, "conv_in.weight", 2 * dim, dim);
+                            lw.conv_in_b = try loadZapLayerF32(allocator, g, &f32_allocs, &name_buf, s, l, "conv_in.bias", 2 * dim);
+                            lw.conv_dw_w = try loadZapLayerF32(allocator, g, &f32_allocs, &name_buf, s, l, "conv.dw.weight", dim * scfg.conv_kernel);
+                            lw.conv_dw_b = try loadZapLayerF32(allocator, g, &f32_allocs, &name_buf, s, l, "conv.dw.bias", dim);
+                            lw.conv_weighted_mean_w = try loadZapLayerF32(allocator, g, &f32_allocs, &name_buf, s, l, "conv.weighted_mean.weight", dim);
+                            lw.conv_out_w = try loadZapLayerMat(g, &name_buf, s, l, "conv_out.weight", dim, dim);
+                            lw.conv_out_b = try loadZapLayerF32(allocator, g, &f32_allocs, &name_buf, s, l, "conv_out.bias", dim);
+
+                            lw.ff2_in_w = try loadZapLayerMat(g, &name_buf, s, l, "ff2.in.weight", ff_dim, dim);
+                            lw.ff2_in_b = try loadZapLayerF32(allocator, g, &f32_allocs, &name_buf, s, l, "ff2.in.bias", ff_dim);
+                            lw.ff2_out_w = try loadZapLayerMat(g, &name_buf, s, l, "ff2.out.weight", dim, ff_dim);
+                            lw.ff2_out_b = try loadZapLayerF32(allocator, g, &f32_allocs, &name_buf, s, l, "ff2.out.bias", dim);
+                        }
+
+                        layers[l] = lw;
+                    }
+
+                    stages[s] = .{
+                        .proj_w = proj_w,
+                        .proj_out_w = proj_out_w,
+                        .layers = layers,
+                    };
+                    loaded_stages += 1;
+                }
+
+                break :blk .{ .zapformer = .{
+                    .frontend = fe,
+                    .stages = stages,
+                } };
+            },
+        };
+        errdefer switch (encoder) {
+            .conformer => |c| {
+                allocator.free(c.layers);
+                allocator.free(c.conv0_w);
+                allocator.free(c.conv2_w);
+            },
+            .zapformer => |z| {
+                for (z.stages) |st| allocator.free(st.layers);
+                allocator.free(z.stages);
+            },
+        };
 
         // Decoder head weights
         const head: HeadWeights = switch (hp.head_kind) {
@@ -534,17 +859,37 @@ pub const GigaamModel = struct {
                 const joint_h: usize = hp.joint_hidden;
                 const joint_c: usize = hp.joint_n_classes;
 
-                const pred_embed = try loadF32Alloc(allocator, g, &f32_allocs, "pred.embed", pred_v * pred_h);
+                const embed_tv = g.getTensor("pred.embed.weight") orelse try g.requireTensor("pred.embed");
+                const pred_embed = try dequantTensorToF32(allocator, embed_tv);
+                errdefer allocator.free(pred_embed);
+                if (pred_embed.len != pred_v * pred_h) return error.InvalidShape;
+                try f32_allocs.append(allocator, pred_embed);
+
                 const lstm_layers = try allocator.alloc(conformer.LstmLayerWeights, hp.pred_n_layers);
                 errdefer allocator.free(lstm_layers);
 
                 for (0..hp.pred_n_layers) |l| {
-                    const n_ih = std.fmt.bufPrint(&name_buf, "pred.lstm.{d}.w_ih", .{l}) catch unreachable;
-                    const w_ih = try WeightMatrix.fromTensorView(try g.requireTensor(n_ih), 4 * pred_h, pred_h);
-                    const n_hh = std.fmt.bufPrint(&name_buf, "pred.lstm.{d}.w_hh", .{l}) catch unreachable;
-                    const w_hh = try WeightMatrix.fromTensorView(try g.requireTensor(n_hh), 4 * pred_h, pred_h);
-                    const n_b = std.fmt.bufPrint(&name_buf, "pred.lstm.{d}.b", .{l}) catch unreachable;
-                    const b = try loadF32Alloc(allocator, g, &f32_allocs, n_b, 4 * pred_h);
+                    const n_wx = std.fmt.bufPrint(&name_buf, "pred.lstm.{d}.Wx", .{l}) catch unreachable;
+                    const tv_ih = g.getTensor(n_wx) orelse blk_ih: {
+                        const n_ih = std.fmt.bufPrint(&name_buf, "pred.lstm.{d}.w_ih", .{l}) catch unreachable;
+                        break :blk_ih try g.requireTensor(n_ih);
+                    };
+                    const w_ih = try WeightMatrix.fromTensorView(tv_ih, 4 * pred_h, pred_h);
+
+                    const n_wh = std.fmt.bufPrint(&name_buf, "pred.lstm.{d}.Wh", .{l}) catch unreachable;
+                    const tv_hh = g.getTensor(n_wh) orelse blk_hh: {
+                        const n_hh = std.fmt.bufPrint(&name_buf, "pred.lstm.{d}.w_hh", .{l}) catch unreachable;
+                        break :blk_hh try g.requireTensor(n_hh);
+                    };
+                    const w_hh = try WeightMatrix.fromTensorView(tv_hh, 4 * pred_h, pred_h);
+
+                    const n_bias = std.fmt.bufPrint(&name_buf, "pred.lstm.{d}.bias", .{l}) catch unreachable;
+                    const b = if (g.getTensor(n_bias)) |_|
+                        try loadF32Alloc(allocator, g, &f32_allocs, n_bias, 4 * pred_h)
+                    else blk_b: {
+                        const n_b = std.fmt.bufPrint(&name_buf, "pred.lstm.{d}.b", .{l}) catch unreachable;
+                        break :blk_b try loadF32Alloc(allocator, g, &f32_allocs, n_b, 4 * pred_h);
+                    };
                     lstm_layers[l] = .{ .w_ih = w_ih, .w_hh = w_hh, .b = b };
                 }
 
@@ -554,6 +899,8 @@ pub const GigaamModel = struct {
                 const joint_pred_b = try loadOptF32Alloc(allocator, g, &f32_allocs, "joint.pred.bias", joint_h);
                 const joint_out_w = try WeightMatrix.fromTensorView(try g.requireTensor("joint.out.weight"), joint_c, joint_h);
                 const joint_out_b = try loadOptF32Alloc(allocator, g, &f32_allocs, "joint.out.bias", joint_c);
+
+                const blank_id: u32 = hp.blank_token_id orelse @intCast(joint_c - 1);
 
                 break :blk .{ .rnnt = .{
                     .lstm_layers = lstm_layers,
@@ -568,7 +915,7 @@ pub const GigaamModel = struct {
                         .joint_pred_b = joint_pred_b,
                         .joint_out_w = joint_out_w,
                         .joint_out_b = joint_out_b,
-                        .blank_id = @intCast(joint_c - 1),
+                        .blank_id = blank_id,
                         .max_symbols_per_step = hp.rnnt_max_symbols,
                     },
                 } };
@@ -577,10 +924,11 @@ pub const GigaamModel = struct {
                 const ctc_c: usize = hp.ctc_n_classes;
                 const ctc_w = try WeightMatrix.fromTensorView(try g.requireTensor("ctc.weight"), ctc_c, d_model);
                 const ctc_b = try loadOptF32Alloc(allocator, g, &f32_allocs, "ctc.bias", ctc_c);
+                const blank_id: u32 = hp.blank_token_id orelse @intCast(ctc_c - 1);
                 break :blk .{ .ctc = .{
                     .w = ctc_w,
                     .b = ctc_b,
-                    .blank_id = @intCast(ctc_c - 1),
+                    .blank_id = blank_id,
                 } };
             },
         };
@@ -604,11 +952,7 @@ pub const GigaamModel = struct {
             .vocab_tokens = g.tokens,
             .mel_fb = mel_fb,
             .window = window,
-            .conv0_w = conv0_w,
-            .conv0_b = conv0_b,
-            .conv2_w = conv2_w,
-            .conv2_b = conv2_b,
-            .layers = layers,
+            .encoder = encoder,
             .head = head,
             .f32_allocs = f32_allocs,
             .pool = pool,
@@ -625,9 +969,17 @@ pub const GigaamModel = struct {
             .rnnt => |r| self.allocator.free(r.lstm_layers),
             .ctc => {},
         }
-        self.allocator.free(self.layers);
-        self.allocator.free(self.conv0_w);
-        self.allocator.free(self.conv2_w);
+        switch (self.encoder) {
+            .conformer => |c| {
+                self.allocator.free(c.layers);
+                self.allocator.free(c.conv0_w);
+                self.allocator.free(c.conv2_w);
+            },
+            .zapformer => |z| {
+                for (z.stages) |st| self.allocator.free(st.layers);
+                self.allocator.free(z.stages);
+            },
+        }
         for (self.f32_allocs.items) |buf| {
             self.allocator.free(buf);
         }
@@ -677,53 +1029,71 @@ pub const GigaamModel = struct {
             defer mel.deinit(allocator);
             if (mel.n_frames == 0) continue;
 
-            // Pre-encode: 2x Conv1d(k=subs_kernel_size, stride=2, pad=k/2) + ReLU
-            const sub0 = try subsamplingConv1d(
-                allocator,
-                mel.data,
-                mel.n_frames,
-                self.hparams.n_mels,
-                self.conv0_w,
-                self.conv0_b,
-                self.hparams.d_model,
-                self.hparams.subs_kernel_size,
-            );
-            defer allocator.free(sub0.data);
-            if (sub0.t_out == 0) continue;
+            const EncOut = struct { data: []f32, t_enc: usize };
+            const enc_out: EncOut = switch (self.encoder) {
+                .conformer => |*c| blk: {
+                    // Pre-encode: 2x Conv1d(k=subs_kernel_size, stride=2, pad=k/2) + ReLU
+                    const sub0 = try subsamplingConv1d(
+                        allocator,
+                        mel.data,
+                        mel.n_frames,
+                        self.hparams.n_mels,
+                        c.conv0_w,
+                        c.conv0_b,
+                        self.hparams.d_model,
+                        self.hparams.subs_kernel_size,
+                    );
+                    defer allocator.free(sub0.data);
+                    if (sub0.t_out == 0) continue;
 
-            const sub2 = try subsamplingConv1d(
-                allocator,
-                sub0.data,
-                sub0.t_out,
-                self.hparams.d_model,
-                self.conv2_w,
-                self.conv2_b,
-                self.hparams.d_model,
-                self.hparams.subs_kernel_size,
-            );
-            defer allocator.free(sub2.data);
-            if (sub2.t_out == 0) continue;
+                    const sub2 = try subsamplingConv1d(
+                        allocator,
+                        sub0.data,
+                        sub0.t_out,
+                        self.hparams.d_model,
+                        c.conv2_w,
+                        c.conv2_b,
+                        self.hparams.d_model,
+                        self.hparams.subs_kernel_size,
+                    );
+                    errdefer allocator.free(sub2.data);
+                    if (sub2.t_out == 0) {
+                        allocator.free(sub2.data);
+                        continue;
+                    }
 
-            const t_enc = sub2.t_out;
-            const cfg = ConformerConfig{
-                .d_model = self.hparams.d_model,
-                .n_heads = self.hparams.n_heads,
-                .d_ff = self.hparams.d_ff,
-                .conv_kernel = self.hparams.conv_kernel,
+                    const t_enc = sub2.t_out;
+                    const cfg = ConformerConfig{
+                        .d_model = self.hparams.d_model,
+                        .n_heads = self.hparams.n_heads,
+                        .d_ff = self.hparams.d_ff,
+                        .conv_kernel = self.hparams.conv_kernel,
+                    };
+
+                    var rope = try RopeTable.init(allocator, t_enc, cfg.headDim(), cfg.rope_base);
+                    defer rope.deinit(allocator);
+                    var scratch = try ConformerScratch.init(allocator, t_enc, cfg);
+                    defer scratch.deinit(allocator);
+
+                    for (c.layers) |*layer_w| {
+                        conformer.forwardConformerBlock(sub2.data, t_enc, cfg, layer_w, &rope, &scratch, self.pool);
+                    }
+                    break :blk .{ .data = sub2.data, .t_enc = t_enc };
+                },
+                .zapformer => |*z| blk: {
+                    const out = try forwardZapformerEncoder(allocator, mel.data, mel.n_frames, self.hparams, z.frontend, z.stages, self.pool);
+                    if (out.t_enc == 0) {
+                        allocator.free(out.data);
+                        continue;
+                    }
+                    break :blk .{ .data = out.data, .t_enc = out.t_enc };
+                },
             };
-
-            var rope = try RopeTable.init(allocator, t_enc, cfg.headDim(), cfg.rope_base);
-            defer rope.deinit(allocator);
-            var scratch = try ConformerScratch.init(allocator, t_enc, cfg);
-            defer scratch.deinit(allocator);
-
-            for (self.layers) |*layer_w| {
-                conformer.forwardConformerBlock(sub2.data, t_enc, cfg, layer_w, &rope, &scratch, self.pool);
-            }
+            defer allocator.free(enc_out.data);
 
             var dec = switch (self.head) {
-                .rnnt => |*r| try conformer.decodeRnntGreedy(allocator, sub2.data, t_enc, self.hparams.d_model, &r.weights),
-                .ctc => |*c| try conformer.decodeCtcGreedy(allocator, sub2.data, t_enc, self.hparams.d_model, c),
+                .rnnt => |*r| try conformer.decodeRnntGreedy(allocator, enc_out.data, enc_out.t_enc, self.hparams.d_model, &r.weights),
+                .ctc => |*c| try conformer.decodeCtcGreedy(allocator, enc_out.data, enc_out.t_enc, self.hparams.d_model, c),
             };
             defer dec.deinit(allocator);
 
@@ -731,7 +1101,7 @@ pub const GigaamModel = struct {
             for (dec.frames) |fr| {
                 try all_frames.append(allocator, fr + frame_offset);
             }
-            frame_offset += @intCast(t_enc);
+            frame_offset += @intCast(enc_out.t_enc);
         }
 
         const text = try detokenizeSentencePiece(allocator, all_tokens.items, self.vocab_tokens);
@@ -746,8 +1116,650 @@ pub const GigaamModel = struct {
 };
 
 // ============================================================================
-// 5. Tensor Loading Helpers
+// 5. Zapformer Forward Pass & Tensor / GGUF Array Loading Helpers
 // ============================================================================
+
+inline fn silu(x: f32) f32 {
+    return x / (1.0 + @exp(-x));
+}
+
+inline fn sigmoid(x: f32) f32 {
+    return 1.0 / (1.0 + @exp(-x));
+}
+
+/// Conv2d on `[C_in, H_in, W_in]` -> `[C_out, H_out, W_out]` with weight `[C_out, C_in, KH, KW]` (KH=KW=3).
+fn zapConv2d3x3(
+    allocator: std.mem.Allocator,
+    input: []const f32,
+    c_in: usize,
+    h_in: usize,
+    w_in: usize,
+    weight: []const f32,
+    bias: []const f32,
+    c_out: usize,
+    stride_h: usize,
+    stride_w: usize,
+    pad_top: usize,
+    pad_bottom: usize,
+    pad_left: usize,
+    pad_right: usize,
+    apply_silu: bool,
+) !struct { data: []f32, h_out: usize, w_out: usize } {
+    if (h_in + pad_top + pad_bottom < 3 or w_in + pad_left + pad_right < 3) {
+        return .{ .data = try allocator.alloc(f32, 0), .h_out = 0, .w_out = 0 };
+    }
+    const h_out = (h_in + pad_top + pad_bottom - 3) / stride_h + 1;
+    const w_out = (w_in + pad_left + pad_right - 3) / stride_w + 1;
+    const out = try allocator.alloc(f32, c_out * h_out * w_out);
+    errdefer allocator.free(out);
+
+    const h_in_i: isize = @intCast(h_in);
+    const w_in_i: isize = @intCast(w_in);
+    const pt_i: isize = @intCast(pad_top);
+    const pl_i: isize = @intCast(pad_left);
+
+    for (0..c_out) |oc| {
+        const b = bias[oc];
+        for (0..h_out) |oh| {
+            const ih_base: isize = @as(isize, @intCast(oh * stride_h)) - pt_i;
+            for (0..w_out) |ow| {
+                const iw_base: isize = @as(isize, @intCast(ow * stride_w)) - pl_i;
+                var acc: f32 = b;
+                for (0..c_in) |ic| {
+                    const w_off = (oc * c_in + ic) * 9;
+                    const x_ch = ic * h_in * w_in;
+                    for (0..3) |kh| {
+                        const ih = ih_base + @as(isize, @intCast(kh));
+                        if (ih < 0 or ih >= h_in_i) continue;
+                        const x_row = x_ch + @as(usize, @intCast(ih)) * w_in;
+                        const wk_row = w_off + kh * 3;
+                        for (0..3) |kw| {
+                            const iw = iw_base + @as(isize, @intCast(kw));
+                            if (iw < 0 or iw >= w_in_i) continue;
+                            acc = @mulAdd(f32, input[x_row + @as(usize, @intCast(iw))], weight[wk_row + kw], acc);
+                        }
+                    }
+                }
+                out[(oc * h_out + oh) * w_out + ow] = if (apply_silu) silu(acc) else acc;
+            }
+        }
+    }
+    return .{ .data = out, .h_out = h_out, .w_out = w_out };
+}
+
+fn zapRmsNormRows(dst: []f32, src: []const f32, weight: []const f32, n_rows: usize, dim: usize, eps: f32) void {
+    const inv_d: f32 = 1.0 / @as(f32, @floatFromInt(dim));
+    const V8 = @Vector(8, f32);
+    for (0..n_rows) |t| {
+        const s = src[t * dim ..][0..dim];
+        const d = dst[t * dim ..][0..dim];
+        var v_sum: V8 = @splat(0.0);
+        var i: usize = 0;
+        while (i + 7 < dim) : (i += 8) {
+            const xv: V8 = s[i..][0..8].*;
+            v_sum = @mulAdd(V8, xv, xv, v_sum);
+        }
+        var ss: f32 = @reduce(.Add, v_sum);
+        while (i < dim) : (i += 1) ss = @mulAdd(f32, s[i], s[i], ss);
+        const inv_rms: f32 = 1.0 / @sqrt(ss * inv_d + eps);
+        const v_inv: V8 = @splat(inv_rms);
+        i = 0;
+        while (i + 7 < dim) : (i += 8) {
+            const xv: V8 = s[i..][0..8].*;
+            const wv: V8 = weight[i..][0..8].*;
+            d[i..][0..8].* = xv * v_inv * wv;
+        }
+        while (i < dim) : (i += 1) d[i] = s[i] * inv_rms * weight[i];
+    }
+}
+
+fn zapMatMul(
+    allocator: std.mem.Allocator,
+    w: WeightMatrix,
+    pool: ?*kernels.ThreadPool,
+    y_out: []f32,
+    x_mat: []const f32,
+    n_tokens: usize,
+    bias: ?[]const f32,
+) !void {
+    if (w.needsPacked() and n_tokens >= 4) {
+        const n_blocks = w.in_dim / 32;
+        const n_groups = (n_tokens + 3) / 4;
+        const packed_act = try allocator.alloc(kernels.PackedAct4, n_groups * n_blocks);
+        defer allocator.free(packed_act);
+        kernels.quantizeMatrixPacked4(x_mat.ptr, packed_act.ptr, n_tokens, w.in_dim);
+        w.matMul(pool, y_out, x_mat, packed_act, n_tokens, bias);
+    } else {
+        w.matMul(pool, y_out, x_mat, null, n_tokens, bias);
+    }
+}
+
+fn applyZapRopeInterleaved(
+    qk: []f32,
+    t_len: usize,
+    n_heads: usize,
+    qdim: usize,
+    cos_tab: []const f32,
+    sin_tab: []const f32,
+) void {
+    const half = qdim / 2;
+    const stride_t = 2 * n_heads * qdim;
+    for (0..t_len) |t| {
+        const c_row = cos_tab[t * half ..][0..half];
+        const s_row = sin_tab[t * half ..][0..half];
+        const row = qk[t * stride_t ..][0..stride_t];
+        for (0..2 * n_heads) |h| {
+            const head = row[h * qdim ..][0..qdim];
+            for (0..half) |i| {
+                const x0 = head[2 * i];
+                const x1 = head[2 * i + 1];
+                const c = c_row[i];
+                const s = s_row[i];
+                head[2 * i] = x0 * c - x1 * s;
+                head[2 * i + 1] = x0 * s + x1 * c;
+            }
+        }
+    }
+}
+
+fn forwardZapformerEncoder(
+    allocator: std.mem.Allocator,
+    mel_data: []const f32,
+    t_mel: usize,
+    hp: GigaamHParams,
+    fe: ZapformerFrontendWeights,
+    stages: []const ZapformerStageWeights,
+    pool: ?*kernels.ThreadPool,
+) !struct { data: []f32, t_enc: usize } {
+    const n_mels: usize = hp.n_mels;
+    const d_model: usize = hp.d_model;
+    const c0: usize = hp.zap_frontend_channels[0];
+    const c1: usize = hp.zap_frontend_channels[1];
+    const c2: usize = hp.zap_frontend_channels[2];
+
+    // 1. Frontend: 3x Conv2d + ConvNeXt + Linear -> [t_enc, d_model]
+    const conv0 = try zapConv2d3x3(
+        allocator,
+        mel_data,
+        1,
+        t_mel,
+        n_mels,
+        fe.conv0_w,
+        fe.conv0_b,
+        c0,
+        1,
+        1,
+        if (hp.zap_causal_frontend) 2 else 1,
+        if (hp.zap_causal_frontend) 0 else 1,
+        1,
+        1,
+        true,
+    );
+    defer allocator.free(conv0.data);
+    if (conv0.h_out == 0 or conv0.w_out == 0) return .{ .data = try allocator.alloc(f32, 0), .t_enc = 0 };
+
+    const conv1 = try zapConv2d3x3(
+        allocator,
+        conv0.data,
+        c0,
+        conv0.h_out,
+        conv0.w_out,
+        fe.conv1_w,
+        fe.conv1_b,
+        c1,
+        2,
+        2,
+        1,
+        1,
+        0,
+        0,
+        true,
+    );
+    defer allocator.free(conv1.data);
+    if (conv1.h_out == 0 or conv1.w_out == 0) return .{ .data = try allocator.alloc(f32, 0), .t_enc = 0 };
+
+    const conv2 = try zapConv2d3x3(
+        allocator,
+        conv1.data,
+        c1,
+        conv1.h_out,
+        conv1.w_out,
+        fe.conv2_w,
+        fe.conv2_b,
+        c2,
+        2,
+        2,
+        1,
+        1,
+        0,
+        0,
+        true,
+    );
+    defer allocator.free(conv2.data);
+    if (conv2.h_out == 0 or conv2.w_out == 0) return .{ .data = try allocator.alloc(f32, 0), .t_enc = 0 };
+
+    const t_orig = conv2.h_out;
+    const w_out = conv2.w_out;
+
+    // ConvNeXt: dw 3x3 + pw1 1x1 + SiLU + pw2 1x1 + residual
+    const dw_out = try allocator.alloc(f32, c2 * t_orig * w_out);
+    defer allocator.free(dw_out);
+    {
+        const pt_i: isize = if (hp.zap_causal_frontend) 2 else 1;
+        const h_i: isize = @intCast(t_orig);
+        const w_i: isize = @intCast(w_out);
+        for (0..c2) |c| {
+            const b = fe.cn_dw_b[c];
+            const w_off = c * 9;
+            const ch_off = c * t_orig * w_out;
+            for (0..t_orig) |oh| {
+                const ih_base: isize = @as(isize, @intCast(oh)) - pt_i;
+                for (0..w_out) |ow| {
+                    const iw_base: isize = @as(isize, @intCast(ow)) - 1;
+                    var acc: f32 = b;
+                    for (0..3) |kh| {
+                        const ih = ih_base + @as(isize, @intCast(kh));
+                        if (ih < 0 or ih >= h_i) continue;
+                        const row_off = ch_off + @as(usize, @intCast(ih)) * w_out;
+                        for (0..3) |kw| {
+                            const iw = iw_base + @as(isize, @intCast(kw));
+                            if (iw < 0 or iw >= w_i) continue;
+                            acc = @mulAdd(f32, conv2.data[row_off + @as(usize, @intCast(iw))], fe.cn_dw_w[w_off + kh * 3 + kw], acc);
+                        }
+                    }
+                    dw_out[ch_off + oh * w_out + ow] = acc;
+                }
+            }
+        }
+    }
+
+    // Flatten [c2, t_orig, w_out] -> [t_orig, c2 * w_out] after pw1+silu+pw2+res
+    const flat_dim = c2 * w_out;
+    const flat = try allocator.alloc(f32, t_orig * flat_dim);
+    defer allocator.free(flat);
+    const cn_mid = fe.cn_mid_ch;
+    const mid_buf = try allocator.alloc(f32, cn_mid);
+    defer allocator.free(mid_buf);
+    const pix_in = try allocator.alloc(f32, c2);
+    defer allocator.free(pix_in);
+
+    for (0..t_orig) |oh| {
+        for (0..w_out) |ow| {
+            for (0..c2) |c| pix_in[c] = dw_out[(c * t_orig + oh) * w_out + ow];
+            for (0..cn_mid) |m| {
+                const w_row = fe.cn_pw1_w[m * c2 ..][0..c2];
+                mid_buf[m] = silu(fe.cn_pw1_b[m] + kernels.dotF32(w_row, pix_in));
+            }
+            for (0..c2) |c| {
+                const w_row = fe.cn_pw2_w[c * cn_mid ..][0..cn_mid];
+                const y_val = fe.cn_pw2_b[c] + kernels.dotF32(w_row, mid_buf);
+                flat[oh * flat_dim + c * w_out + ow] = conv2.data[(c * t_orig + oh) * w_out + ow] + y_val;
+            }
+        }
+    }
+
+    const max_ds: usize = hp.zap_max_downsampling;
+    const pad_t: usize = if (t_orig % max_ds == 0) 0 else (max_ds - (t_orig % max_ds));
+    const t_pad: usize = t_orig + pad_t;
+
+    const x_main = try allocator.alloc(f32, t_pad * d_model);
+    errdefer allocator.free(x_main);
+    @memset(x_main, 0.0);
+    try zapMatMul(allocator, fe.out_w, pool, x_main[0 .. t_orig * d_model], flat, t_orig, fe.out_b);
+
+    // Precompute interleaved RoPE cos/sin tables for 0..t_pad (qdim is shared across stages)
+    const rope_qdim: usize = hp.zap_stages[0].qdim;
+    const half_qdim: usize = rope_qdim / 2;
+    const cos_tab = try allocator.alloc(f32, t_pad * half_qdim);
+    defer allocator.free(cos_tab);
+    const sin_tab = try allocator.alloc(f32, t_pad * half_qdim);
+    defer allocator.free(sin_tab);
+    for (0..half_qdim) |i| {
+        const inv_freq: f32 = 1.0 / std.math.pow(f32, hp.zap_rope_base, @as(f32, @floatFromInt(2 * i)) / @as(f32, @floatFromInt(rope_qdim)));
+        for (0..t_pad) |t| {
+            const angle = @as(f32, @floatFromInt(t)) * inv_freq;
+            cos_tab[t * half_qdim + i] = @floatCast(@as(f16, @floatCast(@cos(angle))));
+            sin_tab[t * half_qdim + i] = @floatCast(@as(f16, @floatCast(@sin(angle))));
+        }
+    }
+
+    // 2. Stages
+    for (0..hp.zap_n_stages) |s| {
+        const scfg = hp.zap_stages[s];
+        const sw = stages[s];
+        const ds: usize = scfg.downsampling;
+        const t_s: usize = t_pad / ds;
+        const in_dim: usize = d_model * ds;
+        const dim: usize = scfg.dim;
+        const ff_dim: usize = dim * scfg.ff_mult;
+        const n_heads: usize = scfg.n_heads;
+        const qdim: usize = scfg.qdim;
+        const vdim: usize = scfg.vdim;
+        const dq: usize = n_heads * qdim;
+        const dv: usize = n_heads * vdim;
+        const t_valid: usize = if (ds == 1) t_orig else t_s;
+
+        if (ds > 1 and pad_t > 0) {
+            @memset(x_main[t_orig * d_model .. t_pad * d_model], 0.0);
+        }
+
+        const stack_res = try allocator.dupe(f32, x_main);
+        defer allocator.free(stack_res);
+
+        const x_s = try allocator.alloc(f32, t_s * dim);
+        defer allocator.free(x_s);
+        try zapMatMul(allocator, sw.proj_w, pool, x_s, x_main, t_s, null);
+
+        const bypass = try allocator.alloc(f32, t_s * dim);
+        defer allocator.free(bypass);
+        const r0 = scfg.residual_scales[0];
+        const in_sc = scfg.input_scale;
+        for (0..t_s * dim) |i| {
+            const v = x_s[i];
+            bypass[i] = v * r0;
+            x_s[i] = v * in_sc;
+        }
+
+        // Reusable per-stage scratch buffers
+        const res_buf = try allocator.alloc(f32, t_s * dim);
+        defer allocator.free(res_buf);
+        const ff_buf = try allocator.alloc(f32, t_s * ff_dim);
+        defer allocator.free(ff_buf);
+        const tmp_d = try allocator.alloc(f32, t_s * dim);
+        defer allocator.free(tmp_d);
+        const qk_buf = try allocator.alloc(f32, t_s * 2 * dq);
+        defer allocator.free(qk_buf);
+        const vg_buf = try allocator.alloc(f32, t_s * 3 * dv);
+        defer allocator.free(vg_buf);
+        const attn_v = try allocator.alloc(f32, t_s * dv);
+        defer allocator.free(attn_v);
+        const attn_o = try allocator.alloc(f32, t_s * dv);
+        defer allocator.free(attn_o);
+        const scores = try allocator.alloc(f32, t_s);
+        defer allocator.free(scores);
+
+        const conv_buf: ?[]f32 = if (scfg.conv_kernel > 0) try allocator.alloc(f32, t_s * 2 * dim) else null;
+        defer if (conv_buf) |b| allocator.free(b);
+        const conv_mean: ?[]f32 = if (scfg.conv_kernel > 0) try allocator.alloc(f32, dim) else null;
+        defer if (conv_mean) |b| allocator.free(b);
+
+        const attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(qdim)));
+
+        for (0..scfg.n_layers) |l| {
+            const lw = sw.layers[l];
+            @memcpy(res_buf, x_s);
+
+            // FF1: x += ff1.out(silu(ff1.in(x)))
+            try zapMatMul(allocator, lw.ff1_in_w, pool, ff_buf, x_s, t_s, lw.ff1_in_b);
+            for (ff_buf) |*v| v.* = silu(v.*);
+            try zapMatMul(allocator, lw.ff1_out_w, pool, tmp_d, ff_buf, t_s, lw.ff1_out_b);
+            for (x_s, tmp_d) |*dst, d| dst.* += d;
+
+            // Attn: qk from res_buf (pre-FF1), vg from x_s (post-FF1)
+            zapRmsNormRows(tmp_d, res_buf, lw.attn_in_norm_w, t_s, dim, 1e-6);
+            try zapMatMul(allocator, lw.attn_qk_in_w, pool, qk_buf, tmp_d, t_s, lw.attn_qk_in_b);
+            applyZapRopeInterleaved(qk_buf, t_s, n_heads, qdim, cos_tab, sin_tab);
+
+            try zapMatMul(allocator, lw.attn_vg_in_w, pool, vg_buf, x_s, t_s, lw.attn_vg_in_b);
+            for (0..t_s) |t| {
+                const vg_row = vg_buf[t * 3 * dv ..][0 .. 3 * dv];
+                const v_row = attn_v[t * dv ..][0..dv];
+                for (0..dv) |j| {
+                    v_row[j] = vg_row[j] * sigmoid(vg_row[dv + j]);
+                }
+            }
+
+            // Multi-head SDPA
+            for (0..n_heads) |h| {
+                for (0..t_s) |tq| {
+                    const q_vec = qk_buf[tq * 2 * dq + h * qdim ..][0..qdim];
+                    var max_s: f32 = -std.math.inf(f32);
+                    for (0..t_valid) |tk| {
+                        const k_vec = qk_buf[tk * 2 * dq + dq + h * qdim ..][0..qdim];
+                        const sc = kernels.dotF32(q_vec, k_vec) * attn_scale;
+                        scores[tk] = sc;
+                        if (sc > max_s) max_s = sc;
+                    }
+                    var sum_exp: f32 = 0.0;
+                    for (0..t_valid) |tk| {
+                        const e = @exp(scores[tk] - max_s);
+                        scores[tk] = e;
+                        sum_exp += e;
+                    }
+                    const inv_sum = if (sum_exp > 0.0) 1.0 / sum_exp else 0.0;
+                    const o_vec = attn_o[tq * dv + h * vdim ..][0..vdim];
+                    @memset(o_vec, 0.0);
+                    for (0..t_valid) |tk| {
+                        const p = scores[tk] * inv_sum;
+                        const v_vec = attn_v[tk * dv + h * vdim ..][0..vdim];
+                        for (0..vdim) |j| o_vec[j] = @mulAdd(f32, p, v_vec[j], o_vec[j]);
+                    }
+                }
+            }
+
+            // Gate output and project
+            for (0..t_s) |t| {
+                const g_out = vg_buf[t * 3 * dv + 2 * dv ..][0..dv];
+                const o_row = attn_o[t * dv ..][0..dv];
+                for (0..dv) |j| o_row[j] *= sigmoid(g_out[j]);
+            }
+            try zapMatMul(allocator, lw.attn_out_w, pool, tmp_d, attn_o, t_s, lw.attn_out_b);
+            for (x_s, tmp_d) |*dst, d| dst.* += d;
+
+            // Optional Conv + FF2
+            if (scfg.conv_kernel > 0) {
+                const k: usize = scfg.conv_kernel;
+                const half_k: isize = @intCast((k - 1) / 2);
+                const cg = conv_buf.?;
+                const mean = conv_mean.?;
+
+                try zapMatMul(allocator, lw.conv_in_w.?, pool, cg, x_s, t_s, lw.conv_in_b.?);
+                if (t_valid < t_s) {
+                    for (t_valid..t_s) |t| @memset(cg[t * 2 * dim .. t * 2 * dim + dim], 0.0);
+                }
+
+                @memset(mean, 0.0);
+                for (0..t_valid) |t| {
+                    const cx = cg[t * 2 * dim ..][0..dim];
+                    for (0..dim) |d| mean[d] += cx[d];
+                }
+                const inv_tv: f32 = 1.0 / @as(f32, @floatFromInt(@max(t_valid, 1)));
+                const wm = lw.conv_weighted_mean_w.?;
+                for (0..dim) |d| mean[d] = (mean[d] * inv_tv) * wm[d];
+
+                const dw_w = lw.conv_dw_w.?;
+                const dw_b = lw.conv_dw_b.?;
+                const t_s_i: isize = @intCast(t_s);
+                for (0..t_s) |t| {
+                    const out_row = tmp_d[t * dim ..][0..dim];
+                    const gate_row = cg[t * 2 * dim + dim ..][0..dim];
+                    for (0..dim) |d| {
+                        var acc: f32 = dw_b[d] + mean[d];
+                        const w_off = d * k;
+                        for (0..k) |ki| {
+                            const ti = @as(isize, @intCast(t)) + @as(isize, @intCast(ki)) - half_k;
+                            if (ti >= 0 and ti < t_s_i) {
+                                acc = @mulAdd(f32, cg[@as(usize, @intCast(ti)) * 2 * dim + d], dw_w[w_off + ki], acc);
+                            }
+                        }
+                        out_row[d] = silu(acc * sigmoid(gate_row[d]));
+                    }
+                }
+                try zapMatMul(allocator, lw.conv_out_w.?, pool, ff_buf[0 .. t_s * dim], tmp_d, t_s, lw.conv_out_b.?);
+                for (x_s, ff_buf[0 .. t_s * dim]) |*dst, d| dst.* += d;
+
+                // FF2
+                try zapMatMul(allocator, lw.ff2_in_w.?, pool, ff_buf, x_s, t_s, lw.ff2_in_b.?);
+                for (ff_buf) |*v| v.* = silu(v.*);
+                try zapMatMul(allocator, lw.ff2_out_w.?, pool, tmp_d, ff_buf, t_s, lw.ff2_out_b.?);
+                for (x_s, tmp_d) |*dst, d| dst.* += d;
+            }
+
+            // Blended residual + RMSNorm
+            for (0..t_s * dim) |i| {
+                tmp_d[i] = res_buf[i] + 0.25 * (x_s[i] - res_buf[i]);
+            }
+            zapRmsNormRows(x_s, tmp_d, lw.out_norm_w, t_s, dim, 1e-6);
+
+            const rs = scfg.residual_scales[l + 1];
+            for (0..t_s * dim) |i| {
+                bypass[i] = @mulAdd(f32, x_s[i], rs, bypass[i]);
+            }
+        }
+
+        // Stage output projection + stack residual
+        try zapMatMul(allocator, sw.proj_out_w, pool, x_main[0 .. t_s * in_dim], bypass, t_s, null);
+        for (0..t_s * in_dim) |i| x_main[i] += stack_res[i];
+    }
+
+    // 3. Trim to t_orig and apply final RMSNorm with scalar scale & eps^2
+    const out = try allocator.alloc(f32, t_orig * d_model);
+    const inv_d: f32 = 1.0 / @as(f32, @floatFromInt(d_model));
+    const eps2: f32 = hp.zap_out_norm_eps * hp.zap_out_norm_eps;
+    const scale: f32 = hp.zap_out_norm_scale;
+    for (0..t_orig) |t| {
+        const src = x_main[t * d_model ..][0..d_model];
+        const dst = out[t * d_model ..][0..d_model];
+        var ss: f32 = 0.0;
+        for (src) |v| ss = @mulAdd(f32, v, v, ss);
+        const mult = scale / @sqrt(ss * inv_d + eps2);
+        for (dst, src) |*d, s| d.* = s * mult;
+    }
+    allocator.free(x_main);
+
+    return .{ .data = out, .t_enc = t_orig };
+}
+
+fn dequantTensorToF32(allocator: std.mem.Allocator, tv: gguf.TensorView) ![]f32 {
+    switch (tv.dtype) {
+        .f32, .f16 => return tv.copyToF32(allocator),
+        .q8_0 => {
+            const ne = try tv.numElements();
+            if (ne % 32 != 0) return error.InvalidShape;
+            const n_blocks = ne / 32;
+            const out = try allocator.alloc(f32, ne);
+            const blocks = tv.asQ8_0Ptr();
+            for (0..n_blocks) |b| {
+                const d: f32 = @floatCast(blocks[b].d);
+                for (0..32) |j| {
+                    out[b * 32 + j] = d * @as(f32, @floatFromInt(blocks[b].qs[j]));
+                }
+            }
+            return out;
+        },
+        else => return error.UnsupportedDtype,
+    }
+}
+
+fn readGgufI32Array(bytes: []const u8, target_key: []const u8, out: []i32) usize {
+    return readGgufNumericArray(i32, 5, bytes, target_key, out);
+}
+
+fn readGgufF32Array(bytes: []const u8, target_key: []const u8, out: []f32) usize {
+    return readGgufNumericArray(f32, 6, bytes, target_key, out);
+}
+
+fn readGgufNumericArray(comptime T: type, comptime expected_et: u32, bytes: []const u8, target_key: []const u8, out: []T) usize {
+    if (bytes.len < 24) return 0;
+    var pos: usize = 16; // skip magic(4), version(4), n_tensors(8)
+    const n_kv = std.mem.readInt(u64, bytes[pos..][0..8], .little);
+    pos += 8;
+
+    var i: u64 = 0;
+    while (i < n_kv) : (i += 1) {
+        if (pos + 8 > bytes.len) return 0;
+        const klen: usize = @intCast(std.mem.readInt(u64, bytes[pos..][0..8], .little));
+        pos += 8;
+        if (pos + klen + 4 > bytes.len) return 0;
+        const key = bytes[pos .. pos + klen];
+        pos += klen;
+        const vtype = std.mem.readInt(u32, bytes[pos..][0..4], .little);
+        pos += 4;
+
+        if (vtype == 9 and std.mem.eql(u8, key, target_key)) {
+            if (pos + 12 > bytes.len) return 0;
+            const et = std.mem.readInt(u32, bytes[pos..][0..4], .little);
+            const len: usize = @intCast(std.mem.readInt(u64, bytes[pos + 4 ..][0..8], .little));
+            pos += 12;
+            if (et != expected_et) return 0;
+            const n = @min(len, out.len);
+            if (pos + n * 4 > bytes.len) return 0;
+            for (0..n) |j| {
+                const bits = std.mem.readInt(u32, bytes[pos + j * 4 ..][0..4], .little);
+                out[j] = @bitCast(bits);
+            }
+            return n;
+        }
+        pos = skipGgufVal(bytes, pos, vtype) orelse return 0;
+    }
+    return 0;
+}
+
+fn skipGgufVal(bytes: []const u8, start: usize, vtype: u32) ?usize {
+    var pos = start;
+    switch (vtype) {
+        0, 1, 7 => pos += 1,
+        2, 3 => pos += 2,
+        4, 5, 6 => pos += 4,
+        10, 11, 12 => pos += 8,
+        8 => {
+            if (pos + 8 > bytes.len) return null;
+            const l: usize = @intCast(std.mem.readInt(u64, bytes[pos..][0..8], .little));
+            pos += 8 + l;
+        },
+        9 => {
+            if (pos + 12 > bytes.len) return null;
+            const et = std.mem.readInt(u32, bytes[pos..][0..4], .little);
+            const len = std.mem.readInt(u64, bytes[pos + 4 ..][0..8], .little);
+            pos += 12;
+            const fixed: usize = switch (et) {
+                0, 1, 7 => 1,
+                2, 3 => 2,
+                4, 5, 6 => 4,
+                10, 11, 12 => 8,
+                else => 0,
+            };
+            if (fixed > 0) {
+                pos += @as(usize, @intCast(len)) * fixed;
+            } else {
+                var j: u64 = 0;
+                while (j < len) : (j += 1) {
+                    pos = skipGgufVal(bytes, pos, et) orelse return null;
+                }
+            }
+        },
+        else => return null,
+    }
+    return if (pos <= bytes.len) pos else null;
+}
+
+fn loadZapLayerF32(
+    allocator: std.mem.Allocator,
+    g: *const gguf.GenericGguf,
+    list: *std.ArrayList([]f32),
+    buf: []u8,
+    stage_idx: usize,
+    layer_idx: usize,
+    suffix: []const u8,
+    expected_len: usize,
+) ![]const f32 {
+    const name = std.fmt.bufPrint(buf, "enc.stages.{d}.layers.{d}.{s}", .{ stage_idx, layer_idx, suffix }) catch unreachable;
+    return loadF32Alloc(allocator, g, list, name, expected_len);
+}
+
+fn loadZapLayerMat(
+    g: *const gguf.GenericGguf,
+    buf: []u8,
+    stage_idx: usize,
+    layer_idx: usize,
+    suffix: []const u8,
+    out_dim: usize,
+    in_dim: usize,
+) !WeightMatrix {
+    const name = std.fmt.bufPrint(buf, "enc.stages.{d}.layers.{d}.{s}", .{ stage_idx, layer_idx, suffix }) catch unreachable;
+    const tv = try g.requireTensor(name);
+    return WeightMatrix.fromTensorView(tv, out_dim, in_dim);
+}
 
 fn loadF32Alloc(
     allocator: std.mem.Allocator,
@@ -757,7 +1769,7 @@ fn loadF32Alloc(
     expected_len: usize,
 ) ![]const f32 {
     const tv = try g.requireTensor(name);
-    const buf = try tv.copyToF32(allocator);
+    const buf = try dequantTensorToF32(allocator, tv);
     errdefer allocator.free(buf);
     if (buf.len != expected_len) return error.InvalidShape;
     try list.append(allocator, buf);
@@ -772,7 +1784,7 @@ fn loadOptF32Alloc(
     expected_len: usize,
 ) !?[]const f32 {
     const tv = g.getTensor(name) orelse return null;
-    const buf = try tv.copyToF32(allocator);
+    const buf = try dequantTensorToF32(allocator, tv);
     errdefer allocator.free(buf);
     if (buf.len != expected_len) return error.InvalidShape;
     try list.append(allocator, buf);

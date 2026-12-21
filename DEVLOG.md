@@ -158,3 +158,11 @@
   - **`Qwen3-ASR-0.6B-Q8_0.gguf` (811 MiB, 613 тензоров):** **`10.97 s`** (1.0× realtime на CPU с учётом холодного старта, против 17с холодного старта Python+MLX!), 100% посимвольный паритет:
     `language English<asr_text>And so, my fellow Americans, ask not what your country can do for you, ask what you can do for your country.`
 - **Проверки:** `zig build test --summary all` (**72/72 pass, 0 fail**), `zig build -Doptimize=ReleaseFast` (exit 0).
+
+## 2026-12-21 — Wave 5c: Real-Weights Alignment & Verification (`GigaAM v4 E2E-RNN-T Zapformer`, `Inworld SAVA Mamba-2`)
+
+- **Реальные Q8_0 GGUF-веса (`huggingface.co/handy-computer`, `jfk.wav` 11.0 с, Apple M1 `ReleaseFast`, `--threads 8`):**
+  - **`gigaam-v4-e2e-rnnt-Q8_0.gguf` (243 MiB, 348 тензоров, Zapformer + RNN-T):** **`3.64 s`** (~3× realtime на CPU!), 100% точный транскрипт:
+    `And so my fellow Americans ask not what your country can do for you ask what you can do for your country.`
+  - **`sava-Q8_0.gguf` (27.1 MiB, 86 тензоров, Mamba-2 SSM + SWA + XSA):** **`2.86 s`** (0 аллокаций в `step()`), валидный JSON `{"speech_prob":0.191141,"lookahead_prob":0.182217,"turn_prob":0.554293,"is_complete":false}`.
+- **Проверки:** `zig build test --summary all` (**72/72 pass, 0 fail**), `zig build dst` (**0 violations**), `zig build release` / `ReleaseFast` (**exit 0**).
