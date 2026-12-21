@@ -740,6 +740,7 @@ const msl_source: [:0]const u8 =
     \\
     \\    uint cols = params.cols;
     \\    uint B = params.batch_size;
+    \\    if (B == 0u) return;
     \\    uint words_per_row = (cols + 15u) >> 4u;
     \\    uint groups_per_row = (cols + 63u) >> 6u;
     \\
@@ -747,48 +748,128 @@ const msl_source: [:0]const u8 =
     \\    device const ushort* row_s = scales  + row * groups_per_row;
     \\    device const ushort* row_b = biases  + row * groups_per_row;
     \\
-    \\    float acc[8] = {0};
-    \\    for (uint w_idx = lane; w_idx < words_per_row; w_idx += 32u) {
-    \\        uint w = row_w[w_idx];
-    \\        uint col_base = w_idx << 4u;
-    \\        uint g = w_idx >> 2u;
-    \\        float scale = as_type<float>(uint(row_s[g]) << 16u);
-    \\        float bias  = as_type<float>(uint(row_b[g]) << 16u);
+    \\    uint b1 = min(1u, B - 1u);
+    \\    uint b2 = min(2u, B - 1u);
+    \\    uint b3 = min(3u, B - 1u);
+    \\    device const float* x0 = x;
+    \\    device const float* x1 = x + b1 * cols;
+    \\    device const float* x2 = x + b2 * cols;
+    \\    device const float* x3 = x + b3 * cols;
     \\
-    \\        float sum_qx[8] = {0};
-    \\        float sum_x[8]  = {0};
-    \\        if (col_base + 16u <= cols) {
-    \\            #pragma unroll
-    \\            for (uint k = 0u; k < 16u; ++k) {
-    \\                float q = float((w >> (k * 2u)) & 0x3u);
-    \\                for (uint b = 0u; b < B; ++b) {
-    \\                    float xv = x[b * cols + col_base + k];
-    \\                    sum_qx[b] = fma(q, xv, sum_qx[b]);
-    \\                    sum_x[b] += xv;
-    \\                }
-    \\            }
-    \\        } else {
-    \\            for (uint k = 0u; k < 16u; ++k) {
-    \\                uint col = col_base + k;
-    \\                if (col < cols) {
+    \\    if (B <= 4u) {
+    \\        float4 acc = float4(0.0f);
+    \\        for (uint w_idx = lane; w_idx < words_per_row; w_idx += 32u) {
+    \\            uint w = row_w[w_idx];
+    \\            uint col_base = w_idx << 4u;
+    \\            uint g = w_idx >> 2u;
+    \\            float scale = as_type<float>(uint(row_s[g]) << 16u);
+    \\            float bias  = as_type<float>(uint(row_b[g]) << 16u);
+    \\
+    \\            float4 sum_qx = float4(0.0f);
+    \\            float4 sum_x  = float4(0.0f);
+    \\            if (col_base + 16u <= cols) {
+    \\                #pragma unroll
+    \\                for (uint k = 0u; k < 16u; ++k) {
+    \\                    uint col = col_base + k;
     \\                    float q = float((w >> (k * 2u)) & 0x3u);
-    \\                    for (uint b = 0u; b < B; ++b) {
-    \\                        float xv = x[b * cols + col];
-    \\                        sum_qx[b] = fma(q, xv, sum_qx[b]);
-    \\                        sum_x[b] += xv;
+    \\                    float4 xv = float4(x0[col], x1[col], x2[col], x3[col]);
+    \\                    sum_qx = fma(float4(q), xv, sum_qx);
+    \\                    sum_x += xv;
+    \\                }
+    \\            } else {
+    \\                for (uint k = 0u; k < 16u; ++k) {
+    \\                    uint col = col_base + k;
+    \\                    if (col < cols) {
+    \\                        float q = float((w >> (k * 2u)) & 0x3u);
+    \\                        float4 xv = float4(x0[col], x1[col], x2[col], x3[col]);
+    \\                        sum_qx = fma(float4(q), xv, sum_qx);
+    \\                        sum_x += xv;
     \\                    }
     \\                }
     \\            }
+    \\            acc = fma(float4(scale), sum_qx, fma(float4(bias), sum_x, acc));
     \\        }
-    \\        for (uint b = 0u; b < B; ++b) {
-    \\            acc[b] = fma(scale, sum_qx[b], fma(bias, sum_x[b], acc[b]));
-    \\        }
-    \\    }
     \\
-    \\    for (uint b = 0u; b < B; ++b) {
-    \\        float total = simd_sum(acc[b]);
+    \\        float t0 = simd_sum(acc.x);
+    \\        float t1 = simd_sum(acc.y);
+    \\        float t2 = simd_sum(acc.z);
+    \\        float t3 = simd_sum(acc.w);
     \\        if (lane == 0u) {
-    \\            out[b * params.rows + row] = total;
+    \\            out[row] = t0;
+    \\            if (B > 1u) out[params.rows + row] = t1;
+    \\            if (B > 2u) out[2u * params.rows + row] = t2;
+    \\            if (B > 3u) out[3u * params.rows + row] = t3;
+    \\        }
+    \\    } else {
+    \\        uint b4 = min(4u, B - 1u);
+    \\        uint b5 = min(5u, B - 1u);
+    \\        uint b6 = min(6u, B - 1u);
+    \\        uint b7 = min(7u, B - 1u);
+    \\        device const float* x4 = x + b4 * cols;
+    \\        device const float* x5 = x + b5 * cols;
+    \\        device const float* x6 = x + b6 * cols;
+    \\        device const float* x7 = x + b7 * cols;
+    \\
+    \\        float4 acc_lo = float4(0.0f);
+    \\        float4 acc_hi = float4(0.0f);
+    \\        for (uint w_idx = lane; w_idx < words_per_row; w_idx += 32u) {
+    \\            uint w = row_w[w_idx];
+    \\            uint col_base = w_idx << 4u;
+    \\            uint g = w_idx >> 2u;
+    \\            float scale = as_type<float>(uint(row_s[g]) << 16u);
+    \\            float bias  = as_type<float>(uint(row_b[g]) << 16u);
+    \\
+    \\            float4 sum_qx_lo = float4(0.0f);
+    \\            float4 sum_x_lo  = float4(0.0f);
+    \\            float4 sum_qx_hi = float4(0.0f);
+    \\            float4 sum_x_hi  = float4(0.0f);
+    \\            if (col_base + 16u <= cols) {
+    \\                #pragma unroll
+    \\                for (uint k = 0u; k < 16u; ++k) {
+    \\                    uint col = col_base + k;
+    \\                    float q = float((w >> (k * 2u)) & 0x3u);
+    \\                    float4 xv_lo = float4(x0[col], x1[col], x2[col], x3[col]);
+    \\                    float4 xv_hi = float4(x4[col], x5[col], x6[col], x7[col]);
+    \\                    sum_qx_lo = fma(float4(q), xv_lo, sum_qx_lo);
+    \\                    sum_x_lo += xv_lo;
+    \\                    sum_qx_hi = fma(float4(q), xv_hi, sum_qx_hi);
+    \\                    sum_x_hi += xv_hi;
+    \\                }
+    \\            } else {
+    \\                for (uint k = 0u; k < 16u; ++k) {
+    \\                    uint col = col_base + k;
+    \\                    if (col < cols) {
+    \\                        float q = float((w >> (k * 2u)) & 0x3u);
+    \\                        float4 xv_lo = float4(x0[col], x1[col], x2[col], x3[col]);
+    \\                        float4 xv_hi = float4(x4[col], x5[col], x6[col], x7[col]);
+    \\                        sum_qx_lo = fma(float4(q), xv_lo, sum_qx_lo);
+    \\                        sum_x_lo += xv_lo;
+    \\                        sum_qx_hi = fma(float4(q), xv_hi, sum_qx_hi);
+    \\                        sum_x_hi += xv_hi;
+    \\                    }
+    \\                }
+    \\            }
+    \\            acc_lo = fma(float4(scale), sum_qx_lo, fma(float4(bias), sum_x_lo, acc_lo));
+    \\            acc_hi = fma(float4(scale), sum_qx_hi, fma(float4(bias), sum_x_hi, acc_hi));
+    \\        }
+    \\
+    \\        float t0 = simd_sum(acc_lo.x);
+    \\        float t1 = simd_sum(acc_lo.y);
+    \\        float t2 = simd_sum(acc_lo.z);
+    \\        float t3 = simd_sum(acc_lo.w);
+    \\        float t4 = simd_sum(acc_hi.x);
+    \\        float t5 = simd_sum(acc_hi.y);
+    \\        float t6 = simd_sum(acc_hi.z);
+    \\        float t7 = simd_sum(acc_hi.w);
+    \\        if (lane == 0u) {
+    \\            out[row] = t0;
+    \\            out[params.rows + row] = t1;
+    \\            out[2u * params.rows + row] = t2;
+    \\            out[3u * params.rows + row] = t3;
+    \\            out[4u * params.rows + row] = t4;
+    \\            if (B > 5u) out[5u * params.rows + row] = t5;
+    \\            if (B > 6u) out[6u * params.rows + row] = t6;
+    \\            if (B > 7u) out[7u * params.rows + row] = t7;
     \\        }
     \\    }
     \\}
@@ -878,6 +959,7 @@ const msl_source: [:0]const u8 =
     \\
     \\    uint cols = params.cols;
     \\    uint B = params.batch_size;
+    \\    if (B == 0u) return;
     \\    uint words_per_row = (cols + 7u) >> 3u;
     \\    uint groups_per_row = (cols + 63u) >> 6u;
     \\
@@ -885,48 +967,128 @@ const msl_source: [:0]const u8 =
     \\    device const ushort* row_s = scales  + row * groups_per_row;
     \\    device const ushort* row_b = biases  + row * groups_per_row;
     \\
-    \\    float acc[8] = {0};
-    \\    for (uint w_idx = lane; w_idx < words_per_row; w_idx += 32u) {
-    \\        uint w = row_w[w_idx];
-    \\        uint col_base = w_idx << 3u;
-    \\        uint g = w_idx >> 3u;
-    \\        float scale = as_type<float>(uint(row_s[g]) << 16u);
-    \\        float bias  = as_type<float>(uint(row_b[g]) << 16u);
+    \\    uint b1 = min(1u, B - 1u);
+    \\    uint b2 = min(2u, B - 1u);
+    \\    uint b3 = min(3u, B - 1u);
+    \\    device const float* x0 = x;
+    \\    device const float* x1 = x + b1 * cols;
+    \\    device const float* x2 = x + b2 * cols;
+    \\    device const float* x3 = x + b3 * cols;
     \\
-    \\        float sum_qx[8] = {0};
-    \\        float sum_x[8]  = {0};
-    \\        if (col_base + 8u <= cols) {
-    \\            #pragma unroll
-    \\            for (uint k = 0u; k < 8u; ++k) {
-    \\                float q = float((w >> (k * 4u)) & 0xFu);
-    \\                for (uint b = 0u; b < B; ++b) {
-    \\                    float xv = x[b * cols + col_base + k];
-    \\                    sum_qx[b] = fma(q, xv, sum_qx[b]);
-    \\                    sum_x[b] += xv;
-    \\                }
-    \\            }
-    \\        } else {
-    \\            for (uint k = 0u; k < 8u; ++k) {
-    \\                uint col = col_base + k;
-    \\                if (col < cols) {
+    \\    if (B <= 4u) {
+    \\        float4 acc = float4(0.0f);
+    \\        for (uint w_idx = lane; w_idx < words_per_row; w_idx += 32u) {
+    \\            uint w = row_w[w_idx];
+    \\            uint col_base = w_idx << 3u;
+    \\            uint g = w_idx >> 3u;
+    \\            float scale = as_type<float>(uint(row_s[g]) << 16u);
+    \\            float bias  = as_type<float>(uint(row_b[g]) << 16u);
+    \\
+    \\            float4 sum_qx = float4(0.0f);
+    \\            float4 sum_x  = float4(0.0f);
+    \\            if (col_base + 8u <= cols) {
+    \\                #pragma unroll
+    \\                for (uint k = 0u; k < 8u; ++k) {
+    \\                    uint col = col_base + k;
     \\                    float q = float((w >> (k * 4u)) & 0xFu);
-    \\                    for (uint b = 0u; b < B; ++b) {
-    \\                        float xv = x[b * cols + col];
-    \\                        sum_qx[b] = fma(q, xv, sum_qx[b]);
-    \\                        sum_x[b] += xv;
+    \\                    float4 xv = float4(x0[col], x1[col], x2[col], x3[col]);
+    \\                    sum_qx = fma(float4(q), xv, sum_qx);
+    \\                    sum_x += xv;
+    \\                }
+    \\            } else {
+    \\                for (uint k = 0u; k < 8u; ++k) {
+    \\                    uint col = col_base + k;
+    \\                    if (col < cols) {
+    \\                        float q = float((w >> (k * 4u)) & 0xFu);
+    \\                        float4 xv = float4(x0[col], x1[col], x2[col], x3[col]);
+    \\                        sum_qx = fma(float4(q), xv, sum_qx);
+    \\                        sum_x += xv;
     \\                    }
     \\                }
     \\            }
+    \\            acc = fma(float4(scale), sum_qx, fma(float4(bias), sum_x, acc));
     \\        }
-    \\        for (uint b = 0u; b < B; ++b) {
-    \\            acc[b] = fma(scale, sum_qx[b], fma(bias, sum_x[b], acc[b]));
-    \\        }
-    \\    }
     \\
-    \\    for (uint b = 0u; b < B; ++b) {
-    \\        float total = simd_sum(acc[b]);
+    \\        float t0 = simd_sum(acc.x);
+    \\        float t1 = simd_sum(acc.y);
+    \\        float t2 = simd_sum(acc.z);
+    \\        float t3 = simd_sum(acc.w);
     \\        if (lane == 0u) {
-    \\            out[b * params.rows + row] = total;
+    \\            out[row] = t0;
+    \\            if (B > 1u) out[params.rows + row] = t1;
+    \\            if (B > 2u) out[2u * params.rows + row] = t2;
+    \\            if (B > 3u) out[3u * params.rows + row] = t3;
+    \\        }
+    \\    } else {
+    \\        uint b4 = min(4u, B - 1u);
+    \\        uint b5 = min(5u, B - 1u);
+    \\        uint b6 = min(6u, B - 1u);
+    \\        uint b7 = min(7u, B - 1u);
+    \\        device const float* x4 = x + b4 * cols;
+    \\        device const float* x5 = x + b5 * cols;
+    \\        device const float* x6 = x + b6 * cols;
+    \\        device const float* x7 = x + b7 * cols;
+    \\
+    \\        float4 acc_lo = float4(0.0f);
+    \\        float4 acc_hi = float4(0.0f);
+    \\        for (uint w_idx = lane; w_idx < words_per_row; w_idx += 32u) {
+    \\            uint w = row_w[w_idx];
+    \\            uint col_base = w_idx << 3u;
+    \\            uint g = w_idx >> 3u;
+    \\            float scale = as_type<float>(uint(row_s[g]) << 16u);
+    \\            float bias  = as_type<float>(uint(row_b[g]) << 16u);
+    \\
+    \\            float4 sum_qx_lo = float4(0.0f);
+    \\            float4 sum_x_lo  = float4(0.0f);
+    \\            float4 sum_qx_hi = float4(0.0f);
+    \\            float4 sum_x_hi  = float4(0.0f);
+    \\            if (col_base + 8u <= cols) {
+    \\                #pragma unroll
+    \\                for (uint k = 0u; k < 8u; ++k) {
+    \\                    uint col = col_base + k;
+    \\                    float q = float((w >> (k * 4u)) & 0xFu);
+    \\                    float4 xv_lo = float4(x0[col], x1[col], x2[col], x3[col]);
+    \\                    float4 xv_hi = float4(x4[col], x5[col], x6[col], x7[col]);
+    \\                    sum_qx_lo = fma(float4(q), xv_lo, sum_qx_lo);
+    \\                    sum_x_lo += xv_lo;
+    \\                    sum_qx_hi = fma(float4(q), xv_hi, sum_qx_hi);
+    \\                    sum_x_hi += xv_hi;
+    \\                }
+    \\            } else {
+    \\                for (uint k = 0u; k < 8u; ++k) {
+    \\                    uint col = col_base + k;
+    \\                    if (col < cols) {
+    \\                        float q = float((w >> (k * 4u)) & 0xFu);
+    \\                        float4 xv_lo = float4(x0[col], x1[col], x2[col], x3[col]);
+    \\                        float4 xv_hi = float4(x4[col], x5[col], x6[col], x7[col]);
+    \\                        sum_qx_lo = fma(float4(q), xv_lo, sum_qx_lo);
+    \\                        sum_x_lo += xv_lo;
+    \\                        sum_qx_hi = fma(float4(q), xv_hi, sum_qx_hi);
+    \\                        sum_x_hi += xv_hi;
+    \\                    }
+    \\                }
+    \\            }
+    \\            acc_lo = fma(float4(scale), sum_qx_lo, fma(float4(bias), sum_x_lo, acc_lo));
+    \\            acc_hi = fma(float4(scale), sum_qx_hi, fma(float4(bias), sum_x_hi, acc_hi));
+    \\        }
+    \\
+    \\        float t0 = simd_sum(acc_lo.x);
+    \\        float t1 = simd_sum(acc_lo.y);
+    \\        float t2 = simd_sum(acc_lo.z);
+    \\        float t3 = simd_sum(acc_lo.w);
+    \\        float t4 = simd_sum(acc_hi.x);
+    \\        float t5 = simd_sum(acc_hi.y);
+    \\        float t6 = simd_sum(acc_hi.z);
+    \\        float t7 = simd_sum(acc_hi.w);
+    \\        if (lane == 0u) {
+    \\            out[row] = t0;
+    \\            out[params.rows + row] = t1;
+    \\            out[2u * params.rows + row] = t2;
+    \\            out[3u * params.rows + row] = t3;
+    \\            out[4u * params.rows + row] = t4;
+    \\            if (B > 5u) out[5u * params.rows + row] = t5;
+    \\            if (B > 6u) out[6u * params.rows + row] = t6;
+    \\            if (B > 7u) out[7u * params.rows + row] = t7;
     \\        }
     \\    }
     \\}
@@ -1012,18 +1174,70 @@ const msl_source: [:0]const u8 =
     \\
     \\    uint cols = params.cols;
     \\    uint B = params.batch_size;
+    \\    if (B == 0u) return;
     \\    device const ushort* row_w = weights + row * cols;
-    \\    float acc[8] = {0};
-    \\    for (uint c = lane; c < cols; c += 32u) {
-    \\        float w = as_type<float>(uint(row_w[c]) << 16u);
-    \\        for (uint b = 0u; b < B; ++b) {
-    \\            acc[b] = fma(w, x[b * cols + c], acc[b]);
+    \\
+    \\    uint b1 = min(1u, B - 1u);
+    \\    uint b2 = min(2u, B - 1u);
+    \\    uint b3 = min(3u, B - 1u);
+    \\    device const float* x0 = x;
+    \\    device const float* x1 = x + b1 * cols;
+    \\    device const float* x2 = x + b2 * cols;
+    \\    device const float* x3 = x + b3 * cols;
+    \\
+    \\    if (B <= 4u) {
+    \\        float4 acc = float4(0.0f);
+    \\        for (uint c = lane; c < cols; c += 32u) {
+    \\            float w = as_type<float>(uint(row_w[c]) << 16u);
+    \\            float4 xv = float4(x0[c], x1[c], x2[c], x3[c]);
+    \\            acc = fma(float4(w), xv, acc);
     \\        }
-    \\    }
-    \\    for (uint b = 0u; b < B; ++b) {
-    \\        float total = simd_sum(acc[b]);
+    \\        float t0 = simd_sum(acc.x);
+    \\        float t1 = simd_sum(acc.y);
+    \\        float t2 = simd_sum(acc.z);
+    \\        float t3 = simd_sum(acc.w);
     \\        if (lane == 0u) {
-    \\            out[b * params.rows + row] = total;
+    \\            out[row] = t0;
+    \\            if (B > 1u) out[params.rows + row] = t1;
+    \\            if (B > 2u) out[2u * params.rows + row] = t2;
+    \\            if (B > 3u) out[3u * params.rows + row] = t3;
+    \\        }
+    \\    } else {
+    \\        uint b4 = min(4u, B - 1u);
+    \\        uint b5 = min(5u, B - 1u);
+    \\        uint b6 = min(6u, B - 1u);
+    \\        uint b7 = min(7u, B - 1u);
+    \\        device const float* x4 = x + b4 * cols;
+    \\        device const float* x5 = x + b5 * cols;
+    \\        device const float* x6 = x + b6 * cols;
+    \\        device const float* x7 = x + b7 * cols;
+    \\
+    \\        float4 acc_lo = float4(0.0f);
+    \\        float4 acc_hi = float4(0.0f);
+    \\        for (uint c = lane; c < cols; c += 32u) {
+    \\            float w = as_type<float>(uint(row_w[c]) << 16u);
+    \\            float4 xv_lo = float4(x0[c], x1[c], x2[c], x3[c]);
+    \\            float4 xv_hi = float4(x4[c], x5[c], x6[c], x7[c]);
+    \\            acc_lo = fma(float4(w), xv_lo, acc_lo);
+    \\            acc_hi = fma(float4(w), xv_hi, acc_hi);
+    \\        }
+    \\        float t0 = simd_sum(acc_lo.x);
+    \\        float t1 = simd_sum(acc_lo.y);
+    \\        float t2 = simd_sum(acc_lo.z);
+    \\        float t3 = simd_sum(acc_lo.w);
+    \\        float t4 = simd_sum(acc_hi.x);
+    \\        float t5 = simd_sum(acc_hi.y);
+    \\        float t6 = simd_sum(acc_hi.z);
+    \\        float t7 = simd_sum(acc_hi.w);
+    \\        if (lane == 0u) {
+    \\            out[row] = t0;
+    \\            out[params.rows + row] = t1;
+    \\            out[2u * params.rows + row] = t2;
+    \\            out[3u * params.rows + row] = t3;
+    \\            out[4u * params.rows + row] = t4;
+    \\            if (B > 5u) out[5u * params.rows + row] = t5;
+    \\            if (B > 6u) out[6u * params.rows + row] = t6;
+    \\            if (B > 7u) out[7u * params.rows + row] = t7;
     \\        }
     \\    }
     \\}

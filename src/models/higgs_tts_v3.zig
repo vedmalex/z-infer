@@ -3587,6 +3587,7 @@ pub const HiggsTtsV3 = struct {
                 try std.fmt.allocPrint(allocator, "<|tts|><|text|>{s}<|audio|>", .{texts[b]});
             defer allocator.free(suffix_str);
             suffix_tokens[b] = try self.tokenizer.encode(allocator, suffix_str);
+            if (suffix_tokens[b].len == 0) return error.EmptyPrompt;
             prompt_lens[b] = prefix_len + suffix_tokens[b].len;
             if (prompt_lens[b] == 0) return error.EmptyPrompt;
             if (prompt_lens[b] > max_prompt_len) max_prompt_len = prompt_lens[b];
@@ -3670,25 +3671,31 @@ pub const HiggsTtsV3 = struct {
             }
         }
 
-        // 2. Prefill each track's suffix tokens into its own KV slot and compute step-0 logits
+        // 2. Lockstep batched GPU suffix prefill across all B tracks
+        var max_suf_len: usize = 0;
         for (0..B) |b| {
-            var kv_b = KvCache.initFromSlices(gpu.kvKSlot(b), gpu.kvVSlot(b), self.config, max_seq);
-            var pos: usize = prefix_len;
-            var last_chunk: usize = 0;
-            while (pos < prompt_lens[b]) {
-                const chunk = @min(PREFILL_CHUNK, prompt_lens[b] - pos);
-                for (0..chunk) |c_idx| {
-                    const s_idx = (pos + c_idx) - prefix_len;
-                    const dst = batch_scratch.hidden_batch[c_idx * hidden_size ..][0..hidden_size];
-                    self.embed_tokens.lookupRow(@as(usize, suffix_tokens[b][s_idx]), dst);
-                }
-                self.forwardPrefillBatch(pos, chunk, &rope, &kv_b, &batch_scratch, scratch.scores);
-                last_chunk = chunk;
-                pos += chunk;
+            if (suffix_tokens[b].len > max_suf_len) max_suf_len = suffix_tokens[b].len;
+        }
+
+        const step0_logits = try allocator.alloc(f32, B * gpu.logits_len);
+        defer allocator.free(step0_logits);
+
+        for (0..max_suf_len) |t| {
+            var pos_arr: [MAX_BATCH]u32 = @splat(0);
+            for (0..B) |b| {
+                const s_idx = @min(t, suffix_tokens[b].len - 1);
+                self.embed_tokens.lookupRow(@as(usize, suffix_tokens[b][s_idx]), gpu.hiddenSlot(b));
+                pos_arr[b] = @intCast(prefix_len + s_idx);
             }
-            const last_h = batch_scratch.hidden_batch[(last_chunk - 1) * hidden_size ..][0..hidden_size];
-            kernels.rmsNorm(last_h, scratch.norm_buf, self.final_norm.ptr, self.config.rms_norm_eps);
-            self.computeAudioLogits(scratch.norm_buf, gpu.logitsSlot(b));
+            try self.forwardStepAndAudioHeadBatchGpu(pos_arr, &gpu);
+            for (0..B) |b| {
+                if (t == suffix_tokens[b].len - 1) {
+                    @memcpy(step0_logits[b * gpu.logits_len ..][0..gpu.logits_len], gpu.logitsSlot(b));
+                }
+            }
+        }
+        for (0..B) |b| {
+            @memcpy(gpu.logitsSlot(b), step0_logits[b * gpu.logits_len ..][0..gpu.logits_len]);
         }
 
         // 3. Unified batched autoregressive decode loop
@@ -3778,51 +3785,104 @@ pub const HiggsTtsV3 = struct {
             }
         }
 
-        // 4. Revert delay pattern + DAC decode + 5 ms fade-in/out per track
-        var decoded_count: usize = 0;
-        errdefer for (0..decoded_count) |i| out_results[i].deinit(allocator);
+        // 4. Revert delay pattern + parallel DAC decode + 5 ms fade-in/out per track
+        const DacDecodeCtx = struct {
+            dac: *const dac_decoder.DacDecoder,
+            allocator: std.mem.Allocator,
+            raw_codes: *const [MAX_BATCH]std.ArrayList([NUM_CODEBOOKS]u32),
+            B: usize,
+            next_track: std.atomic.Value(usize),
+            track_pcm: [MAX_BATCH]?[]f32,
+            track_n_frames: [MAX_BATCH]usize,
+            track_err: [MAX_BATCH]?anyerror,
+        };
+
+        const dacDecodeWorker = struct {
+            fn run(ctx_ptr: *const anyopaque, _: usize, _: usize) void {
+                const ctx: *DacDecodeCtx = @constCast(@ptrCast(@alignCast(ctx_ptr)));
+                while (true) {
+                    const b = ctx.next_track.fetchAdd(1, .monotonic);
+                    if (b >= ctx.B) break;
+
+                    const raw = ctx.raw_codes[b].items;
+                    const max_frames_out: usize = if (raw.len >= NUM_CODEBOOKS)
+                        raw.len - (NUM_CODEBOOKS - 1)
+                    else
+                        0;
+
+                    var aligned_list: std.ArrayList([NUM_CODEBOOKS]u32) = .empty;
+                    defer aligned_list.deinit(ctx.allocator);
+                    aligned_list.ensureTotalCapacity(ctx.allocator, max_frames_out) catch |err| {
+                        ctx.track_err[b] = err;
+                        continue;
+                    };
+
+                    for (0..max_frames_out) |f| {
+                        var frame: [NUM_CODEBOOKS]u32 = undefined;
+                        var all_valid = true;
+                        for (0..NUM_CODEBOOKS) |cb| {
+                            const code = raw[f + cb][cb];
+                            if (code > MAX_ACOUSTIC_CODE) {
+                                all_valid = false;
+                                break;
+                            }
+                            frame[cb] = code;
+                        }
+                        if (all_valid) {
+                            aligned_list.appendAssumeCapacity(frame);
+                        }
+                    }
+
+                    const n_frames = aligned_list.items.len;
+                    const pcm = ctx.dac.decode(ctx.allocator, aligned_list.items) catch |err| {
+                        ctx.track_err[b] = err;
+                        continue;
+                    };
+
+                    const fade_samples: usize = @min(120, pcm.len / 2);
+                    for (0..fade_samples) |i| {
+                        const gain = @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(fade_samples));
+                        pcm[i] *= gain;
+                        pcm[pcm.len - 1 - i] *= gain;
+                    }
+
+                    ctx.track_pcm[b] = pcm;
+                    ctx.track_n_frames[b] = n_frames;
+                }
+            }
+        }.run;
+
+        var dac_ctx = DacDecodeCtx{
+            .dac = &self.dac,
+            .allocator = allocator,
+            .raw_codes = &raw_codes,
+            .B = B,
+            .next_track = .init(0),
+            .track_pcm = @splat(null),
+            .track_n_frames = @splat(0),
+            .track_err = @splat(null),
+        };
+        self.pool.dispatch(dacDecodeWorker, &dac_ctx);
+
+        var first_err: ?anyerror = null;
+        for (0..B) |b| {
+            if (dac_ctx.track_err[b]) |err| {
+                if (first_err == null) first_err = err;
+            }
+        }
+        if (first_err) |err| {
+            for (0..B) |b| {
+                if (dac_ctx.track_pcm[b]) |pcm| allocator.free(pcm);
+            }
+            return err;
+        }
 
         for (0..B) |b| {
-            const max_frames_out: usize = if (raw_codes[b].items.len >= NUM_CODEBOOKS)
-                raw_codes[b].items.len - (NUM_CODEBOOKS - 1)
-            else
-                0;
-
-            var aligned_list: std.ArrayList([NUM_CODEBOOKS]u32) = .empty;
-            defer aligned_list.deinit(allocator);
-            try aligned_list.ensureTotalCapacity(allocator, max_frames_out);
-
-            for (0..max_frames_out) |f| {
-                var frame: [NUM_CODEBOOKS]u32 = undefined;
-                var all_valid = true;
-                for (0..NUM_CODEBOOKS) |cb| {
-                    const raw = raw_codes[b].items[f + cb][cb];
-                    if (raw > MAX_ACOUSTIC_CODE) {
-                        all_valid = false;
-                        break;
-                    }
-                    frame[cb] = raw;
-                }
-                if (all_valid) {
-                    aligned_list.appendAssumeCapacity(frame);
-                }
-            }
-            const n_frames = aligned_list.items.len;
-            const pcm = try self.dac.decode(allocator, aligned_list.items);
-
-            const fade_samples: usize = @min(120, pcm.len / 2);
-            for (0..fade_samples) |i| {
-                const gain = @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(fade_samples));
-                pcm[i] *= gain;
-                pcm[pcm.len - 1 - i] *= gain;
-            }
-
             out_results[b] = .{
-                .pcm = pcm,
+                .pcm = dac_ctx.track_pcm[b].?,
                 .sample_rate = dac_decoder.SAMPLE_RATE,
-                .n_frames = n_frames,
+                .n_frames = dac_ctx.track_n_frames[b],
             };
-            decoded_count += 1;
         }
     }
 };
