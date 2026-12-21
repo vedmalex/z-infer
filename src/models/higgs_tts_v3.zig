@@ -11,6 +11,58 @@ pub const BOC_ID: u32 = 1024;
 pub const EOC_ID: u32 = 1025;
 pub const MAX_ACOUSTIC_CODE: u32 = 1023;
 pub const DEFAULT_GROUP_SIZE: usize = 64;
+pub const PREFILL_CHUNK: usize = 16;
+
+/// Per-group (64-element) symmetric int8 quantized activation block for `sdot.4s` SIMD.
+pub const QuantizedGroup64 = struct {
+    qs: [64]i8,
+    scale: f32,
+    sum: f32,
+};
+
+/// Quantize `x[0..n_groups*64]` into `QuantizedGroup64` blocks.
+pub fn quantizeXGroup64(x: []const f32, out_groups: []QuantizedGroup64) void {
+    const n_groups = x.len / 64;
+    std.debug.assert(out_groups.len >= n_groups);
+    const V8 = @Vector(8, f32);
+
+    for (0..n_groups) |g| {
+        const base = g * 64;
+        const v0: V8 = x[base..][0..8].*;
+        const v1: V8 = x[base + 8 ..][0..8].*;
+        const v2: V8 = x[base + 16 ..][0..8].*;
+        const v3: V8 = x[base + 24 ..][0..8].*;
+        const v4: V8 = x[base + 32 ..][0..8].*;
+        const v5: V8 = x[base + 40 ..][0..8].*;
+        const v6: V8 = x[base + 48 ..][0..8].*;
+        const v7: V8 = x[base + 56 ..][0..8].*;
+
+        const m01 = @max(@abs(v0), @abs(v1));
+        const m23 = @max(@abs(v2), @abs(v3));
+        const m45 = @max(@abs(v4), @abs(v5));
+        const m67 = @max(@abs(v6), @abs(v7));
+        const amax = @reduce(.Max, @max(@max(m01, m23), @max(m45, m67)));
+
+        const sum_v = (v0 + v1) + (v2 + v3) + (v4 + v5) + (v6 + v7);
+        const sum = @reduce(.Add, sum_v);
+
+        const scale: f32 = amax / 127.0;
+        const inv_scale: f32 = if (scale != 0.0) 1.0 / scale else 0.0;
+        const idv: V8 = @splat(inv_scale);
+
+        out_groups[g].scale = scale;
+        out_groups[g].sum = sum;
+        const V8i8 = @Vector(8, i8);
+        out_groups[g].qs[0..8].* = @as(V8i8, @intFromFloat(@round(v0 * idv)));
+        out_groups[g].qs[8..16].* = @as(V8i8, @intFromFloat(@round(v1 * idv)));
+        out_groups[g].qs[16..24].* = @as(V8i8, @intFromFloat(@round(v2 * idv)));
+        out_groups[g].qs[24..32].* = @as(V8i8, @intFromFloat(@round(v3 * idv)));
+        out_groups[g].qs[32..40].* = @as(V8i8, @intFromFloat(@round(v4 * idv)));
+        out_groups[g].qs[40..48].* = @as(V8i8, @intFromFloat(@round(v5 * idv)));
+        out_groups[g].qs[48..56].* = @as(V8i8, @intFromFloat(@round(v6 * idv)));
+        out_groups[g].qs[56..64].* = @as(V8i8, @intFromFloat(@round(v7 * idv)));
+    }
+}
 
 pub const HiggsV3Config = struct {
     n_layers: usize = 36,
@@ -371,34 +423,202 @@ pub const MlxAffineLinear = struct {
         out4[3] = @reduce(.Add, acc3);
     }
 
+    const INTERLEAVE_16_MASK: @Vector(32, i32) = .{
+        0,  -1,  1,  -2,  2,  -3,  3,  -4,
+        4,  -5,  5,  -6,  6,  -7,  7,  -8,
+        8,  -9,  9,  -10, 10, -11, 11, -12,
+        12, -13, 13, -14, 14, -15, 15, -16,
+    };
+
+    inline fn unpack32x4ToI8(bytes_ptr: [*]const u8) @Vector(32, i8) {
+        const raw: @Vector(16, u8) = bytes_ptr[0..16].*;
+        const lo: @Vector(16, u8) = raw & @as(@Vector(16, u8), @splat(0x0F));
+        const hi: @Vector(16, u8) = raw >> @as(@Vector(16, u3), @splat(4));
+        const interleaved: @Vector(32, u8) = @shuffle(u8, lo, hi, INTERLEAVE_16_MASK);
+        return @bitCast(interleaved);
+    }
+
+    inline fn unpack32x8CenteredToI8(bytes_ptr: [*]const u8) @Vector(32, i8) {
+        const raw: @Vector(32, u8) = bytes_ptr[0..32].*;
+        const centered: @Vector(32, u8) = raw ^ @as(@Vector(32, u8), @splat(0x80));
+        return @bitCast(centered);
+    }
+
+    /// Integer `sdot.4s` single-row dot product against pre-quantized `x_q` (`group_size == 64`).
+    pub inline fn dotRowQuantized(self: *const MlxAffineLinear, row: usize, x_q: []const QuantizedGroup64) f32 {
+        std.debug.assert(row < self.rows);
+        std.debug.assert(self.group_size == 64);
+
+        const n_groups = self.cols / 64;
+        const s_row = self.scales_bf16 + row * n_groups;
+        const b_row = self.biases_bf16 + row * n_groups;
+        var acc: f32 = 0.0;
+
+        if (self.bits == 4) {
+            const w_bytes: [*]const u8 = @ptrCast(self.weight_u32 + row * (self.cols / 8));
+            for (0..n_groups) |g| {
+                const sw = safetensors.bf16ToF32(s_row[g]);
+                const bw = safetensors.bf16ToF32(b_row[g]);
+                const xg = &x_q[g];
+                const wb = w_bytes + g * 32;
+
+                const w_lo = unpack32x4ToI8(wb);
+                const w_hi = unpack32x4ToI8(wb + 16);
+                const x_lo: @Vector(32, i8) = xg.qs[0..32].*;
+                const x_hi: @Vector(32, i8) = xg.qs[32..64].*;
+
+                const dot_i32 = kernels.dot32i8(w_lo, x_lo) + kernels.dot32i8(w_hi, x_hi);
+                acc += @as(f32, @floatFromInt(dot_i32)) * (sw * xg.scale) + bw * xg.sum;
+            }
+        } else {
+            const w_bytes: [*]const u8 = @ptrCast(self.weight_u32 + row * (self.cols / 4));
+            for (0..n_groups) |g| {
+                const sw = safetensors.bf16ToF32(s_row[g]);
+                const bw = safetensors.bf16ToF32(b_row[g]);
+                const xg = &x_q[g];
+                const wb = w_bytes + g * 64;
+
+                const w_lo = unpack32x8CenteredToI8(wb);
+                const w_hi = unpack32x8CenteredToI8(wb + 32);
+                const x_lo: @Vector(32, i8) = xg.qs[0..32].*;
+                const x_hi: @Vector(32, i8) = xg.qs[32..64].*;
+
+                const dot_i32 = kernels.dot32i8(w_lo, x_lo) + kernels.dot32i8(w_hi, x_hi);
+                acc += @as(f32, @floatFromInt(dot_i32)) * (sw * xg.scale) + (bw + 128.0 * sw) * xg.sum;
+            }
+        }
+        return acc;
+    }
+
+    /// 4-row unrolled integer `sdot.4s` dot product: reads `x_q` once per 4 weight rows.
+    pub inline fn dot4RowsQuantized(self: *const MlxAffineLinear, row0: usize, x_q: []const QuantizedGroup64, out4: *[4]f32) void {
+        std.debug.assert(row0 + 4 <= self.rows);
+        std.debug.assert(self.group_size == 64);
+
+        const n_groups = self.cols / 64;
+        const s0 = self.scales_bf16 + row0 * n_groups;
+        const s1 = self.scales_bf16 + (row0 + 1) * n_groups;
+        const s2 = self.scales_bf16 + (row0 + 2) * n_groups;
+        const s3 = self.scales_bf16 + (row0 + 3) * n_groups;
+
+        const b0 = self.biases_bf16 + row0 * n_groups;
+        const b1 = self.biases_bf16 + (row0 + 1) * n_groups;
+        const b2 = self.biases_bf16 + (row0 + 2) * n_groups;
+        const b3 = self.biases_bf16 + (row0 + 3) * n_groups;
+
+        var acc0: f32 = 0.0;
+        var acc1: f32 = 0.0;
+        var acc2: f32 = 0.0;
+        var acc3: f32 = 0.0;
+
+        if (self.bits == 4) {
+            const stride = self.cols / 8;
+            const w0: [*]const u8 = @ptrCast(self.weight_u32 + row0 * stride);
+            const w1: [*]const u8 = @ptrCast(self.weight_u32 + (row0 + 1) * stride);
+            const w2: [*]const u8 = @ptrCast(self.weight_u32 + (row0 + 2) * stride);
+            const w3: [*]const u8 = @ptrCast(self.weight_u32 + (row0 + 3) * stride);
+
+            for (0..n_groups) |g| {
+                const xg = &x_q[g];
+                const x_lo: @Vector(32, i8) = xg.qs[0..32].*;
+                const x_hi: @Vector(32, i8) = xg.qs[32..64].*;
+                const xs = xg.scale;
+                const xsum = xg.sum;
+                const off = g * 32;
+
+                const d0 = kernels.dot32i8(unpack32x4ToI8(w0 + off), x_lo) + kernels.dot32i8(unpack32x4ToI8(w0 + off + 16), x_hi);
+                const d1 = kernels.dot32i8(unpack32x4ToI8(w1 + off), x_lo) + kernels.dot32i8(unpack32x4ToI8(w1 + off + 16), x_hi);
+                const d2 = kernels.dot32i8(unpack32x4ToI8(w2 + off), x_lo) + kernels.dot32i8(unpack32x4ToI8(w2 + off + 16), x_hi);
+                const d3 = kernels.dot32i8(unpack32x4ToI8(w3 + off), x_lo) + kernels.dot32i8(unpack32x4ToI8(w3 + off + 16), x_hi);
+
+                acc0 += @as(f32, @floatFromInt(d0)) * (safetensors.bf16ToF32(s0[g]) * xs) + safetensors.bf16ToF32(b0[g]) * xsum;
+                acc1 += @as(f32, @floatFromInt(d1)) * (safetensors.bf16ToF32(s1[g]) * xs) + safetensors.bf16ToF32(b1[g]) * xsum;
+                acc2 += @as(f32, @floatFromInt(d2)) * (safetensors.bf16ToF32(s2[g]) * xs) + safetensors.bf16ToF32(b2[g]) * xsum;
+                acc3 += @as(f32, @floatFromInt(d3)) * (safetensors.bf16ToF32(s3[g]) * xs) + safetensors.bf16ToF32(b3[g]) * xsum;
+            }
+        } else {
+            const stride = self.cols / 4;
+            const w0: [*]const u8 = @ptrCast(self.weight_u32 + row0 * stride);
+            const w1: [*]const u8 = @ptrCast(self.weight_u32 + (row0 + 1) * stride);
+            const w2: [*]const u8 = @ptrCast(self.weight_u32 + (row0 + 2) * stride);
+            const w3: [*]const u8 = @ptrCast(self.weight_u32 + (row0 + 3) * stride);
+
+            for (0..n_groups) |g| {
+                const xg = &x_q[g];
+                const x_lo: @Vector(32, i8) = xg.qs[0..32].*;
+                const x_hi: @Vector(32, i8) = xg.qs[32..64].*;
+                const xs = xg.scale;
+                const xsum = xg.sum;
+                const off = g * 64;
+
+                const d0 = kernels.dot32i8(unpack32x8CenteredToI8(w0 + off), x_lo) + kernels.dot32i8(unpack32x8CenteredToI8(w0 + off + 32), x_hi);
+                const d1 = kernels.dot32i8(unpack32x8CenteredToI8(w1 + off), x_lo) + kernels.dot32i8(unpack32x8CenteredToI8(w1 + off + 32), x_hi);
+                const d2 = kernels.dot32i8(unpack32x8CenteredToI8(w2 + off), x_lo) + kernels.dot32i8(unpack32x8CenteredToI8(w2 + off + 32), x_hi);
+                const d3 = kernels.dot32i8(unpack32x8CenteredToI8(w3 + off), x_lo) + kernels.dot32i8(unpack32x8CenteredToI8(w3 + off + 32), x_hi);
+
+                const sw0 = safetensors.bf16ToF32(s0[g]);
+                const sw1 = safetensors.bf16ToF32(s1[g]);
+                const sw2 = safetensors.bf16ToF32(s2[g]);
+                const sw3 = safetensors.bf16ToF32(s3[g]);
+
+                acc0 += @as(f32, @floatFromInt(d0)) * (sw0 * xs) + (safetensors.bf16ToF32(b0[g]) + 128.0 * sw0) * xsum;
+                acc1 += @as(f32, @floatFromInt(d1)) * (sw1 * xs) + (safetensors.bf16ToF32(b1[g]) + 128.0 * sw1) * xsum;
+                acc2 += @as(f32, @floatFromInt(d2)) * (sw2 * xs) + (safetensors.bf16ToF32(b2[g]) + 128.0 * sw2) * xsum;
+                acc3 += @as(f32, @floatFromInt(d3)) * (sw3 * xs) + (safetensors.bf16ToF32(b3[g]) + 128.0 * sw3) * xsum;
+            }
+        }
+
+        out4[0] = acc0;
+        out4[1] = acc1;
+        out4[2] = acc2;
+        out4[3] = acc3;
+    }
+
     const MatVecCtx = struct {
         linear: *const MlxAffineLinear,
         x: []const f32,
+        x_q: ?[]const QuantizedGroup64,
         out: []f32,
         next_row: std.atomic.Value(usize),
     };
 
     const TILE_ROWS: usize = 32;
+    const MAX_STACK_GROUPS: usize = 256; // Covers cols <= 16384
 
     fn matVecWorker(ctx_ptr: *const anyopaque, _: usize, _: usize) void {
         const ctx: *MatVecCtx = @constCast(@ptrCast(@alignCast(ctx_ptr)));
         const rows = ctx.linear.rows;
-        while (true) {
-            const start = ctx.next_row.fetchAdd(TILE_ROWS, .monotonic);
-            if (start >= rows) break;
-            const end = @min(start + TILE_ROWS, rows);
-            var r = start;
-            while (r + 4 <= end) : (r += 4) {
-                ctx.linear.dot4Rows(r, ctx.x, ctx.out[r..][0..4]);
+        if (ctx.x_q) |x_q| {
+            while (true) {
+                const start = ctx.next_row.fetchAdd(TILE_ROWS, .monotonic);
+                if (start >= rows) break;
+                const end = @min(start + TILE_ROWS, rows);
+                var r = start;
+                while (r + 4 <= end) : (r += 4) {
+                    ctx.linear.dot4RowsQuantized(r, x_q, ctx.out[r..][0..4]);
+                }
+                while (r < end) : (r += 1) {
+                    ctx.out[r] = ctx.linear.dotRowQuantized(r, x_q);
+                }
             }
-            while (r < end) : (r += 1) {
-                ctx.out[r] = ctx.linear.dotRow(r, ctx.x);
+        } else {
+            while (true) {
+                const start = ctx.next_row.fetchAdd(TILE_ROWS, .monotonic);
+                if (start >= rows) break;
+                const end = @min(start + TILE_ROWS, rows);
+                var r = start;
+                while (r + 4 <= end) : (r += 4) {
+                    ctx.linear.dot4Rows(r, ctx.x, ctx.out[r..][0..4]);
+                }
+                while (r < end) : (r += 1) {
+                    ctx.out[r] = ctx.linear.dotRow(r, ctx.x);
+                }
             }
         }
     }
 
     /// Parallel matrix-vector multiply with dynamic 32-row tile stealing.
-    /// Zero allocations, zero full-matrix dequantization.
+    /// Uses integer `sdot.4s` SIMD when `group_size == 64` and `cols <= 16384`.
     pub fn matVecParallel(
         self: *const MlxAffineLinear,
         pool: *kernels.ThreadPool,
@@ -408,13 +628,145 @@ pub const MlxAffineLinear = struct {
         std.debug.assert(out.len >= self.rows);
         std.debug.assert(x.len >= self.cols);
 
+        var x_q_stack: [MAX_STACK_GROUPS]QuantizedGroup64 = undefined;
+        const n_groups = self.cols / 64;
+        const x_q_slice: ?[]const QuantizedGroup64 = if (self.group_size == 64 and n_groups <= MAX_STACK_GROUPS) blk: {
+            quantizeXGroup64(x[0..self.cols], x_q_stack[0..n_groups]);
+            break :blk x_q_stack[0..n_groups];
+        } else null;
+
         var ctx = MatVecCtx{
             .linear = self,
             .x = x,
+            .x_q = x_q_slice,
             .out = out,
             .next_row = .init(0),
         };
         pool.dispatch(matVecWorker, &ctx);
+    }
+
+    const MatMulBatchCtx = struct {
+        linear: *const MlxAffineLinear,
+        x_q: []const QuantizedGroup64, // [batch_size * n_groups]
+        out_batch: []f32, // [batch_size * rows]
+        batch_size: usize,
+        n_groups: usize,
+        next_row: std.atomic.Value(usize),
+    };
+
+    fn matMulBatchWorker(ctx_ptr: *const anyopaque, _: usize, _: usize) void {
+        const ctx: *MatMulBatchCtx = @constCast(@ptrCast(@alignCast(ctx_ptr)));
+        const linear = ctx.linear;
+        const rows = linear.rows;
+        const n_groups = ctx.n_groups;
+        const B = ctx.batch_size;
+        std.debug.assert(B <= PREFILL_CHUNK);
+
+        while (true) {
+            const start = ctx.next_row.fetchAdd(TILE_ROWS, .monotonic);
+            if (start >= rows) break;
+            const end = @min(start + TILE_ROWS, rows);
+
+            if (linear.bits == 4) {
+                const stride = linear.cols / 8;
+                for (start..end) |r| {
+                    const s_row = linear.scales_bf16 + r * n_groups;
+                    const b_row = linear.biases_bf16 + r * n_groups;
+                    const w_bytes: [*]const u8 = @ptrCast(linear.weight_u32 + r * stride);
+
+                    var acc: [PREFILL_CHUNK]f32 = @splat(0.0);
+                    for (0..n_groups) |g| {
+                        const sw = safetensors.bf16ToF32(s_row[g]);
+                        const bw = safetensors.bf16ToF32(b_row[g]);
+                        const wb = w_bytes + g * 32;
+                        const w_lo = unpack32x4ToI8(wb);
+                        const w_hi = unpack32x4ToI8(wb + 16);
+
+                        for (0..B) |b| {
+                            const xg = &ctx.x_q[b * n_groups + g];
+                            const x_lo: @Vector(32, i8) = xg.qs[0..32].*;
+                            const x_hi: @Vector(32, i8) = xg.qs[32..64].*;
+                            const dot_i32 = kernels.dot32i8(w_lo, x_lo) + kernels.dot32i8(w_hi, x_hi);
+                            acc[b] += @as(f32, @floatFromInt(dot_i32)) * (sw * xg.scale) + bw * xg.sum;
+                        }
+                    }
+                    for (0..B) |b| {
+                        ctx.out_batch[b * rows + r] = acc[b];
+                    }
+                }
+            } else {
+                const stride = linear.cols / 4;
+                for (start..end) |r| {
+                    const s_row = linear.scales_bf16 + r * n_groups;
+                    const b_row = linear.biases_bf16 + r * n_groups;
+                    const w_bytes: [*]const u8 = @ptrCast(linear.weight_u32 + r * stride);
+
+                    var acc: [PREFILL_CHUNK]f32 = @splat(0.0);
+                    for (0..n_groups) |g| {
+                        const sw = safetensors.bf16ToF32(s_row[g]);
+                        const bw = safetensors.bf16ToF32(b_row[g]);
+                        const eff_bias = bw + 128.0 * sw;
+                        const wb = w_bytes + g * 64;
+                        const w_lo = unpack32x8CenteredToI8(wb);
+                        const w_hi = unpack32x8CenteredToI8(wb + 32);
+
+                        for (0..B) |b| {
+                            const xg = &ctx.x_q[b * n_groups + g];
+                            const x_lo: @Vector(32, i8) = xg.qs[0..32].*;
+                            const x_hi: @Vector(32, i8) = xg.qs[32..64].*;
+                            const dot_i32 = kernels.dot32i8(w_lo, x_lo) + kernels.dot32i8(w_hi, x_hi);
+                            acc[b] += @as(f32, @floatFromInt(dot_i32)) * (sw * xg.scale) + eff_bias * xg.sum;
+                        }
+                    }
+                    for (0..B) |b| {
+                        ctx.out_batch[b * rows + r] = acc[b];
+                    }
+                }
+            }
+        }
+    }
+
+    /// Batched matrix-matrix multiply `[B, cols] x [rows, cols]^T -> [B, rows]` (`B <= PREFILL_CHUNK`).
+    /// Reads and unpacks each weight row ONCE across all `B` tokens.
+    pub fn matMulBatch(
+        self: *const MlxAffineLinear,
+        pool: *kernels.ThreadPool,
+        x_batch: []const f32,
+        out_batch: []f32,
+        batch_size: usize,
+        x_quant_buf: []QuantizedGroup64,
+    ) void {
+        if (batch_size == 0) return;
+        if (batch_size == 1 or self.group_size != 64) {
+            for (0..batch_size) |b| {
+                self.matVecParallel(
+                    pool,
+                    x_batch[b * self.cols ..][0..self.cols],
+                    out_batch[b * self.rows ..][0..self.rows],
+                );
+            }
+            return;
+        }
+        std.debug.assert(batch_size <= PREFILL_CHUNK);
+        const n_groups = self.cols / 64;
+        std.debug.assert(x_quant_buf.len >= batch_size * n_groups);
+
+        for (0..batch_size) |b| {
+            quantizeXGroup64(
+                x_batch[b * self.cols ..][0..self.cols],
+                x_quant_buf[b * n_groups ..][0..n_groups],
+            );
+        }
+
+        var ctx = MatMulBatchCtx{
+            .linear = self,
+            .x_q = x_quant_buf[0 .. batch_size * n_groups],
+            .out_batch = out_batch,
+            .batch_size = batch_size,
+            .n_groups = n_groups,
+            .next_row = .init(0),
+        };
+        pool.dispatch(matMulBatchWorker, &ctx);
     }
 
     /// Dequantizes a single embedding row into `out[0..self.cols]`.
@@ -667,6 +1019,74 @@ const ScratchBuffers = struct {
     }
 };
 
+const PrefillBatchScratch = struct {
+    hidden_batch: []f32, // [PREFILL_CHUNK * hidden_size]
+    norm_batch: []f32, // [PREFILL_CHUNK * hidden_size]
+    q_batch: []f32, // [PREFILL_CHUNK * q_dim]
+    k_batch: []f32, // [PREFILL_CHUNK * kv_dim]
+    v_batch: []f32, // [PREFILL_CHUNK * kv_dim]
+    attn_batch: []f32, // [PREFILL_CHUNK * q_dim]
+    proj_batch: []f32, // [PREFILL_CHUNK * hidden_size]
+    gate_batch: []f32, // [PREFILL_CHUNK * intermediate_size]
+    up_batch: []f32, // [PREFILL_CHUNK * intermediate_size]
+    x_quant: []QuantizedGroup64, // [PREFILL_CHUNK * max_groups]
+
+    fn init(allocator: std.mem.Allocator, cfg: HiggsV3Config) !PrefillBatchScratch {
+        const q_dim = cfg.n_heads * cfg.head_dim;
+        const kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        const max_cols = @max(@max(cfg.hidden_size, q_dim), cfg.intermediate_size);
+        const max_groups = max_cols / 64;
+
+        const hidden_batch = try allocator.alloc(f32, PREFILL_CHUNK * cfg.hidden_size);
+        errdefer allocator.free(hidden_batch);
+        const norm_batch = try allocator.alloc(f32, PREFILL_CHUNK * cfg.hidden_size);
+        errdefer allocator.free(norm_batch);
+        const q_batch = try allocator.alloc(f32, PREFILL_CHUNK * q_dim);
+        errdefer allocator.free(q_batch);
+        const k_batch = try allocator.alloc(f32, PREFILL_CHUNK * kv_dim);
+        errdefer allocator.free(k_batch);
+        const v_batch = try allocator.alloc(f32, PREFILL_CHUNK * kv_dim);
+        errdefer allocator.free(v_batch);
+        const attn_batch = try allocator.alloc(f32, PREFILL_CHUNK * q_dim);
+        errdefer allocator.free(attn_batch);
+        const proj_batch = try allocator.alloc(f32, PREFILL_CHUNK * cfg.hidden_size);
+        errdefer allocator.free(proj_batch);
+        const gate_batch = try allocator.alloc(f32, PREFILL_CHUNK * cfg.intermediate_size);
+        errdefer allocator.free(gate_batch);
+        const up_batch = try allocator.alloc(f32, PREFILL_CHUNK * cfg.intermediate_size);
+        errdefer allocator.free(up_batch);
+        const x_quant = try allocator.alloc(QuantizedGroup64, PREFILL_CHUNK * max_groups);
+        errdefer allocator.free(x_quant);
+
+        return .{
+            .hidden_batch = hidden_batch,
+            .norm_batch = norm_batch,
+            .q_batch = q_batch,
+            .k_batch = k_batch,
+            .v_batch = v_batch,
+            .attn_batch = attn_batch,
+            .proj_batch = proj_batch,
+            .gate_batch = gate_batch,
+            .up_batch = up_batch,
+            .x_quant = x_quant,
+        };
+    }
+
+    fn deinit(self: *PrefillBatchScratch, allocator: std.mem.Allocator) void {
+        allocator.free(self.hidden_batch);
+        allocator.free(self.norm_batch);
+        allocator.free(self.q_batch);
+        allocator.free(self.k_batch);
+        allocator.free(self.v_batch);
+        allocator.free(self.attn_batch);
+        allocator.free(self.proj_batch);
+        allocator.free(self.gate_batch);
+        allocator.free(self.up_batch);
+        allocator.free(self.x_quant);
+        self.* = undefined;
+    }
+};
+
 pub const HiggsTtsV3 = struct {
     allocator: std.mem.Allocator,
     config: HiggsV3Config,
@@ -879,6 +1299,140 @@ pub const HiggsTtsV3 = struct {
         }
     }
 
+    /// Batched prefill forward pass for `batch_size <= PREFILL_CHUNK` tokens starting at `start_pos`.
+    /// Reads each quantized weight matrix ONCE per chunk (up to 16x less weight bandwidth).
+    fn forwardPrefillBatch(
+        self: *HiggsTtsV3,
+        start_pos: usize,
+        batch_size: usize,
+        rope: *const conformer.RopeTable,
+        kv: *KvCache,
+        bs: *PrefillBatchScratch,
+        scores: []f32,
+    ) void {
+        const cfg = self.config;
+        const hidden_size = cfg.hidden_size;
+        const intermediate_size = cfg.intermediate_size;
+        const head_dim = cfg.head_dim;
+        const n_heads = cfg.n_heads;
+        const n_kv_heads = cfg.n_kv_heads;
+        const q_dim = n_heads * head_dim;
+        const kv_dim = n_kv_heads * head_dim;
+        const gqa_ratio = n_heads / n_kv_heads;
+        const attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
+
+        for (self.layers, 0..) |*layer, layer_idx| {
+            // 1. Input RMSNorm for all B tokens
+            for (0..batch_size) |b| {
+                const h_b = bs.hidden_batch[b * hidden_size ..][0..hidden_size];
+                const n_b = bs.norm_batch[b * hidden_size ..][0..hidden_size];
+                kernels.rmsNorm(h_b, n_b, layer.input_layernorm.ptr, cfg.rms_norm_eps);
+            }
+
+            // 2. Batched Q, K, V projections
+            layer.q_proj.matMulBatch(self.pool, bs.norm_batch, bs.q_batch, batch_size, bs.x_quant);
+            layer.k_proj.matMulBatch(self.pool, bs.norm_batch, bs.k_batch, batch_size, bs.x_quant);
+            layer.v_proj.matMulBatch(self.pool, bs.norm_batch, bs.v_batch, batch_size, bs.x_quant);
+
+            // 3. Per-head Q/K RMSNorm + NEOX RoPE + write f16 KV cache
+            for (0..batch_size) |b| {
+                const pos = start_pos + b;
+                const cos_row = rope.cosRow(pos);
+                const sin_row = rope.sinRow(pos);
+                const q_b = bs.q_batch[b * q_dim ..][0..q_dim];
+                const k_b = bs.k_batch[b * kv_dim ..][0..kv_dim];
+                const v_b = bs.v_batch[b * kv_dim ..][0..kv_dim];
+
+                for (0..n_heads) |h| {
+                    const q_head = q_b[h * head_dim ..][0..head_dim];
+                    kernels.rmsNorm(q_head, q_head, layer.q_norm.ptr, cfg.rms_norm_eps);
+                    kernels.ropeNeoxInPlace(q_head, cos_row, sin_row);
+                }
+                for (0..n_kv_heads) |kvh| {
+                    const k_head = k_b[kvh * head_dim ..][0..head_dim];
+                    kernels.rmsNorm(k_head, k_head, layer.k_norm.ptr, cfg.rms_norm_eps);
+                    kernels.ropeNeoxInPlace(k_head, cos_row, sin_row);
+
+                    const k_dst = kv.kAt(layer_idx, kvh, pos);
+                    const v_dst = kv.vAt(layer_idx, kvh, pos);
+                    const v_head = v_b[kvh * head_dim ..][0..head_dim];
+                    const V8f32 = @Vector(8, f32);
+                    const V8f16 = @Vector(8, f16);
+                    var d: usize = 0;
+                    while (d + 8 <= head_dim) : (d += 8) {
+                        const kv_vec: V8f32 = k_head[d..][0..8].*;
+                        k_dst[d..][0..8].* = @as(V8f16, @floatCast(kv_vec));
+                        const vv_vec: V8f32 = v_head[d..][0..8].*;
+                        v_dst[d..][0..8].* = @as(V8f16, @floatCast(vv_vec));
+                    }
+                }
+            }
+
+            // 4. Causal GQA Attention for each b in 0..batch_size (sees 0 .. start_pos + b)
+            for (0..batch_size) |b| {
+                const seq_len = start_pos + b + 1;
+                const q_b = bs.q_batch[b * q_dim ..][0..q_dim];
+                const attn_b = bs.attn_batch[b * q_dim ..][0..q_dim];
+
+                for (0..n_heads) |h| {
+                    const kvh = h / gqa_ratio;
+                    const q_head = q_b[h * head_dim ..][0..head_dim];
+                    const out_head = attn_b[h * head_dim ..][0..head_dim];
+
+                    var max_score: f32 = -std.math.inf(f32);
+                    for (0..seq_len) |t| {
+                        const k_t = kv.kAt(layer_idx, kvh, t);
+                        const sc = dotF32F16(q_head, k_t) * attn_scale;
+                        scores[t] = sc;
+                        if (sc > max_score) max_score = sc;
+                    }
+
+                    var sum_exp: f32 = 0.0;
+                    for (0..seq_len) |t| {
+                        const e = @exp(scores[t] - max_score);
+                        scores[t] = e;
+                        sum_exp += e;
+                    }
+                    const inv_sum = 1.0 / sum_exp;
+
+                    @memset(out_head, 0.0);
+                    const V8f32 = @Vector(8, f32);
+                    const V8f16 = @Vector(8, f16);
+                    for (0..seq_len) |t| {
+                        const pv: V8f32 = @splat(scores[t] * inv_sum);
+                        const v_t = kv.vAt(layer_idx, kvh, t);
+                        var d: usize = 0;
+                        while (d + 8 <= head_dim) : (d += 8) {
+                            const acc: V8f32 = out_head[d..][0..8].*;
+                            const vh: V8f16 = v_t[d..][0..8].*;
+                            out_head[d..][0..8].* = @mulAdd(V8f32, pv, @as(V8f32, @floatCast(vh)), acc);
+                        }
+                    }
+                }
+            }
+
+            // 5. Batched o_proj + residual
+            layer.o_proj.matMulBatch(self.pool, bs.attn_batch, bs.proj_batch, batch_size, bs.x_quant);
+            addInPlace(bs.hidden_batch[0 .. batch_size * hidden_size], bs.proj_batch[0 .. batch_size * hidden_size]);
+
+            // 6. Post-attention RMSNorm + batched SwiGLU MLP + residual
+            for (0..batch_size) |b| {
+                const h_b = bs.hidden_batch[b * hidden_size ..][0..hidden_size];
+                const n_b = bs.norm_batch[b * hidden_size ..][0..hidden_size];
+                kernels.rmsNorm(h_b, n_b, layer.post_attention_layernorm.ptr, cfg.rms_norm_eps);
+            }
+            layer.gate_proj.matMulBatch(self.pool, bs.norm_batch, bs.gate_batch, batch_size, bs.x_quant);
+            layer.up_proj.matMulBatch(self.pool, bs.norm_batch, bs.up_batch, batch_size, bs.x_quant);
+
+            const mlp_elems = batch_size * intermediate_size;
+            kernels.siluInPlace(bs.gate_batch[0..mlp_elems]);
+            mulInPlace(bs.gate_batch[0..mlp_elems], bs.up_batch[0..mlp_elems]);
+
+            layer.down_proj.matMulBatch(self.pool, bs.gate_batch, bs.proj_batch, batch_size, bs.x_quant);
+            addInPlace(bs.hidden_batch[0 .. batch_size * hidden_size], bs.proj_batch[0 .. batch_size * hidden_size]);
+        }
+    }
+
     const AudioHeadCtx = struct {
         embed_bf16: [*]align(1) const u16,
         hidden: []const f32,
@@ -980,6 +1534,7 @@ pub const HiggsTtsV3 = struct {
         opts: SynthesizeOptions,
     ) !SynthesizeResult {
         const use_ref = (opts.ref_text != null and opts.ref_codes != null and opts.ref_codes.?.len > 0);
+        const ref_already_delayed = if (use_ref) (opts.ref_codes.?[0][1] == BOC_ID) else false;
 
         var prefix_tokens: []u32 = &.{};
         defer if (prefix_tokens.len > 0) allocator.free(prefix_tokens);
@@ -1003,7 +1558,10 @@ pub const HiggsTtsV3 = struct {
             );
             defer allocator.free(suffix_str);
             suffix_tokens = try self.tokenizer.encode(allocator, suffix_str);
-            ref_delayed_len = opts.ref_codes.?.len + NUM_CODEBOOKS;
+            ref_delayed_len = if (ref_already_delayed)
+                opts.ref_codes.?.len
+            else
+                opts.ref_codes.?.len + NUM_CODEBOOKS;
         } else {
             const prompt = try std.fmt.allocPrint(
                 allocator,
@@ -1029,39 +1587,55 @@ pub const HiggsTtsV3 = struct {
         var scratch = try ScratchBuffers.init(allocator, self.config, max_seq);
         defer scratch.deinit(allocator);
 
+        var batch_scratch = try PrefillBatchScratch.init(allocator, self.config);
+        defer batch_scratch.deinit(allocator);
+
         self.pool.beginBurst();
         defer self.pool.endBurst();
 
-        // 1. Prefill prompt tokens (optional reference voice prefix + delayed ref codes + target text)
+        // 1. Batched prefill (chunks of PREFILL_CHUNK = 16)
+        const hidden_size = self.config.hidden_size;
         var pos: usize = 0;
-        for (prefix_tokens) |tok_id| {
-            self.embed_tokens.lookupRow(@as(usize, tok_id), scratch.hidden);
-            self.forwardStep(pos, &rope, &kv, &scratch);
-            pos += 1;
-        }
-        if (use_ref) {
-            const rc = opts.ref_codes.?;
-            for (0..ref_delayed_len) |t| {
-                var delayed_frame: [NUM_CODEBOOKS]u32 = undefined;
-                for (0..NUM_CODEBOOKS) |cb| {
-                    if (t < cb) {
-                        delayed_frame[cb] = BOC_ID;
-                    } else if (t - cb < rc.len) {
-                        delayed_frame[cb] = rc[t - cb][cb];
+        var last_chunk: usize = 0;
+        while (pos < total_prompt_len) {
+            const chunk = @min(PREFILL_CHUNK, total_prompt_len - pos);
+            for (0..chunk) |b| {
+                const g_idx = pos + b;
+                const dst = batch_scratch.hidden_batch[b * hidden_size ..][0..hidden_size];
+                if (g_idx < prefix_tokens.len) {
+                    self.embed_tokens.lookupRow(@as(usize, prefix_tokens[g_idx]), dst);
+                } else if (g_idx < prefix_tokens.len + ref_delayed_len) {
+                    const rc = opts.ref_codes.?;
+                    const t = g_idx - prefix_tokens.len;
+                    if (ref_already_delayed) {
+                        self.accumulateAudioFeedback(rc[t], dst);
                     } else {
-                        delayed_frame[cb] = EOC_ID;
+                        var delayed_frame: [NUM_CODEBOOKS]u32 = undefined;
+                        for (0..NUM_CODEBOOKS) |cb| {
+                            if (t < cb) {
+                                delayed_frame[cb] = BOC_ID;
+                            } else if (t - cb < rc.len) {
+                                delayed_frame[cb] = rc[t - cb][cb];
+                            } else {
+                                delayed_frame[cb] = EOC_ID;
+                            }
+                        }
+                        self.accumulateAudioFeedback(delayed_frame, dst);
                     }
+                } else {
+                    const s_idx = g_idx - prefix_tokens.len - ref_delayed_len;
+                    self.embed_tokens.lookupRow(@as(usize, suffix_tokens[s_idx]), dst);
                 }
-                self.accumulateAudioFeedback(delayed_frame, scratch.hidden);
-                self.forwardStep(pos, &rope, &kv, &scratch);
-                pos += 1;
             }
+            self.forwardPrefillBatch(pos, chunk, &rope, &kv, &batch_scratch, scratch.scores);
+            last_chunk = chunk;
+            pos += chunk;
         }
-        for (suffix_tokens) |tok_id| {
-            self.embed_tokens.lookupRow(@as(usize, tok_id), scratch.hidden);
-            self.forwardStep(pos, &rope, &kv, &scratch);
-            pos += 1;
-        }
+        // Copy final prompt token's hidden state for first autoregressive step
+        @memcpy(
+            scratch.hidden,
+            batch_scratch.hidden_batch[(last_chunk - 1) * hidden_size ..][0..hidden_size],
+        );
 
         // 2. Autoregressive audio decode with MusicGen delay pattern [0, 1, ..., 7]
         var prng = std.Random.DefaultPrng.init(opts.seed);
@@ -1326,20 +1900,22 @@ test "higgs_tts_v3: MlxAffineLinear 8-bit SIMD matVecParallel vs scalar dequantM
         .group_size = group_size,
     };
 
-    var pool: kernels.ThreadPool = undefined;
-    try pool.init(std.testing.io, 2);
-    defer pool.deinit();
-
-    linear.matVecParallel(&pool, x, out_simd);
+    var r: usize = 0;
+    while (r + 4 <= rows) : (r += 4) {
+        linear.dot4Rows(r, x, out_simd[r..][0..4]);
+    }
+    while (r < rows) : (r += 1) {
+        out_simd[r] = linear.dotRow(r, x);
+    }
 
     var max_diff: f32 = 0.0;
-    for (0..rows) |r| {
-        linear.lookupRow(r, deq_row);
+    for (0..rows) |row| {
+        linear.lookupRow(row, deq_row);
         var ref_sum: f32 = 0.0;
         for (0..cols) |c| {
             ref_sum += deq_row[c] * x[c];
         }
-        const diff = @abs(out_simd[r] - ref_sum);
+        const diff = @abs(out_simd[row] - ref_sum);
         if (diff > max_diff) max_diff = diff;
     }
 
@@ -1385,23 +1961,25 @@ test "higgs_tts_v3: MlxAffineLinear 4-bit SIMD dot4Rows vs scalar reference" {
         .group_size = group_size,
     };
 
-    var pool: kernels.ThreadPool = undefined;
-    try pool.init(std.testing.io, 2);
-    defer pool.deinit();
-
-    linear.matVecParallel(&pool, x, out_simd);
+    var r: usize = 0;
+    while (r + 4 <= rows) : (r += 4) {
+        linear.dot4Rows(r, x, out_simd[r..][0..4]);
+    }
+    while (r < rows) : (r += 1) {
+        out_simd[r] = linear.dotRow(r, x);
+    }
 
     var max_diff: f32 = 0.0;
-    for (0..rows) |r| {
-        linear.lookupRow(r, deq_row);
+    for (0..rows) |row| {
+        linear.lookupRow(row, deq_row);
         var ref_sum: f32 = 0.0;
         for (0..n_groups) |g| {
-            const scale = safetensors.bf16ToF32(scales[r * n_groups + g]);
-            const bias = safetensors.bf16ToF32(biases[r * n_groups + g]);
+            const scale = safetensors.bf16ToF32(scales[row * n_groups + g]);
+            const bias = safetensors.bf16ToF32(biases[row * n_groups + g]);
             const g_start = g * group_size;
             for (0..group_size) |k| {
                 const c = g_start + k;
-                const word = weights[r * packed_cols + c / 8];
+                const word = weights[row * packed_cols + c / 8];
                 const shift: u5 = @intCast((c % 8) * 4);
                 const nibble: f32 = @floatFromInt((word >> shift) & 0xF);
                 const w_val = nibble * scale + bias;
@@ -1409,11 +1987,102 @@ test "higgs_tts_v3: MlxAffineLinear 4-bit SIMD dot4Rows vs scalar reference" {
                 ref_sum += w_val * x[c];
             }
         }
-        const diff = @abs(out_simd[r] - ref_sum);
+        const diff = @abs(out_simd[row] - ref_sum);
         if (diff > max_diff) max_diff = diff;
     }
 
     try std.testing.expect(max_diff < 1e-5);
+}
+
+fn cosineSim(a: []const f32, b: []const f32) f64 {
+    var dot: f64 = 0.0;
+    var na: f64 = 0.0;
+    var nb: f64 = 0.0;
+    for (a, b) |av, bv| {
+        const af: f64 = av;
+        const bf: f64 = bv;
+        dot += af * bf;
+        na += af * af;
+        nb += bf * bf;
+    }
+    return dot / (@sqrt(na) * @sqrt(nb));
+}
+
+test "higgs_tts_v3: MlxAffineLinear quantized i8 sdot vs f32 reference (4-bit and 8-bit) and matMulBatch" {
+    const alloc = std.testing.allocator;
+    const rows: usize = 66;
+    const cols: usize = 256;
+    const group_size: usize = 64;
+    const n_groups = cols / group_size;
+    const B: usize = 4;
+
+    const pool = try alloc.create(kernels.ThreadPool);
+    defer alloc.destroy(pool);
+    try pool.init(std.testing.io, 2);
+    defer pool.deinit();
+
+    inline for ([_]u8{ 4, 8 }) |bits| {
+        const packed_cols = if (bits == 4) cols / 8 else cols / 4;
+        const weights = try alloc.alloc(u32, rows * packed_cols);
+        defer alloc.free(weights);
+        const scales = try alloc.alloc(u16, rows * n_groups);
+        defer alloc.free(scales);
+        const biases = try alloc.alloc(u16, rows * n_groups);
+        defer alloc.free(biases);
+
+        const x_batch = try alloc.alloc(f32, B * cols);
+        defer alloc.free(x_batch);
+        const out_ref = try alloc.alloc(f32, rows);
+        defer alloc.free(out_ref);
+        const out_vec = try alloc.alloc(f32, B * rows);
+        defer alloc.free(out_vec);
+        const out_batch = try alloc.alloc(f32, B * rows);
+        defer alloc.free(out_batch);
+        const x_quant = try alloc.alloc(QuantizedGroup64, B * n_groups);
+        defer alloc.free(x_quant);
+
+        var prng = std.Random.DefaultPrng.init(if (bits == 4) 11111 else 22222);
+        const rng = prng.random();
+
+        for (weights) |*w| w.* = rng.int(u32);
+        for (scales) |*s| s.* = f32ToBf16((rng.float(f32) - 0.5) * 0.02);
+        for (biases) |*b| b.* = f32ToBf16((rng.float(f32) - 0.5) * 0.05);
+        for (x_batch) |*xv| xv.* = (rng.float(f32) - 0.5) * 2.0;
+
+        const linear = MlxAffineLinear{
+            .weight_u32 = weights.ptr,
+            .scales_bf16 = scales.ptr,
+            .biases_bf16 = biases.ptr,
+            .rows = rows,
+            .cols = cols,
+            .bits = bits,
+            .group_size = group_size,
+        };
+
+        // 1. Compare matVecParallel (quantized i8 sdot) vs f32 dotRow reference
+        for (0..B) |b| {
+            const x_b = x_batch[b * cols ..][0..cols];
+            const y_b = out_vec[b * rows ..][0..rows];
+            linear.matVecParallel(pool, x_b, y_b);
+
+            if (b == 0) {
+                for (0..rows) |r| {
+                    out_ref[r] = linear.dotRow(r, x_b);
+                }
+                const cos = cosineSim(y_b, out_ref);
+                try std.testing.expect(cos >= 0.9995);
+            }
+        }
+
+        // 2. Compare matMulBatch (B=4) vs 4x matVecParallel
+        linear.matMulBatch(pool, x_batch, out_batch, B, x_quant);
+        var max_diff: f32 = 0.0;
+        for (out_batch, out_vec) |ob, ov| {
+            const d = @abs(ob - ov);
+            if (d > max_diff) max_diff = d;
+        }
+        try std.testing.expect(max_diff < 1e-4);
+    }
 }
 
 test "higgs_tts_v3: initFromDir on real Higgs Audio v3 4B 4-bit checkpoint" {
