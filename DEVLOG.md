@@ -30,3 +30,19 @@
   - `Critic R1`: `FAIL` → все H1–H7, M1–M8 учтены в `docs/WAVE2_PLAN.md` Rev 2 до кода.
   - `DA_VERIFY R1` (`536045f`): `FAIL` (M1, M2, M3, M4, L1, L2) → все исправлены в `c22cf98`.
   - `DA_VERIFY R2` (`c22cf98`): все 6 пунктов R1 подтверждены закрытыми, 0 функциональных регрессий (`CONCERNS` только по 2 LOW-тест-идеям и записи в `DEVLOG.md`).
+
+## 2026-12-21 — Wave 2 Perf Pass (Optimization-by-Design + `neon high` Audit)
+
+- **Коммиты:** `98a9f8b` (роль Perf Audit в `AGENTS.md`), `a8ca116` (P0/P1/P2 оптимизации + Optimization-by-Design в `AGENTS.md`).
+- **Что оптимизировано:**
+  - `src/core/audio.zig`: `comptime` SoA twiddle-таблицы для `rfft400` (0 runtime `@cos`/`@sin`) и radix-2 `rfft`; sparse non-zero span `{start, end}` для `computeLogMel` + stack scratch; полифазный FIR-ресемплер (0 runtime trig); `@Vector(8, i16)` декодер PCM16 mono.
+  - `src/models/silero_vad.zig`: `[T, C_pad]` `@Vector(8, f32)` 4-канальный Conv1d с `comptime` bounds; 4-frame fused STFT; 4-row fused `[512][256]` LSTM + `@Vector(4, f32)` гейты; `mmap` в `initFromGgml`.
+  - `src/core/model_manager.zig`: ленивый `next_expiry_ns` внутри существующего лока (пропуск `now()` на `.ready` hit).
+- **Замеры (Apple M1, `ReleaseFast`, `jfk.wav` 11.0 с / 344 чанка):**
+  - CLI `z-infer vad`: **`74.42 ms` → `18.48 ms` med** (`min 17.86 ms`, best-of-40 A/B в DA_VERIFY: **`79.25 ms` → `17.04 ms` = 4.65×**, ~600× realtime).
+  - A/B паритет против `98a9f8b`: Silero VAD max `|Δp| = 4.45e-6` (0 смен класса), NeMo 128-mel `Σ rel. Δ = 2.3e-11`, Whisper-80 `Σ rel. Δ = 7.8e-6`, PCM16 SIMD bit-exact (`Δ = 0`).
+- **Проверки (`a8ca116`):**
+  - `zig build test --summary all` (Debug, ReleaseSafe, ReleaseFast): **19/19 pass, 0 fail**.
+  - `zig build dst` (Debug, ReleaseFast): **50 seeds × 1000 steps, 0 violations, `xor_hash=0xeb679cf89ce4833d`**.
+  - `zig build release` / `zig build -Doptimize=ReleaseFast`: **exit 0**.
+- **DA_VERIFY (`a8ca116`, `pi / openrouter/~deepseek/deepseek-flash-latest`, `thinking=high`):** 0 функциональных регрессий, 0 UB/OOB/утечек/гонок; минорные LOW-замечания (`L1`–`L7`, вкл. `R-005` в `RISK_REGISTER.md`).
