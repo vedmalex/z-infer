@@ -213,7 +213,9 @@ pub const MlxAffineLinear = struct {
             return error.UnexpectedTensorShape;
         }
         const packed_cols = w_info.dims[1];
-        const bits: u8 = if (expected_cols % 16 == 0 and packed_cols * 16 == expected_cols)
+        const bits: u8 = if (expected_cols % 32 == 0 and packed_cols * 32 == expected_cols)
+            1
+        else if (expected_cols % 16 == 0 and packed_cols * 16 == expected_cols)
             2
         else if (packed_cols * 32 == expected_cols * 3)
             3
@@ -260,6 +262,19 @@ pub const MlxAffineLinear = struct {
             .cols = expected_cols,
             .bits = bits,
             .group_size = group_size,
+        };
+    }
+
+    inline fn unpack8x1(p: u32) @Vector(8, f32) {
+        return .{
+            @floatFromInt(p & 0x1),
+            @floatFromInt((p >> 1) & 0x1),
+            @floatFromInt((p >> 2) & 0x1),
+            @floatFromInt((p >> 3) & 0x1),
+            @floatFromInt((p >> 4) & 0x1),
+            @floatFromInt((p >> 5) & 0x1),
+            @floatFromInt((p >> 6) & 0x1),
+            @floatFromInt((p >> 7) & 0x1),
         };
     }
 
@@ -348,7 +363,33 @@ pub const MlxAffineLinear = struct {
         var acc0: V8 = @splat(0.0);
         var acc1: V8 = @splat(0.0);
 
-        if (self.bits == 2) {
+        if (self.bits == 1) {
+            const packed_stride = self.cols / 32;
+            const w_row = self.weight_u32 + row * packed_stride;
+
+            for (0..n_groups) |g| {
+                const scale_v: V8 = @splat(safetensors.bf16ToF32(s_row[g]));
+                const bias_v: V8 = @splat(safetensors.bf16ToF32(b_row[g]));
+                const g_start = g * self.group_size;
+                const g_end = g_start + self.group_size;
+
+                var i = g_start;
+                while (i + 32 <= g_end) : (i += 32) {
+                    const word = w_row[i / 32];
+                    const w0 = @mulAdd(V8, unpack8x1(word), scale_v, bias_v);
+                    acc0 = @mulAdd(V8, w0, @as(V8, x[i..][0..8].*), acc0);
+
+                    const w1 = @mulAdd(V8, unpack8x1(word >> 8), scale_v, bias_v);
+                    acc1 = @mulAdd(V8, w1, @as(V8, x[i + 8 ..][0..8].*), acc1);
+
+                    const w2 = @mulAdd(V8, unpack8x1(word >> 16), scale_v, bias_v);
+                    acc0 = @mulAdd(V8, w2, @as(V8, x[i + 16 ..][0..8].*), acc0);
+
+                    const w3 = @mulAdd(V8, unpack8x1(word >> 24), scale_v, bias_v);
+                    acc1 = @mulAdd(V8, w3, @as(V8, x[i + 24 ..][0..8].*), acc1);
+                }
+            }
+        } else if (self.bits == 2) {
             const packed_stride = self.cols / 16;
             const w_row = self.weight_u32 + row * packed_stride;
 
@@ -506,7 +547,45 @@ pub const MlxAffineLinear = struct {
         var acc2: V8 = @splat(0.0);
         var acc3: V8 = @splat(0.0);
 
-        if (self.bits == 2) {
+        if (self.bits == 1) {
+            const packed_stride = self.cols / 32;
+            const w0 = self.weight_u32 + row0 * packed_stride;
+            const w1 = self.weight_u32 + (row0 + 1) * packed_stride;
+            const w2 = self.weight_u32 + (row0 + 2) * packed_stride;
+            const w3 = self.weight_u32 + (row0 + 3) * packed_stride;
+
+            for (0..n_groups) |g| {
+                const sv0: V8 = @splat(safetensors.bf16ToF32(s0[g]));
+                const sv1: V8 = @splat(safetensors.bf16ToF32(s1[g]));
+                const sv2: V8 = @splat(safetensors.bf16ToF32(s2[g]));
+                const sv3: V8 = @splat(safetensors.bf16ToF32(s3[g]));
+
+                const bv0: V8 = @splat(safetensors.bf16ToF32(b0[g]));
+                const bv1: V8 = @splat(safetensors.bf16ToF32(b1[g]));
+                const bv2: V8 = @splat(safetensors.bf16ToF32(b2[g]));
+                const bv3: V8 = @splat(safetensors.bf16ToF32(b3[g]));
+
+                const g_start = g * self.group_size;
+                const g_end = g_start + self.group_size;
+
+                var i = g_start;
+                while (i + 32 <= g_end) : (i += 32) {
+                    const wi = i / 32;
+                    const p0 = w0[wi];
+                    const p1 = w1[wi];
+                    const p2 = w2[wi];
+                    const p3 = w3[wi];
+                    inline for (0..4) |k| {
+                        const xk: V8 = x[i + k * 8 ..][0..8].*;
+                        const sh: u5 = @intCast(k * 8);
+                        acc0 = @mulAdd(V8, @mulAdd(V8, unpack8x1(p0 >> sh), sv0, bv0), xk, acc0);
+                        acc1 = @mulAdd(V8, @mulAdd(V8, unpack8x1(p1 >> sh), sv1, bv1), xk, acc1);
+                        acc2 = @mulAdd(V8, @mulAdd(V8, unpack8x1(p2 >> sh), sv2, bv2), xk, acc2);
+                        acc3 = @mulAdd(V8, @mulAdd(V8, unpack8x1(p3 >> sh), sv3, bv3), xk, acc3);
+                    }
+                }
+            }
+        } else if (self.bits == 2) {
             const packed_stride = self.cols / 16;
             const w0 = self.weight_u32 + row0 * packed_stride;
             const w1 = self.weight_u32 + (row0 + 1) * packed_stride;
@@ -686,6 +765,15 @@ pub const MlxAffineLinear = struct {
         12, -13, 13, -14, 14, -15, 15, -16,
     };
 
+    inline fn unpack32x1ToI8(bytes_ptr: [*]const u8) @Vector(32, i8) {
+        const w: u32 = std.mem.readInt(u32, bytes_ptr[0..4], .little);
+        var out: [32]i8 = undefined;
+        inline for (0..32) |k| {
+            out[k] = @intCast((w >> @as(u5, @intCast(k))) & 1);
+        }
+        return out;
+    }
+
     inline fn unpack32x4ToI8(bytes_ptr: [*]const u8) @Vector(32, i8) {
         const raw: @Vector(16, u8) = bytes_ptr[0..16].*;
         const lo: @Vector(16, u8) = raw & @as(@Vector(16, u8), @splat(0x0F));
@@ -758,7 +846,23 @@ pub const MlxAffineLinear = struct {
         const b_row = self.biases_bf16 + row * n_groups;
         var acc: f32 = 0.0;
 
-        if (self.bits == 2) {
+        if (self.bits == 1) {
+            const w_bytes: [*]const u8 = @ptrCast(self.weight_u32 + row * (self.cols / 32));
+            for (0..n_groups) |g| {
+                const sw = safetensors.bf16ToF32(s_row[g]);
+                const bw = safetensors.bf16ToF32(b_row[g]);
+                const xg = &x_q[g];
+                const wb = w_bytes + g * 8;
+
+                const w_lo = unpack32x1ToI8(wb);
+                const w_hi = unpack32x1ToI8(wb + 4);
+                const x_lo: @Vector(32, i8) = xg.qs[0..32].*;
+                const x_hi: @Vector(32, i8) = xg.qs[32..64].*;
+
+                const dot_i32 = kernels.dot32i8(w_lo, x_lo) + kernels.dot32i8(w_hi, x_hi);
+                acc += @as(f32, @floatFromInt(dot_i32)) * (sw * xg.scale) + bw * xg.sum;
+            }
+        } else if (self.bits == 2) {
             const w_bytes: [*]const u8 = @ptrCast(self.weight_u32 + row * (self.cols / 16));
             for (0..n_groups) |g| {
                 const sw = safetensors.bf16ToF32(s_row[g]);
@@ -864,7 +968,32 @@ pub const MlxAffineLinear = struct {
         var acc2: f32 = 0.0;
         var acc3: f32 = 0.0;
 
-        if (self.bits == 2) {
+        if (self.bits == 1) {
+            const stride = self.cols / 32;
+            const w0: [*]const u8 = @ptrCast(self.weight_u32 + row0 * stride);
+            const w1: [*]const u8 = @ptrCast(self.weight_u32 + (row0 + 1) * stride);
+            const w2: [*]const u8 = @ptrCast(self.weight_u32 + (row0 + 2) * stride);
+            const w3: [*]const u8 = @ptrCast(self.weight_u32 + (row0 + 3) * stride);
+
+            for (0..n_groups) |g| {
+                const xg = &x_q[g];
+                const x_lo: @Vector(32, i8) = xg.qs[0..32].*;
+                const x_hi: @Vector(32, i8) = xg.qs[32..64].*;
+                const xs = xg.scale;
+                const xsum = xg.sum;
+                const off = g * 8;
+
+                const d0 = kernels.dot32i8(unpack32x1ToI8(w0 + off), x_lo) + kernels.dot32i8(unpack32x1ToI8(w0 + off + 4), x_hi);
+                const d1 = kernels.dot32i8(unpack32x1ToI8(w1 + off), x_lo) + kernels.dot32i8(unpack32x1ToI8(w1 + off + 4), x_hi);
+                const d2 = kernels.dot32i8(unpack32x1ToI8(w2 + off), x_lo) + kernels.dot32i8(unpack32x1ToI8(w2 + off + 4), x_hi);
+                const d3 = kernels.dot32i8(unpack32x1ToI8(w3 + off), x_lo) + kernels.dot32i8(unpack32x1ToI8(w3 + off + 4), x_hi);
+
+                acc0 += @as(f32, @floatFromInt(d0)) * (safetensors.bf16ToF32(s0[g]) * xs) + safetensors.bf16ToF32(b0[g]) * xsum;
+                acc1 += @as(f32, @floatFromInt(d1)) * (safetensors.bf16ToF32(s1[g]) * xs) + safetensors.bf16ToF32(b1[g]) * xsum;
+                acc2 += @as(f32, @floatFromInt(d2)) * (safetensors.bf16ToF32(s2[g]) * xs) + safetensors.bf16ToF32(b2[g]) * xsum;
+                acc3 += @as(f32, @floatFromInt(d3)) * (safetensors.bf16ToF32(s3[g]) * xs) + safetensors.bf16ToF32(b3[g]) * xsum;
+            }
+        } else if (self.bits == 2) {
             const stride = self.cols / 16;
             const w0: [*]const u8 = @ptrCast(self.weight_u32 + row0 * stride);
             const w1: [*]const u8 = @ptrCast(self.weight_u32 + (row0 + 1) * stride);
@@ -1239,7 +1368,34 @@ pub const MlxAffineLinear = struct {
             if (start >= rows) break;
             const end = @min(start + TILE_ROWS, rows);
 
-            if (linear.bits == 2) {
+            if (linear.bits == 1) {
+                const stride = linear.cols / 32;
+                for (start..end) |r| {
+                    const s_row = linear.scales_bf16 + r * n_groups;
+                    const b_row = linear.biases_bf16 + r * n_groups;
+                    const w_bytes: [*]const u8 = @ptrCast(linear.weight_u32 + r * stride);
+
+                    var acc: [PREFILL_CHUNK]f32 = @splat(0.0);
+                    for (0..n_groups) |g| {
+                        const sw = safetensors.bf16ToF32(s_row[g]);
+                        const bw = safetensors.bf16ToF32(b_row[g]);
+                        const wb = w_bytes + g * 8;
+                        const w_lo = unpack32x1ToI8(wb);
+                        const w_hi = unpack32x1ToI8(wb + 4);
+
+                        for (0..B) |b| {
+                            const xg = &ctx.x_q[b * n_groups + g];
+                            const x_lo: @Vector(32, i8) = xg.qs[0..32].*;
+                            const x_hi: @Vector(32, i8) = xg.qs[32..64].*;
+                            const dot_i32 = kernels.dot32i8(w_lo, x_lo) + kernels.dot32i8(w_hi, x_hi);
+                            acc[b] += @as(f32, @floatFromInt(dot_i32)) * (sw * xg.scale) + bw * xg.sum;
+                        }
+                    }
+                    for (0..B) |b| {
+                        ctx.out_batch[b * rows + r] = acc[b];
+                    }
+                }
+            } else if (linear.bits == 2) {
                 const stride = linear.cols / 16;
                 for (start..end) |r| {
                     const s_row = linear.scales_bf16 + r * n_groups;
@@ -1429,7 +1585,28 @@ pub const MlxAffineLinear = struct {
         std.debug.assert(out.len >= self.cols);
 
         const n_groups = self.cols / self.group_size;
-        if (self.bits == 2) {
+        if (self.bits == 1) {
+            const V8 = @Vector(8, f32);
+            const packed_stride = self.cols / 32;
+            const w_row = self.weight_u32 + token_id * packed_stride;
+            const s_row = self.scales_bf16 + token_id * n_groups;
+            const b_row = self.biases_bf16 + token_id * n_groups;
+
+            for (0..n_groups) |g| {
+                const scale_v: V8 = @splat(safetensors.bf16ToF32(s_row[g]));
+                const bias_v: V8 = @splat(safetensors.bf16ToF32(b_row[g]));
+                const g_start = g * self.group_size;
+                const g_end = g_start + self.group_size;
+                var i = g_start;
+                while (i + 32 <= g_end) : (i += 32) {
+                    const word = w_row[i / 32];
+                    out[i..][0..8].* = @mulAdd(V8, unpack8x1(word), scale_v, bias_v);
+                    out[i + 8 ..][0..8].* = @mulAdd(V8, unpack8x1(word >> 8), scale_v, bias_v);
+                    out[i + 16 ..][0..8].* = @mulAdd(V8, unpack8x1(word >> 16), scale_v, bias_v);
+                    out[i + 24 ..][0..8].* = @mulAdd(V8, unpack8x1(word >> 24), scale_v, bias_v);
+                }
+            }
+        } else if (self.bits == 2) {
             const V8 = @Vector(8, f32);
             const packed_stride = self.cols / 16;
             const w_row = self.weight_u32 + token_id * packed_stride;
@@ -2682,7 +2859,7 @@ pub const HiggsTtsV3 = struct {
     }
 
     fn isMetalSupportedBits(b: u8) bool {
-        return b == 2 or b == 3 or b == 4 or b == 8;
+        return b == 1 or b == 2 or b == 3 or b == 4 or b == 8;
     }
 
     fn allLayersMetalSupported(self: *const HiggsTtsV3) bool {
@@ -3249,7 +3426,7 @@ fn cosineSim(a: []const f32, b: []const f32) f64 {
     return dot / (@sqrt(na) * @sqrt(nb));
 }
 
-test "higgs_tts_v3: MlxAffineLinear quantized i8 sdot vs f32 reference (2/3/4/6/8-bit) and matMulBatch" {
+test "higgs_tts_v3: MlxAffineLinear quantized i8 sdot vs f32 reference (1/2/3/4/6/8-bit) and matMulBatch" {
     const alloc = std.testing.allocator;
     const rows: usize = 66;
     const cols: usize = 256;
@@ -3262,7 +3439,7 @@ test "higgs_tts_v3: MlxAffineLinear quantized i8 sdot vs f32 reference (2/3/4/6/
     try pool.init(std.testing.io, 2);
     defer pool.deinit();
 
-    inline for ([_]u8{ 2, 3, 4, 6, 8 }) |bits| {
+    inline for ([_]u8{ 1, 2, 3, 4, 6, 8 }) |bits| {
         const packed_cols = (cols * bits) / 32;
         const weights = try alloc.alloc(u32, rows * packed_cols);
         defer alloc.free(weights);
