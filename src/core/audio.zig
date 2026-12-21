@@ -1021,6 +1021,28 @@ test "Log-Mel: NeMo 128-mel and Whisper 80-mel shape, finiteness, and energy" {
     }
     try std.testing.expect(nemo_max > -5.0);
 
+    // Verify spectral peak bin at steady-state frame 50 for 1000 Hz (Slaney mel bin ~41..47)
+    // and verify pre-emphasis measurably attenuates low-frequency energy vs preemph=0.0.
+    const frame50 = nemo.data[50 * 128 .. 51 * 128];
+    var peak_bin: usize = 0;
+    var peak_val: f32 = -std.math.inf(f32);
+    for (frame50, 0..) |v, b| {
+        if (v > peak_val) {
+            peak_val = v;
+            peak_bin = b;
+        }
+    }
+    try std.testing.expect(peak_bin >= 38 and peak_bin <= 50);
+    // Out-of-band bin (e.g. bin 100 ~ 5 kHz) must be much lower than the 1 kHz peak
+    try std.testing.expect(peak_val - frame50[100] > 8.0);
+
+    var cfg_no_pre = MelConfig.nemo128(null);
+    cfg_no_pre.preemph = 0.0;
+    var nemo_no_pre = try computeLogMel(allocator, pcm, cfg_no_pre);
+    defer nemo_no_pre.deinit(allocator);
+    // At 1000 Hz (16 kHz SR), |1 - 0.97*e^{-j*pi/8}|^2 < 1, so preemph lowers 1 kHz peak
+    try std.testing.expect(nemo_no_pre.data[50 * 128 + peak_bin] > frame50[peak_bin] + 1.0);
+
     // Whisper 80-mel (n_fft=400)
     var whisper = try computeLogMel(allocator, pcm, MelConfig.whisper80());
     defer whisper.deinit(allocator);

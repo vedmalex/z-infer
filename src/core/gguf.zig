@@ -28,23 +28,24 @@ pub const TensorView = struct {
     dtype: GgmlType,
     data: []const u8,
 
-    pub fn numElements(self: TensorView) usize {
+    pub fn numElements(self: TensorView) error{Overflow}!usize {
         var n: usize = 1;
         var i: u32 = 0;
         while (i < self.n_dims) : (i += 1) {
-            n *= @intCast(self.dims[i]);
+            const dim: usize = std.math.cast(usize, self.dims[i]) orelse return error.Overflow;
+            n = try std.math.mul(usize, n, dim);
         }
         return n;
     }
 
-    pub fn byteSize(self: TensorView) error{ UnsupportedDtype, InvalidTensorShape }!usize {
-        const ne = self.numElements();
+    pub fn byteSize(self: TensorView) error{ UnsupportedDtype, InvalidTensorShape, Overflow }!usize {
+        const ne = try self.numElements();
         return switch (self.dtype) {
-            .f32 => ne * 4,
-            .f16 => ne * 2,
+            .f32 => std.math.mul(usize, ne, 4),
+            .f16 => std.math.mul(usize, ne, 2),
             .q8_0 => blk: {
                 if (ne % 32 != 0) return error.InvalidTensorShape;
-                break :blk (ne / 32) * @sizeOf(BlockQ8_0);
+                break :blk std.math.mul(usize, ne / 32, @sizeOf(BlockQ8_0));
             },
             else => error.UnsupportedDtype,
         };
@@ -425,3 +426,20 @@ const Cursor = struct {
         }
     }
 };
+
+test "TensorView.byteSize: valid dtypes, UnsupportedDtype, InvalidTensorShape, Overflow" {
+    const f32_tv = TensorView{ .name = "w", .n_dims = 2, .dims = .{ 4, 8, 1, 1 }, .dtype = .f32, .data = &.{} };
+    try std.testing.expectEqual(@as(usize, 128), try f32_tv.byteSize());
+
+    const q8_tv = TensorView{ .name = "q", .n_dims = 1, .dims = .{ 64, 1, 1, 1 }, .dtype = .q8_0, .data = &.{} };
+    try std.testing.expectEqual(@as(usize, 2 * @sizeOf(BlockQ8_0)), try q8_tv.byteSize());
+
+    const bad_q8 = TensorView{ .name = "bad_q", .n_dims = 1, .dims = .{ 33, 1, 1, 1 }, .dtype = .q8_0, .data = &.{} };
+    try std.testing.expectError(error.InvalidTensorShape, bad_q8.byteSize());
+
+    const bad_dtype = TensorView{ .name = "u", .n_dims = 1, .dims = .{ 32, 1, 1, 1 }, .dtype = .q4_0, .data = &.{} };
+    try std.testing.expectError(error.UnsupportedDtype, bad_dtype.byteSize());
+
+    const overflow_tv = TensorView{ .name = "ov", .n_dims = 2, .dims = .{ std.math.maxInt(u64), 2, 1, 1 }, .dtype = .f32, .data = &.{} };
+    try std.testing.expectError(error.Overflow, overflow_tv.byteSize());
+}

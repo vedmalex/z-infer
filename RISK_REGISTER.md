@@ -3,5 +3,6 @@
 | ID | Дата | Область | Описание риска / замечания | Статус | Митигация / План |
 |---|---|---|---|---|---|
 | R-001 | 2026-12-21 | `core/kernels.zig` | `ThreadPool` (persistent spin-futex) требует DST-покрытия при изменении конкурентной логики (Rule 8). | OPEN (deferred) | Покрыть DST-харнессом до любых изменений в пуле потоков. |
-| R-002 | 2026-12-21 | `core/gguf.zig` | `TensorView.byteSize` возвращает `0` для неизвестных dtype (Critic R1 M8). | OPEN (Wave 2 Coord) | Перевести на `!usize` + `error.UnsupportedDtype` в Wave 2. |
-| R-003 | 2026-12-21 | `models/silero_vad.zig` | Локальный артефакт Silero VAD — legacy GGML v6.2.0 (`for-tests-silero-v6.2.0-ggml.bin`), а не GGUF v3 (Critic R1 H2). | MITIGATED (in W2 plan) | Прямой legacy-GGML парсер v6.2.0 в `silero_vad.zig` + безусловный parity-тест на этом файле. |
+| R-002 | 2026-12-21 | `core/gguf.zig` | `TensorView.byteSize` возвращает `0` для неизвестных dtype (Critic R1 M8). | CLOSED (Wave 2) | Переведено на `!usize` + `error.UnsupportedDtype` + checked `std.math.mul` + юнит-тесты. |
+| R-003 | 2026-12-21 | `models/silero_vad.zig` | Локальный артефакт Silero VAD — legacy GGML v6.2.0 (`for-tests-silero-v6.2.0-ggml.bin`), а не GGUF v3 (Critic R1 H2). | CLOSED (Wave 2) | Реализован прямой legacy-GGML парсер v6.2.0 + тест на реальных весах. |
+| R-004 | 2026-12-21 | `models/silero_vad.zig` | На `jfk.wav` z-infer выдаёт 5 сегментов против 4 у `whisper.cpp` (сегмент 3.27–4.41 делится на 3.266–3.870 + 3.938–4.446; остальные 3 границы совпадают в пределах 5 мс) из-за PyTorch/ONNX 64-sample context + right-reflect против double-reflect в `whisper.cpp` (DA_VERIFY M3). | ACCEPTED | Зафиксировано как ожидаемое поведение PyTorch/ONNX v6.2.0; при необходимости можно добавить флаг `whisper_compat_pad`. |

@@ -244,6 +244,11 @@ pub fn runSim(allocator: std.mem.Allocator, seed: u64, steps: usize) !u64 {
         }
     }
 
+    const final_stats = mgr.stats();
+    if (final_stats.total_loads == 0 or final_stats.total_evictions == 0) {
+        return error.InvariantInsufficientCoverage;
+    }
+
     try mgr.deinit();
     if (loader.live_models != 0) {
         return error.InvariantLeakedModels;

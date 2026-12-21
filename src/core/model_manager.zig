@@ -140,7 +140,7 @@ pub const ModelManager = struct {
     allocator: std.mem.Allocator,
     config: ManagerConfig,
     mu: SpinFutexLock = .{},
-    entries: std.ArrayListUnmanaged(Entry) = .empty,
+    entries: std.ArrayListUnmanaged(*Entry) = .empty,
     index: std.StringHashMapUnmanaged(u32) = .empty,
 
     resident_count: usize = 0,
@@ -158,7 +158,7 @@ pub const ModelManager = struct {
 
     pub fn deinit(self: *ModelManager) !void {
         self.mu.lock(self.config.io);
-        for (self.entries.items) |*e| {
+        for (self.entries.items) |e| {
             if (e.refcount > 0 or e.state == .loading) {
                 self.mu.unlock(self.config.io);
                 return error.LeakedLeases;
@@ -170,7 +170,7 @@ pub const ModelManager = struct {
         while (true) {
             var batch: EvictBatch = .{};
             var more = false;
-            for (self.entries.items) |*e| {
+            for (self.entries.items) |e| {
                 if (e.handle) |h| {
                     if (!batch.push(h)) {
                         more = true;
@@ -186,6 +186,7 @@ pub const ModelManager = struct {
                 for (self.entries.items) |e| {
                     self.allocator.free(e.spec.id);
                     self.allocator.free(e.spec.path);
+                    self.allocator.destroy(e);
                 }
                 self.entries.deinit(self.allocator);
                 self.index.deinit(self.allocator);
@@ -213,15 +214,19 @@ pub const ModelManager = struct {
         const path_copy = try self.allocator.dupe(u8, spec.path);
         errdefer self.allocator.free(path_copy);
 
-        const slot: u32 = @intCast(self.entries.items.len);
-        try self.entries.append(self.allocator, .{
+        const entry = try self.allocator.create(Entry);
+        errdefer self.allocator.destroy(entry);
+        entry.* = .{
             .spec = .{
                 .id = id_copy,
                 .kind = spec.kind,
                 .path = path_copy,
                 .estimated_bytes = spec.estimated_bytes,
             },
-        });
+        };
+
+        const slot: u32 = @intCast(self.entries.items.len);
+        try self.entries.append(self.allocator, entry);
         errdefer _ = self.entries.pop();
 
         try self.index.put(self.allocator, id_copy, slot);
@@ -238,7 +243,7 @@ pub const ModelManager = struct {
         };
 
         while (true) {
-            const entry = &self.entries.items[slot];
+            const entry = self.entries.items[slot];
             switch (entry.state) {
                 .ready => {
                     entry.refcount += 1;
@@ -265,11 +270,19 @@ pub const ModelManager = struct {
                 .absent, .failed => {
                     // Make room in budget for estimated_bytes before calling loader.
                     var pre_batch: EvictBatch = .{};
-                    const ok_pre = self.evictLruLocked(entry.spec.estimated_bytes, &pre_batch);
-                    if (!ok_pre) {
-                        self.mu.unlock(self.config.io);
-                        pre_batch.freeAll(self.allocator);
-                        return error.MemoryBudgetExceeded;
+                    switch (self.evictLruLocked(entry.spec.estimated_bytes, &pre_batch)) {
+                        .satisfied => {},
+                        .batch_full => {
+                            self.mu.unlock(self.config.io);
+                            pre_batch.freeAll(self.allocator);
+                            self.mu.lock(self.config.io);
+                            continue;
+                        },
+                        .budget_exceeded => {
+                            self.mu.unlock(self.config.io);
+                            pre_batch.freeAll(self.allocator);
+                            return error.MemoryBudgetExceeded;
+                        },
                     }
 
                     entry.state = .loading;
@@ -283,7 +296,7 @@ pub const ModelManager = struct {
                     const load_res = self.config.loader(self.config.loader_ctx, self.allocator, spec_copy);
 
                     self.mu.lock(self.config.io);
-                    const e_after = &self.entries.items[slot];
+                    const e_after = self.entries.items[slot];
 
                     const handle = load_res catch |err| {
                         e_after.state = .failed;
@@ -296,16 +309,25 @@ pub const ModelManager = struct {
 
                     // Re-check budget with actual loaded bytes (may exceed estimated_bytes).
                     var post_batch: EvictBatch = .{};
-                    const ok_post = self.evictLruLocked(handle.bytes, &post_batch);
-                    if (!ok_post) {
-                        e_after.state = .failed;
-                        _ = e_after.wait_seq.fetchAdd(1, .release);
-                        const wake_ptr = &e_after.wait_seq.raw;
-                        self.mu.unlock(self.config.io);
-                        self.wakeAll(wake_ptr);
-                        post_batch.freeAll(self.allocator);
-                        handle.deinit_fn(handle.ptr, self.allocator);
-                        return error.MemoryBudgetExceeded;
+                    while (true) {
+                        switch (self.evictLruLocked(handle.bytes, &post_batch)) {
+                            .satisfied => break,
+                            .batch_full => {
+                                self.mu.unlock(self.config.io);
+                                post_batch.freeAll(self.allocator);
+                                self.mu.lock(self.config.io);
+                            },
+                            .budget_exceeded => {
+                                e_after.state = .failed;
+                                _ = e_after.wait_seq.fetchAdd(1, .release);
+                                const wake_ptr = &e_after.wait_seq.raw;
+                                self.mu.unlock(self.config.io);
+                                self.wakeAll(wake_ptr);
+                                post_batch.freeAll(self.allocator);
+                                handle.deinit_fn(handle.ptr, self.allocator);
+                                return error.MemoryBudgetExceeded;
+                            },
+                        }
                     }
 
                     e_after.state = .ready;
@@ -342,7 +364,7 @@ pub const ModelManager = struct {
             return error.UnknownModel;
         };
 
-        const entry = &self.entries.items[slot];
+        const entry = self.entries.items[slot];
         if (entry.refcount > 0 or entry.state == .loading) {
             self.mu.unlock(self.config.io);
             return error.LeaseOutstanding;
@@ -375,7 +397,7 @@ pub const ModelManager = struct {
             var more = false;
             self.mu.lock(self.config.io);
             const t_now = self.now();
-            for (self.entries.items) |*e| {
+            for (self.entries.items) |e| {
                 if (e.state == .ready and e.refcount == 0) {
                     if (t_now >= e.last_used_ns and (t_now - e.last_used_ns) >= self.config.ttl_ns) {
                         const h = e.handle.?;
@@ -447,7 +469,7 @@ pub const ModelManager = struct {
     fn releaseLease(self: *ModelManager, slot: u32, generation: u32) void {
         self.mu.lock(self.config.io);
         if (slot < self.entries.items.len) {
-            const entry = &self.entries.items[slot];
+            const entry = self.entries.items[slot];
             if (entry.generation == generation and entry.refcount > 0) {
                 entry.refcount -= 1;
                 entry.last_used_ns = self.now();
@@ -460,13 +482,21 @@ pub const ModelManager = struct {
         _ = self.evictExpired();
     }
 
+    const EvictResult = enum {
+        satisfied,
+        batch_full,
+        budget_exceeded,
+    };
+
     /// Evicts idle (.ready, refcount == 0) entries in LRU order until
     /// `self.resident_bytes + needed_bytes <= budget` (or budget == 0).
-    /// Returns true if the budget is satisfied, false if still exceeded.
-    fn evictLruLocked(self: *ModelManager, needed_bytes: usize, batch: *EvictBatch) bool {
+    /// Returns `.satisfied` if budget is met, `.batch_full` if the batch filled
+    /// before budget was met (caller should unlock, free batch, re-lock, and retry),
+    /// or `.budget_exceeded` if no idle victims remain.
+    fn evictLruLocked(self: *ModelManager, needed_bytes: usize, batch: *EvictBatch) EvictResult {
         const budget = self.config.memory_budget_bytes;
-        if (budget == 0) return true;
-        if (needed_bytes > budget) return false;
+        if (budget == 0) return .satisfied;
+        if (needed_bytes > budget) return .budget_exceeded;
 
         while (self.resident_bytes + needed_bytes > budget) {
             var victim_idx: ?usize = null;
@@ -479,17 +509,17 @@ pub const ModelManager = struct {
                     }
                 }
             }
-            const idx = victim_idx orelse return false;
-            const victim = &self.entries.items[idx];
+            const idx = victim_idx orelse return .budget_exceeded;
+            const victim = self.entries.items[idx];
             const h = victim.handle.?;
-            if (!batch.push(h)) return false;
+            if (!batch.push(h)) return .batch_full;
             victim.handle = null;
             victim.state = .absent;
             self.resident_count -= 1;
             self.resident_bytes -= h.bytes;
             self.total_evictions += 1;
         }
-        return true;
+        return .satisfied;
     }
 
     inline fn now(self: *const ModelManager) u64 {
@@ -686,4 +716,144 @@ test "ModelManager TTL eviction and fault injection" {
     clock.ns = 2_500;
     try std.testing.expectEqual(@as(usize, 1), mgr.evictExpired());
     try std.testing.expectEqual(@as(usize, 0), mgr.stats().resident_count);
+}
+
+test "ModelManager multi-batch LRU eviction (>32 victims)" {
+    var clock = TestClock{ .ns = 100 };
+    var loader = TestLoader{};
+    var mgr = ModelManager.init(std.testing.allocator, .{
+        .memory_budget_bytes = 400,
+        .ttl_ns = 0,
+        .clock = TestClock.read,
+        .clock_ctx = &clock,
+        .loader = TestLoader.load,
+        .loader_ctx = &loader,
+    });
+    defer mgr.deinit() catch unreachable;
+
+    var name_buf: [32]u8 = undefined;
+    for (0..40) |i| {
+        const id = std.fmt.bufPrint(&name_buf, "idle-{d}", .{i}) catch unreachable;
+        try mgr.register(.{ .id = id, .kind = .embedding, .path = id, .estimated_bytes = 9 });
+        clock.ns += 10;
+        var l = try mgr.acquire(id);
+        l.release();
+    }
+    try std.testing.expectEqual(@as(usize, 40), mgr.stats().resident_count);
+    try std.testing.expectEqual(@as(usize, 360), mgr.stats().resident_bytes);
+
+    try mgr.register(.{ .id = "newcomer", .kind = .stt, .path = "newcomer", .estimated_bytes = 350 });
+    clock.ns += 10;
+    var newcomer_lease = try mgr.acquire("newcomer");
+    defer newcomer_lease.release();
+
+    const st = mgr.stats();
+    try std.testing.expect(st.resident_bytes <= 400);
+    try std.testing.expect(st.total_evictions >= 35);
+    try std.testing.expectEqual(@as(usize, 6), st.resident_count);
+    try std.testing.expectEqual(@as(usize, 395), st.resident_bytes);
+}
+
+test "ModelManager concurrent single-flight acquire and register" {
+    const AtomicClock = struct {
+        ns: std.atomic.Value(u64) = .init(1_000),
+        fn read(ctx: *anyopaque) u64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.ns.fetchAdd(1, .monotonic);
+        }
+    };
+
+    const SlowLoader = struct {
+        load_count: std.atomic.Value(usize) = .init(0),
+        gate: std.atomic.Value(u32) = .init(0),
+
+        fn load(ctx: *anyopaque, allocator: std.mem.Allocator, spec: ModelSpec) anyerror!LoadedHandle {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            _ = self.load_count.fetchAdd(1, .acq_rel);
+            var spins: usize = 0;
+            while (self.gate.load(.acquire) == 0 and spins < 10_000) : (spins += 1) {
+                std.Thread.yield() catch std.atomic.spinLoopHint();
+            }
+            const m = try allocator.create(TestModel);
+            m.* = .{
+                .id_hash = std.hash.Wyhash.hash(0, spec.id),
+                .bytes = spec.estimated_bytes,
+            };
+            return .{
+                .ptr = @ptrCast(m),
+                .bytes = spec.estimated_bytes,
+                .deinit_fn = TestLoader.destroyTestModel,
+            };
+        }
+    };
+
+    var clock = AtomicClock{};
+    var loader = SlowLoader{};
+    var mgr = ModelManager.init(std.testing.allocator, .{
+        .memory_budget_bytes = 4096,
+        .ttl_ns = 0,
+        .clock = AtomicClock.read,
+        .clock_ctx = &clock,
+        .loader = SlowLoader.load,
+        .loader_ctx = &loader,
+    });
+    defer mgr.deinit() catch unreachable;
+
+    try mgr.register(.{ .id = "contended", .kind = .stt, .path = "p", .estimated_bytes = 128 });
+
+    const AcquirerCtx = struct {
+        mgr: *ModelManager,
+        err: ?anyerror = null,
+
+        fn run(ctx: *@This()) void {
+            var lease = ctx.mgr.acquire("contended") catch |e| {
+                ctx.err = e;
+                return;
+            };
+            lease.release();
+        }
+    };
+
+    const RegistrarCtx = struct {
+        mgr: *ModelManager,
+        gate: *std.atomic.Value(u32),
+        err: ?anyerror = null,
+
+        fn run(ctx: *@This()) void {
+            var buf: [32]u8 = undefined;
+            for (0..48) |i| {
+                const id = std.fmt.bufPrint(&buf, "extra-{d}", .{i}) catch unreachable;
+                ctx.mgr.register(.{ .id = id, .kind = .embedding, .path = id, .estimated_bytes = 32 }) catch |e| {
+                    ctx.err = e;
+                    ctx.gate.store(1, .release);
+                    return;
+                };
+                if (i == 24) {
+                    ctx.gate.store(1, .release);
+                }
+            }
+            ctx.gate.store(1, .release);
+        }
+    };
+
+    var acq_ctxs: [4]AcquirerCtx = undefined;
+    var acq_threads: [4]std.Thread = undefined;
+    for (0..4) |i| {
+        acq_ctxs[i] = .{ .mgr = &mgr };
+        acq_threads[i] = try std.Thread.spawn(.{}, AcquirerCtx.run, .{&acq_ctxs[i]});
+    }
+
+    var reg_ctx = RegistrarCtx{ .mgr = &mgr, .gate = &loader.gate };
+    var reg_thread = try std.Thread.spawn(.{}, RegistrarCtx.run, .{&reg_ctx});
+
+    reg_thread.join();
+    for (&acq_threads) |*t| t.join();
+
+    if (reg_ctx.err) |e| return e;
+    for (acq_ctxs) |c| {
+        if (c.err) |e| return e;
+    }
+
+    try std.testing.expectEqual(@as(usize, 1), loader.load_count.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 1), mgr.stats().total_loads);
 }
