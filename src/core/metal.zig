@@ -82,6 +82,126 @@ const msl_source: [:0]const u8 =
     \\    uint cols;
     \\};
     \\
+    \\kernel void mlx_affine2_matvec(
+    \\    device const uint*   weights [[buffer(0)]],
+    \\    device const ushort* scales  [[buffer(1)]],
+    \\    device const ushort* biases  [[buffer(2)]],
+    \\    device const float*  x       [[buffer(3)]],
+    \\    device float*        out     [[buffer(4)]],
+    \\    constant MatVecParams& params [[buffer(5)]],
+    \\    uint tgid [[threadgroup_position_in_grid]],
+    \\    uint lane [[thread_index_in_simdgroup]]
+    \\) {
+    \\    uint row = tgid;
+    \\    if (row >= params.rows) return;
+    \\
+    \\    uint cols = params.cols;
+    \\    uint words_per_row = (cols + 15u) >> 4u;
+    \\    uint groups_per_row = (cols + 63u) >> 6u;
+    \\
+    \\    device const uint*   row_w = weights + row * words_per_row;
+    \\    device const ushort* row_s = scales  + row * groups_per_row;
+    \\    device const ushort* row_b = biases  + row * groups_per_row;
+    \\
+    \\    float acc = 0.0f;
+    \\    for (uint w_idx = lane; w_idx < words_per_row; w_idx += 32u) {
+    \\        uint w = row_w[w_idx];
+    \\        uint col_base = w_idx << 4u;
+    \\        uint g = w_idx >> 2u;
+    \\        float scale = as_type<float>(uint(row_s[g]) << 16u);
+    \\        float bias  = as_type<float>(uint(row_b[g]) << 16u);
+    \\
+    \\        float sum_qx = 0.0f;
+    \\        float sum_x  = 0.0f;
+    \\        if (col_base + 16u <= cols) {
+    \\            #pragma unroll
+    \\            for (uint k = 0u; k < 16u; ++k) {
+    \\                float xv = x[col_base + k];
+    \\                float q  = float((w >> (k * 2u)) & 0x3u);
+    \\                sum_qx = fma(q, xv, sum_qx);
+    \\                sum_x += xv;
+    \\            }
+    \\        } else {
+    \\            for (uint k = 0u; k < 16u; ++k) {
+    \\                uint col = col_base + k;
+    \\                if (col < cols) {
+    \\                    float xv = x[col];
+    \\                    float q  = float((w >> (k * 2u)) & 0x3u);
+    \\                    sum_qx = fma(q, xv, sum_qx);
+    \\                    sum_x += xv;
+    \\                }
+    \\            }
+    \\        }
+    \\        acc = fma(scale, sum_qx, fma(bias, sum_x, acc));
+    \\    }
+    \\
+    \\    float total = simd_sum(acc);
+    \\    if (lane == 0u) {
+    \\        out[row] = total;
+    \\    }
+    \\}
+    \\
+    \\kernel void mlx_affine3_matvec(
+    \\    device const uchar*  weights [[buffer(0)]],
+    \\    device const ushort* scales  [[buffer(1)]],
+    \\    device const ushort* biases  [[buffer(2)]],
+    \\    device const float*  x       [[buffer(3)]],
+    \\    device float*        out     [[buffer(4)]],
+    \\    constant MatVecParams& params [[buffer(5)]],
+    \\    uint tgid [[threadgroup_position_in_grid]],
+    \\    uint lane [[thread_index_in_simdgroup]]
+    \\) {
+    \\    uint row = tgid;
+    \\    if (row >= params.rows) return;
+    \\
+    \\    uint cols = params.cols;
+    \\    uint triples_per_row = (cols + 7u) >> 3u;
+    \\    uint bytes_per_row = triples_per_row * 3u;
+    \\    uint groups_per_row = (cols + 63u) >> 6u;
+    \\
+    \\    device const uchar*  row_w = weights + row * bytes_per_row;
+    \\    device const ushort* row_s = scales  + row * groups_per_row;
+    \\    device const ushort* row_b = biases  + row * groups_per_row;
+    \\
+    \\    float acc = 0.0f;
+    \\    for (uint t_idx = lane; t_idx < triples_per_row; t_idx += 32u) {
+    \\        device const uchar* bp = row_w + t_idx * 3u;
+    \\        uint v = uint(bp[0]) | (uint(bp[1]) << 8u) | (uint(bp[2]) << 16u);
+    \\        uint col_base = t_idx << 3u;
+    \\        uint g = t_idx >> 3u;
+    \\        float scale = as_type<float>(uint(row_s[g]) << 16u);
+    \\        float bias  = as_type<float>(uint(row_b[g]) << 16u);
+    \\
+    \\        float sum_qx = 0.0f;
+    \\        float sum_x  = 0.0f;
+    \\        if (col_base + 8u <= cols) {
+    \\            #pragma unroll
+    \\            for (uint k = 0u; k < 8u; ++k) {
+    \\                float xv = x[col_base + k];
+    \\                float q  = float((v >> (k * 3u)) & 0x7u);
+    \\                sum_qx = fma(q, xv, sum_qx);
+    \\                sum_x += xv;
+    \\            }
+    \\        } else {
+    \\            for (uint k = 0u; k < 8u; ++k) {
+    \\                uint col = col_base + k;
+    \\                if (col < cols) {
+    \\                    float xv = x[col];
+    \\                    float q  = float((v >> (k * 3u)) & 0x7u);
+    \\                    sum_qx = fma(q, xv, sum_qx);
+    \\                    sum_x += xv;
+    \\                }
+    \\            }
+    \\        }
+    \\        acc = fma(scale, sum_qx, fma(bias, sum_x, acc));
+    \\    }
+    \\
+    \\    float total = simd_sum(acc);
+    \\    if (lane == 0u) {
+    \\        out[row] = total;
+    \\    }
+    \\}
+    \\
     \\kernel void mlx_affine4_matvec(
     \\    device const uint*   weights [[buffer(0)]],
     \\    device const ushort* scales  [[buffer(1)]],
@@ -581,6 +701,8 @@ pub const MetalContext = if (builtin.os.tag == .macos) struct {
     device: *anyopaque,
     command_queue: *anyopaque,
     library: *anyopaque,
+    pipeline_2bit: *anyopaque,
+    pipeline_3bit: *anyopaque,
     pipeline_4bit: *anyopaque,
     pipeline_8bit: *anyopaque,
     pipeline_rms_norm: *anyopaque,
@@ -623,6 +745,10 @@ pub const MetalContext = if (builtin.os.tag == .macos) struct {
             return MetalError.ShaderCompilationFailed;
         errdefer objc.release(library);
 
+        const pipeline_2bit = try makePipeline(&objc, device, library, "mlx_affine2_matvec");
+        errdefer objc.release(pipeline_2bit);
+        const pipeline_3bit = try makePipeline(&objc, device, library, "mlx_affine3_matvec");
+        errdefer objc.release(pipeline_3bit);
         const pipeline_4bit = try makePipeline(&objc, device, library, "mlx_affine4_matvec");
         errdefer objc.release(pipeline_4bit);
         const pipeline_8bit = try makePipeline(&objc, device, library, "mlx_affine8_matvec");
@@ -646,6 +772,8 @@ pub const MetalContext = if (builtin.os.tag == .macos) struct {
             .device = device,
             .command_queue = command_queue,
             .library = library,
+            .pipeline_2bit = pipeline_2bit,
+            .pipeline_3bit = pipeline_3bit,
             .pipeline_4bit = pipeline_4bit,
             .pipeline_8bit = pipeline_8bit,
             .pipeline_rms_norm = pipeline_rms_norm,
@@ -666,6 +794,8 @@ pub const MetalContext = if (builtin.os.tag == .macos) struct {
         self.objc.release(self.pipeline_rms_norm);
         self.objc.release(self.pipeline_8bit);
         self.objc.release(self.pipeline_4bit);
+        self.objc.release(self.pipeline_3bit);
+        self.objc.release(self.pipeline_2bit);
         self.objc.release(self.library);
         self.objc.release(self.command_queue);
         self.objc.release(self.device);
@@ -976,6 +1106,8 @@ pub const MetalContext = if (builtin.os.tag == .macos) struct {
         if (rows == 0 or cols == 0) return;
 
         const pipeline = switch (bits) {
+            2 => self.pipeline_2bit,
+            3 => self.pipeline_3bit,
             4 => self.pipeline_4bit,
             8 => self.pipeline_8bit,
             else => return MetalError.UnsupportedBitWidth,
@@ -1248,9 +1380,41 @@ fn cpuRefAffineMatVec(
 ) void {
     const group_size: usize = 64;
     const groups_per_row = (cols + group_size - 1) / group_size;
-    const vals_per_word: usize = if (bits == 4) 8 else 4;
+
+    if (bits == 3) {
+        const w_bytes: [*]const u8 = @ptrCast(weights.ptr);
+        const triples_per_row = (cols + 7) / 8;
+        const bytes_per_row = triples_per_row * 3;
+        for (0..rows) |r| {
+            var acc: f32 = 0.0;
+            const row_b = w_bytes + r * bytes_per_row;
+            for (0..cols) |c| {
+                const t_idx = c / 8;
+                const k: u5 = @intCast(c % 8);
+                const bp = row_b + t_idx * 3;
+                const v: u32 = @as(u32, bp[0]) | (@as(u32, bp[1]) << 8) | (@as(u32, bp[2]) << 16);
+                const q: f32 = @floatFromInt((v >> (k * 3)) & 0x7);
+                const g = c / group_size;
+                const scale = bf16ToF32(scales[r * groups_per_row + g]);
+                const bias = bf16ToF32(biases[r * groups_per_row + g]);
+                acc += (q * scale + bias) * x[c];
+            }
+            out[r] = acc;
+        }
+        return;
+    }
+
+    const vals_per_word: usize = switch (bits) {
+        2 => 16,
+        4 => 8,
+        else => 4,
+    };
     const words_per_row = (cols + vals_per_word - 1) / vals_per_word;
-    const mask: u32 = if (bits == 4) 0xF else 0xFF;
+    const mask: u32 = switch (bits) {
+        2 => 0x3,
+        4 => 0xF,
+        else => 0xFF,
+    };
 
     for (0..rows) |r| {
         var acc: f32 = 0.0;
@@ -1309,6 +1473,50 @@ test "metal: mlx_affine4_matvec and mlx_affine8_matvec parity vs CPU" {
 
     const cpu_out = try allocator.alloc(f32, rows);
     defer allocator.free(cpu_out);
+
+    // --- 2-bit test ---
+    {
+        const words_per_row = cols / 16;
+        const w2 = try allocator.alloc(u32, rows * words_per_row);
+        defer allocator.free(w2);
+        for (w2) |*w| w.* = rand.int(u32);
+
+        const w2_buf = try ctx.createSharedBufferWithBytes(w2.ptr, w2.len * @sizeOf(u32));
+        defer ctx.releaseBuffer(w2_buf);
+
+        try ctx.dispatchMatVec(2, w2_buf, 0, s_buf, 0, b_buf, 0, x_buf, out_buf, @intCast(rows), @intCast(cols));
+        cpuRefAffineMatVec(2, w2, scales, biases, x, cpu_out, rows, cols);
+
+        const gpu_ptr: [*]const f32 = @ptrCast(@alignCast(ctx.bufferContents(out_buf).?));
+        var max_diff: f32 = 0.0;
+        for (0..rows) |r| {
+            const diff = @abs(gpu_ptr[r] - cpu_out[r]);
+            if (diff > max_diff) max_diff = diff;
+        }
+        try std.testing.expect(max_diff < 1e-4);
+    }
+
+    // --- 3-bit test ---
+    {
+        const words_per_row = (cols * 3) / 32;
+        const w3 = try allocator.alloc(u32, rows * words_per_row);
+        defer allocator.free(w3);
+        for (w3) |*w| w.* = rand.int(u32);
+
+        const w3_buf = try ctx.createSharedBufferWithBytes(w3.ptr, w3.len * @sizeOf(u32));
+        defer ctx.releaseBuffer(w3_buf);
+
+        try ctx.dispatchMatVec(3, w3_buf, 0, s_buf, 0, b_buf, 0, x_buf, out_buf, @intCast(rows), @intCast(cols));
+        cpuRefAffineMatVec(3, w3, scales, biases, x, cpu_out, rows, cols);
+
+        const gpu_ptr: [*]const f32 = @ptrCast(@alignCast(ctx.bufferContents(out_buf).?));
+        var max_diff: f32 = 0.0;
+        for (0..rows) |r| {
+            const diff = @abs(gpu_ptr[r] - cpu_out[r]);
+            if (diff > max_diff) max_diff = diff;
+        }
+        try std.testing.expect(max_diff < 1e-4);
+    }
 
     // --- 4-bit test ---
     {

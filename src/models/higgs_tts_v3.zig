@@ -2681,13 +2681,37 @@ pub const HiggsTtsV3 = struct {
         }
     }
 
+    fn isMetalSupportedBits(b: u8) bool {
+        return b == 2 or b == 3 or b == 4 or b == 8;
+    }
+
+    fn allLayersMetalSupported(self: *const HiggsTtsV3) bool {
+        for (self.layers) |*layer| {
+            if (!isMetalSupportedBits(layer.q_proj.bits) or
+                !isMetalSupportedBits(layer.k_proj.bits) or
+                !isMetalSupportedBits(layer.v_proj.bits) or
+                !isMetalSupportedBits(layer.o_proj.bits) or
+                !isMetalSupportedBits(layer.gate_proj.bits) or
+                !isMetalSupportedBits(layer.up_proj.bits) or
+                !isMetalSupportedBits(layer.down_proj.bits))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
     pub fn synthesize(
         self: *HiggsTtsV3,
         allocator: std.mem.Allocator,
         text: []const u8,
         opts: SynthesizeOptions,
     ) !SynthesizeResult {
-        const model_bits: u32 = self.layers[0].q_proj.bits;
+        const mid_gate_bits: u32 = if (self.layers.len > 4)
+            self.layers[4].gate_proj.bits
+        else
+            self.layers[0].gate_proj.bits;
+        const model_bits: u32 = @as(u32, self.layers[0].q_proj.bits) | (mid_gate_bits << 8);
         var cache_hit = false;
         var cached_prefix_len: usize = 0;
 
@@ -2760,7 +2784,7 @@ pub const HiggsTtsV3 = struct {
 
         var gpu_rt: ?MetalRuntime = null;
         defer if (gpu_rt) |*g| g.deinit();
-        if (opts.use_gpu and (model_bits == 4 or model_bits == 8)) {
+        if (opts.use_gpu and self.allLayersMetalSupported()) {
             gpu_rt = try MetalRuntime.init(allocator, self, &rope, max_seq);
         }
         const gpu_ptr: ?*MetalRuntime = if (gpu_rt != null) &gpu_rt.? else null;
