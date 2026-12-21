@@ -36,6 +36,7 @@ pub const SmartTurnHParams = struct {
     max_audio_samples: u32 = 128000,
     threshold: f32 = 0.5,
     waveform_normalize: bool = true,
+    waveform_normalize_eps: f32 = 1e-7,
     n_mels: u32 = 80,
     enc_n_layers: u32 = 4,
     enc_d_model: u32 = 384,
@@ -52,26 +53,40 @@ pub const SmartTurnHParams = struct {
             return error.UnsupportedArchitecture;
         }
 
-        const wf_norm: bool = if (g.metadata.get("smart_turn.waveform_normalize")) |mv| switch (mv) {
+        const wf_norm: bool = if (g.metadata.get("stt.smart_turn.waveform_normalize")) |mv| switch (mv) {
             .bool => |b| b,
             .u32 => |v| v != 0,
             .i32 => |v| v != 0,
             else => true,
         } else true;
 
+        const pool_hidden: u32 = if (g.getTensor("head.pool.0.weight")) |tv|
+            if (tv.n_dims >= 2) @intCast(tv.dims[1]) else 256
+        else
+            256;
+        const cls_hidden0: u32 = if (g.getTensor("head.cls.0.weight")) |tv|
+            if (tv.n_dims >= 2) @intCast(tv.dims[1]) else 256
+        else
+            256;
+        const cls_hidden1: u32 = if (g.getTensor("head.cls.4.weight")) |tv|
+            if (tv.n_dims >= 2) @intCast(tv.dims[1]) else 64
+        else
+            64;
+
         const hp = SmartTurnHParams{
-            .max_audio_samples = g.getU32("smart_turn.max_audio_samples", 128000),
-            .threshold = g.getF32("smart_turn.threshold", 0.5),
+            .max_audio_samples = g.getU32("stt.smart_turn.max_audio_samples", 128000),
+            .threshold = g.getF32("stt.smart_turn.threshold", 0.5),
             .waveform_normalize = wf_norm,
-            .n_mels = g.getU32("smart_turn.n_mels", 80),
-            .enc_n_layers = g.getU32("smart_turn.enc_n_layers", 4),
-            .enc_d_model = g.getU32("smart_turn.enc_d_model", 384),
-            .enc_n_heads = g.getU32("smart_turn.enc_n_heads", 6),
-            .enc_ffn_dim = g.getU32("smart_turn.enc_ffn_dim", 1536),
-            .pool_hidden = g.getU32("smart_turn.pool_hidden", 256),
-            .cls_hidden0 = g.getU32("smart_turn.cls_hidden0", 256),
-            .cls_hidden1 = g.getU32("smart_turn.cls_hidden1", 64),
-            .ln_eps = g.getF32("smart_turn.ln_eps", 1e-5),
+            .waveform_normalize_eps = g.getF32("stt.smart_turn.waveform_normalize_eps", 1e-7),
+            .n_mels = g.getU32("stt.smart_turn.encoder.num_mel_bins", g.getU32("stt.frontend.num_mels", 80)),
+            .enc_n_layers = g.getU32("stt.smart_turn.encoder.n_layers", 4),
+            .enc_d_model = g.getU32("stt.smart_turn.encoder.d_model", 384),
+            .enc_n_heads = g.getU32("stt.smart_turn.encoder.n_heads", 6),
+            .enc_ffn_dim = g.getU32("stt.smart_turn.encoder.ffn_dim", 1536),
+            .pool_hidden = pool_hidden,
+            .cls_hidden0 = cls_hidden0,
+            .cls_hidden1 = cls_hidden1,
+            .ln_eps = g.getF32("stt.smart_turn.ln_eps", 1e-5),
         };
 
         if (hp.max_audio_samples < 320 or hp.n_mels == 0) return error.InvalidHParams;
@@ -81,7 +96,7 @@ pub const SmartTurnHParams = struct {
         if (hp.enc_ffn_dim == 0 or hp.pool_hidden == 0 or hp.cls_hidden0 == 0 or hp.cls_hidden1 == 0) {
             return error.InvalidHParams;
         }
-        if (!(hp.ln_eps > 0.0)) return error.InvalidHParams;
+        if (!(hp.ln_eps > 0.0) or !(hp.waveform_normalize_eps > 0.0)) return error.InvalidHParams;
 
         return hp;
     }
@@ -404,17 +419,17 @@ pub const SmartTurnModel = struct {
         };
 
         // Stem
-        const conv1_w = try requireF32(allocator, g, "enc.conv1.weight", d_model * n_mels * 3);
+        const conv1_w = try requireF32(allocator, g, "enc.conv.0.weight", d_model * n_mels * 3);
         errdefer allocator.free(conv1_w);
-        const conv1_b = try optionalF32(allocator, g, "enc.conv1.bias", d_model);
+        const conv1_b = try optionalF32(allocator, g, "enc.conv.0.bias", d_model);
         errdefer if (conv1_b) |b| allocator.free(b);
 
-        const conv2_w = try requireF32(allocator, g, "enc.conv2.weight", d_model * d_model * 3);
+        const conv2_w = try requireF32(allocator, g, "enc.conv.1.weight", d_model * d_model * 3);
         errdefer allocator.free(conv2_w);
-        const conv2_b = try optionalF32(allocator, g, "enc.conv2.bias", d_model);
+        const conv2_b = try optionalF32(allocator, g, "enc.conv.1.bias", d_model);
         errdefer if (conv2_b) |b| allocator.free(b);
 
-        const pos_tv = try g.requireTensor("enc.pos_emb");
+        const pos_tv = try g.requireTensor("enc.pos_emb.weight");
         const pos_emb = try pos_tv.copyToF32(allocator);
         errdefer allocator.free(pos_emb);
         if (pos_emb.len == 0 or pos_emb.len % d_model != 0) return error.InvalidTensorShape;
@@ -430,38 +445,38 @@ pub const SmartTurnModel = struct {
 
         var name_buf: [128]u8 = undefined;
         for (0..hp.enc_n_layers) |i| {
-            const attn_ln_w = try requireF32Fmt(allocator, g, &name_buf, "enc.blk.{d}.attn_ln.weight", .{i}, d_model);
+            const attn_ln_w = try requireF32Fmt(allocator, g, &name_buf, "enc.blocks.{d}.norm_attn.weight", .{i}, d_model);
             errdefer allocator.free(attn_ln_w);
-            const attn_ln_b = try requireF32Fmt(allocator, g, &name_buf, "enc.blk.{d}.attn_ln.bias", .{i}, d_model);
+            const attn_ln_b = try requireF32Fmt(allocator, g, &name_buf, "enc.blocks.{d}.norm_attn.bias", .{i}, d_model);
             errdefer allocator.free(attn_ln_b);
 
-            const attn_q = try requireMatrixFmt(g, &name_buf, "enc.blk.{d}.attn_q.weight", .{i}, d_model, d_model);
-            const attn_q_b = try optionalF32Fmt(allocator, g, &name_buf, "enc.blk.{d}.attn_q.bias", .{i}, d_model);
+            const attn_q = try requireMatrixFmt(g, &name_buf, "enc.blocks.{d}.attn.q.weight", .{i}, d_model, d_model);
+            const attn_q_b = try optionalF32Fmt(allocator, g, &name_buf, "enc.blocks.{d}.attn.q.bias", .{i}, d_model);
             errdefer if (attn_q_b) |b| allocator.free(b);
 
-            const attn_k = try requireMatrixFmt(g, &name_buf, "enc.blk.{d}.attn_k.weight", .{i}, d_model, d_model);
-            const attn_k_b = try optionalF32Fmt(allocator, g, &name_buf, "enc.blk.{d}.attn_k.bias", .{i}, d_model);
+            const attn_k = try requireMatrixFmt(g, &name_buf, "enc.blocks.{d}.attn.k.weight", .{i}, d_model, d_model);
+            const attn_k_b = try optionalF32Fmt(allocator, g, &name_buf, "enc.blocks.{d}.attn.k.bias", .{i}, d_model);
             errdefer if (attn_k_b) |b| allocator.free(b);
 
-            const attn_v = try requireMatrixFmt(g, &name_buf, "enc.blk.{d}.attn_v.weight", .{i}, d_model, d_model);
-            const attn_v_b = try optionalF32Fmt(allocator, g, &name_buf, "enc.blk.{d}.attn_v.bias", .{i}, d_model);
+            const attn_v = try requireMatrixFmt(g, &name_buf, "enc.blocks.{d}.attn.v.weight", .{i}, d_model, d_model);
+            const attn_v_b = try optionalF32Fmt(allocator, g, &name_buf, "enc.blocks.{d}.attn.v.bias", .{i}, d_model);
             errdefer if (attn_v_b) |b| allocator.free(b);
 
-            const attn_out = try requireMatrixFmt(g, &name_buf, "enc.blk.{d}.attn_out.weight", .{i}, d_model, d_model);
-            const attn_out_b = try optionalF32Fmt(allocator, g, &name_buf, "enc.blk.{d}.attn_out.bias", .{i}, d_model);
+            const attn_out = try requireMatrixFmt(g, &name_buf, "enc.blocks.{d}.attn.out.weight", .{i}, d_model, d_model);
+            const attn_out_b = try optionalF32Fmt(allocator, g, &name_buf, "enc.blocks.{d}.attn.out.bias", .{i}, d_model);
             errdefer if (attn_out_b) |b| allocator.free(b);
 
-            const ffn_ln_w = try requireF32Fmt(allocator, g, &name_buf, "enc.blk.{d}.ffn_ln.weight", .{i}, d_model);
+            const ffn_ln_w = try requireF32Fmt(allocator, g, &name_buf, "enc.blocks.{d}.norm_ffn.weight", .{i}, d_model);
             errdefer allocator.free(ffn_ln_w);
-            const ffn_ln_b = try requireF32Fmt(allocator, g, &name_buf, "enc.blk.{d}.ffn_ln.bias", .{i}, d_model);
+            const ffn_ln_b = try requireF32Fmt(allocator, g, &name_buf, "enc.blocks.{d}.norm_ffn.bias", .{i}, d_model);
             errdefer allocator.free(ffn_ln_b);
 
-            const ffn_up = try requireMatrixFmt(g, &name_buf, "enc.blk.{d}.ffn_up.weight", .{i}, ffn_dim, d_model);
-            const ffn_up_b = try optionalF32Fmt(allocator, g, &name_buf, "enc.blk.{d}.ffn_up.bias", .{i}, ffn_dim);
+            const ffn_up = try requireMatrixFmt(g, &name_buf, "enc.blocks.{d}.ffn.fc1.weight", .{i}, ffn_dim, d_model);
+            const ffn_up_b = try optionalF32Fmt(allocator, g, &name_buf, "enc.blocks.{d}.ffn.fc1.bias", .{i}, ffn_dim);
             errdefer if (ffn_up_b) |b| allocator.free(b);
 
-            const ffn_down = try requireMatrixFmt(g, &name_buf, "enc.blk.{d}.ffn_down.weight", .{i}, d_model, ffn_dim);
-            const ffn_down_b = try optionalF32Fmt(allocator, g, &name_buf, "enc.blk.{d}.ffn_down.bias", .{i}, d_model);
+            const ffn_down = try requireMatrixFmt(g, &name_buf, "enc.blocks.{d}.ffn.fc2.weight", .{i}, d_model, ffn_dim);
+            const ffn_down_b = try optionalF32Fmt(allocator, g, &name_buf, "enc.blocks.{d}.ffn.fc2.bias", .{i}, d_model);
             errdefer if (ffn_down_b) |b| allocator.free(b);
 
             layers[i] = .{
@@ -485,36 +500,36 @@ pub const SmartTurnModel = struct {
             loaded_layers += 1;
         }
 
-        const ln_post_w = try requireF32(allocator, g, "enc.ln_post.weight", d_model);
+        const ln_post_w = try requireF32(allocator, g, "enc.final_norm.weight", d_model);
         errdefer allocator.free(ln_post_w);
-        const ln_post_b = try requireF32(allocator, g, "enc.ln_post.bias", d_model);
+        const ln_post_b = try requireF32(allocator, g, "enc.final_norm.bias", d_model);
         errdefer allocator.free(ln_post_b);
 
         // Attention pooling head
-        const pool0_w = try requireMatrix(g, "pool.0.weight", pool_h, d_model);
-        const pool0_b = try optionalF32(allocator, g, "pool.0.bias", pool_h);
+        const pool0_w = try requireMatrix(g, "head.pool.0.weight", pool_h, d_model);
+        const pool0_b = try optionalF32(allocator, g, "head.pool.0.bias", pool_h);
         errdefer if (pool0_b) |b| allocator.free(b);
 
-        const pool2_w = try requireMatrix(g, "pool.2.weight", 1, pool_h);
-        const pool2_b = try optionalF32(allocator, g, "pool.2.bias", 1);
+        const pool2_w = try requireMatrix(g, "head.pool.2.weight", 1, pool_h);
+        const pool2_b = try optionalF32(allocator, g, "head.pool.2.bias", 1);
         errdefer if (pool2_b) |b| allocator.free(b);
 
         // Classifier head
-        const cls0_w = try requireMatrix(g, "cls.0.weight", cls0_h, d_model);
-        const cls0_b = try optionalF32(allocator, g, "cls.0.bias", cls0_h);
+        const cls0_w = try requireMatrix(g, "head.cls.0.weight", cls0_h, d_model);
+        const cls0_b = try optionalF32(allocator, g, "head.cls.0.bias", cls0_h);
         errdefer if (cls0_b) |b| allocator.free(b);
 
-        const cls1_w = try requireF32(allocator, g, "cls.1.weight", cls0_h);
+        const cls1_w = try requireF32(allocator, g, "head.cls.1.weight", cls0_h);
         errdefer allocator.free(cls1_w);
-        const cls1_b = try requireF32(allocator, g, "cls.1.bias", cls0_h);
+        const cls1_b = try requireF32(allocator, g, "head.cls.1.bias", cls0_h);
         errdefer allocator.free(cls1_b);
 
-        const cls4_w = try requireMatrix(g, "cls.4.weight", cls1_h, cls0_h);
-        const cls4_b = try optionalF32(allocator, g, "cls.4.bias", cls1_h);
+        const cls4_w = try requireMatrix(g, "head.cls.4.weight", cls1_h, cls0_h);
+        const cls4_b = try optionalF32(allocator, g, "head.cls.4.bias", cls1_h);
         errdefer if (cls4_b) |b| allocator.free(b);
 
-        const cls6_w = try requireMatrix(g, "cls.6.weight", 1, cls1_h);
-        const cls6_b = try optionalF32(allocator, g, "cls.6.bias", 1);
+        const cls6_w = try requireMatrix(g, "head.cls.6.weight", 1, cls1_h);
+        const cls6_b = try optionalF32(allocator, g, "head.cls.6.bias", 1);
         errdefer if (cls6_b) |b| allocator.free(b);
 
         return .{
@@ -608,7 +623,7 @@ pub const SmartTurnModel = struct {
                 const diff = @as(f64, s) - mean;
                 var_sum += diff * diff;
             }
-            const inv_std: f64 = 1.0 / @sqrt(var_sum / @as(f64, @floatFromInt(max_samples)) + 1e-7);
+            const inv_std: f64 = 1.0 / @sqrt(var_sum / @as(f64, @floatFromInt(max_samples)) + @as(f64, self.hp.waveform_normalize_eps));
             for (wave) |*s| {
                 s.* = @floatCast((@as(f64, s.*) - mean) * inv_std);
             }
@@ -981,61 +996,59 @@ test "SmartTurnModel synthetic tiny GGUF v3 end-to-end" {
     defer b.deinit();
 
     try b.addKv("general.architecture", .{ .string = "smart_turn" });
-    try b.addKv("smart_turn.max_audio_samples", .{ .u32 = max_samples });
-    try b.addKv("smart_turn.threshold", .{ .f32 = 0.5 });
-    try b.addKv("smart_turn.waveform_normalize", .{ .bool = true });
-    try b.addKv("smart_turn.n_mels", .{ .u32 = n_mels });
-    try b.addKv("smart_turn.enc_n_layers", .{ .u32 = 1 });
-    try b.addKv("smart_turn.enc_d_model", .{ .u32 = d_model });
-    try b.addKv("smart_turn.enc_n_heads", .{ .u32 = n_heads });
-    try b.addKv("smart_turn.enc_ffn_dim", .{ .u32 = ffn_dim });
-    try b.addKv("smart_turn.pool_hidden", .{ .u32 = pool_h });
-    try b.addKv("smart_turn.cls_hidden0", .{ .u32 = cls0_h });
-    try b.addKv("smart_turn.cls_hidden1", .{ .u32 = cls1_h });
+    try b.addKv("stt.smart_turn.max_audio_samples", .{ .u32 = max_samples });
+    try b.addKv("stt.smart_turn.threshold", .{ .f32 = 0.5 });
+    try b.addKv("stt.smart_turn.waveform_normalize", .{ .bool = true });
+    try b.addKv("stt.smart_turn.waveform_normalize_eps", .{ .f32 = 1e-7 });
+    try b.addKv("stt.smart_turn.encoder.num_mel_bins", .{ .u32 = n_mels });
+    try b.addKv("stt.smart_turn.encoder.n_layers", .{ .u32 = 1 });
+    try b.addKv("stt.smart_turn.encoder.d_model", .{ .u32 = d_model });
+    try b.addKv("stt.smart_turn.encoder.n_heads", .{ .u32 = n_heads });
+    try b.addKv("stt.smart_turn.encoder.ffn_dim", .{ .u32 = ffn_dim });
 
     // Stem
-    try b.addTensorF32("enc.conv1.weight", &.{ 3, n_mels, d_model }, 0.05);
-    try b.addTensorF32("enc.conv1.bias", &.{d_model}, 0.01);
-    try b.addTensorF32("enc.conv2.weight", &.{ 3, d_model, d_model }, 0.05);
-    try b.addTensorF32("enc.conv2.bias", &.{d_model}, 0.01);
-    try b.addTensorF32("enc.pos_emb", &.{ d_model, max_pos }, 0.02);
+    try b.addTensorF32("enc.conv.0.weight", &.{ 3, n_mels, d_model }, 0.05);
+    try b.addTensorF32("enc.conv.0.bias", &.{d_model}, 0.01);
+    try b.addTensorF32("enc.conv.1.weight", &.{ 3, d_model, d_model }, 0.05);
+    try b.addTensorF32("enc.conv.1.bias", &.{d_model}, 0.01);
+    try b.addTensorF32("enc.pos_emb.weight", &.{ d_model, max_pos }, 0.02);
 
     // Layer 0
-    try b.addTensorF32("enc.blk.0.attn_ln.weight", &.{d_model}, 1.0);
-    try b.addTensorF32("enc.blk.0.attn_ln.bias", &.{d_model}, 0.0);
-    try b.addTensorF32("enc.blk.0.attn_q.weight", &.{ d_model, d_model }, 0.05);
-    try b.addTensorF32("enc.blk.0.attn_q.bias", &.{d_model}, 0.01);
-    try b.addTensorF32("enc.blk.0.attn_k.weight", &.{ d_model, d_model }, 0.05);
-    try b.addTensorF32("enc.blk.0.attn_v.weight", &.{ d_model, d_model }, 0.05);
-    try b.addTensorF32("enc.blk.0.attn_v.bias", &.{d_model}, 0.01);
-    try b.addTensorF32("enc.blk.0.attn_out.weight", &.{ d_model, d_model }, 0.05);
-    try b.addTensorF32("enc.blk.0.attn_out.bias", &.{d_model}, 0.01);
-    try b.addTensorF32("enc.blk.0.ffn_ln.weight", &.{d_model}, 1.0);
-    try b.addTensorF32("enc.blk.0.ffn_ln.bias", &.{d_model}, 0.0);
-    try b.addTensorF32("enc.blk.0.ffn_up.weight", &.{ d_model, ffn_dim }, 0.05);
-    try b.addTensorF32("enc.blk.0.ffn_up.bias", &.{ffn_dim}, 0.01);
-    try b.addTensorF32("enc.blk.0.ffn_down.weight", &.{ ffn_dim, d_model }, 0.05);
-    try b.addTensorF32("enc.blk.0.ffn_down.bias", &.{d_model}, 0.01);
+    try b.addTensorF32("enc.blocks.0.norm_attn.weight", &.{d_model}, 1.0);
+    try b.addTensorF32("enc.blocks.0.norm_attn.bias", &.{d_model}, 0.0);
+    try b.addTensorF32("enc.blocks.0.attn.q.weight", &.{ d_model, d_model }, 0.05);
+    try b.addTensorF32("enc.blocks.0.attn.q.bias", &.{d_model}, 0.01);
+    try b.addTensorF32("enc.blocks.0.attn.k.weight", &.{ d_model, d_model }, 0.05);
+    try b.addTensorF32("enc.blocks.0.attn.v.weight", &.{ d_model, d_model }, 0.05);
+    try b.addTensorF32("enc.blocks.0.attn.v.bias", &.{d_model}, 0.01);
+    try b.addTensorF32("enc.blocks.0.attn.out.weight", &.{ d_model, d_model }, 0.05);
+    try b.addTensorF32("enc.blocks.0.attn.out.bias", &.{d_model}, 0.01);
+    try b.addTensorF32("enc.blocks.0.norm_ffn.weight", &.{d_model}, 1.0);
+    try b.addTensorF32("enc.blocks.0.norm_ffn.bias", &.{d_model}, 0.0);
+    try b.addTensorF32("enc.blocks.0.ffn.fc1.weight", &.{ d_model, ffn_dim }, 0.05);
+    try b.addTensorF32("enc.blocks.0.ffn.fc1.bias", &.{ffn_dim}, 0.01);
+    try b.addTensorF32("enc.blocks.0.ffn.fc2.weight", &.{ ffn_dim, d_model }, 0.05);
+    try b.addTensorF32("enc.blocks.0.ffn.fc2.bias", &.{d_model}, 0.01);
 
     // Final LN
-    try b.addTensorF32("enc.ln_post.weight", &.{d_model}, 1.0);
-    try b.addTensorF32("enc.ln_post.bias", &.{d_model}, 0.0);
+    try b.addTensorF32("enc.final_norm.weight", &.{d_model}, 1.0);
+    try b.addTensorF32("enc.final_norm.bias", &.{d_model}, 0.0);
 
     // Pooling head
-    try b.addTensorF32("pool.0.weight", &.{ d_model, pool_h }, 0.05);
-    try b.addTensorF32("pool.0.bias", &.{pool_h}, 0.01);
-    try b.addTensorF32("pool.2.weight", &.{ pool_h, 1 }, 0.05);
-    try b.addTensorF32("pool.2.bias", &.{1}, 0.0);
+    try b.addTensorF32("head.pool.0.weight", &.{ d_model, pool_h }, 0.05);
+    try b.addTensorF32("head.pool.0.bias", &.{pool_h}, 0.01);
+    try b.addTensorF32("head.pool.2.weight", &.{pool_h}, 0.05);
+    try b.addTensorF32("head.pool.2.bias", &.{1}, 0.0);
 
     // Classifier head
-    try b.addTensorF32("cls.0.weight", &.{ d_model, cls0_h }, 0.05);
-    try b.addTensorF32("cls.0.bias", &.{cls0_h}, 0.01);
-    try b.addTensorF32("cls.1.weight", &.{cls0_h}, 1.0);
-    try b.addTensorF32("cls.1.bias", &.{cls0_h}, 0.0);
-    try b.addTensorF32("cls.4.weight", &.{ cls0_h, cls1_h }, 0.05);
-    try b.addTensorF32("cls.4.bias", &.{cls1_h}, 0.01);
-    try b.addTensorF32("cls.6.weight", &.{ cls1_h, 1 }, 0.05);
-    try b.addTensorF32("cls.6.bias", &.{1}, 0.1);
+    try b.addTensorF32("head.cls.0.weight", &.{ d_model, cls0_h }, 0.05);
+    try b.addTensorF32("head.cls.0.bias", &.{cls0_h}, 0.01);
+    try b.addTensorF32("head.cls.1.weight", &.{cls0_h}, 1.0);
+    try b.addTensorF32("head.cls.1.bias", &.{cls0_h}, 0.0);
+    try b.addTensorF32("head.cls.4.weight", &.{ cls0_h, cls1_h }, 0.05);
+    try b.addTensorF32("head.cls.4.bias", &.{cls1_h}, 0.01);
+    try b.addTensorF32("head.cls.6.weight", &.{cls1_h}, 0.05);
+    try b.addTensorF32("head.cls.6.bias", &.{1}, 0.1);
 
     const bytes = try b.build();
     defer allocator.free(bytes);

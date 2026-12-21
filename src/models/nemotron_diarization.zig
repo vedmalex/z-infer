@@ -49,29 +49,54 @@ pub const Config = struct {
         if (self.chunk_len == 0 or self.spkcache_len == 0) return error.InvalidConfig;
     }
 
+    fn getU32Any(g: *const GenericGguf, keys: []const []const u8, default: u32) u32 {
+        for (keys) |k| {
+            if (g.metadata.contains(k)) return g.getU32(k, default);
+        }
+        return default;
+    }
+
+    fn getF32Any(g: *const GenericGguf, keys: []const []const u8, default: f32) f32 {
+        for (keys) |k| {
+            if (g.metadata.contains(k)) return g.getF32(k, default);
+        }
+        return default;
+    }
+
     pub fn fromGguf(g: *const GenericGguf) Config {
+        const sample_rate = getU32Any(g, &.{ "stt.frontend.sample_rate", "sortformer.preprocessor.sample_rate" }, 16000);
+        const sr_f: f32 = @floatFromInt(sample_rate);
+        const window_size: f32 = if (g.metadata.contains("stt.frontend.win_length"))
+            @as(f32, @floatFromInt(g.getU32("stt.frontend.win_length", 400))) / sr_f
+        else
+            g.getF32("sortformer.preprocessor.window_size", 0.025);
+        const window_stride: f32 = if (g.metadata.contains("stt.frontend.hop_length"))
+            @as(f32, @floatFromInt(g.getU32("stt.frontend.hop_length", 160))) / sr_f
+        else
+            g.getF32("sortformer.preprocessor.window_stride", 0.01);
+
         return .{
-            .d_model = g.getU32("sortformer.encoder.d_model", 512),
-            .n_layers = g.getU32("sortformer.encoder.n_layers", 31),
-            .n_heads = g.getU32("sortformer.encoder.n_heads", 8),
-            .d_ff = g.getU32("sortformer.encoder.d_ff", 2048),
-            .subsampling_factor = g.getU32("sortformer.encoder.subsampling_factor", 8),
-            .upsample_factor = g.getU32("sortformer.upsample_factor", 8),
-            .rope_base = g.getF32("sortformer.encoder.rope_base", 10000.0),
-            .num_speakers = g.getU32("sortformer.num_speakers", 8),
-            .chunk_len = g.getU32("sortformer.streaming.chunk_len", 264),
-            .spkcache_len = g.getU32("sortformer.streaming.spkcache_len", 264),
-            .pred_score_threshold = g.getF32("sortformer.scoring.pred_score_threshold", 0.25),
-            .sil_threshold = g.getF32("sortformer.scoring.sil_threshold", 0.20),
-            .scores_boost_latest = g.getF32("sortformer.scoring.scores_boost_latest", 0.05),
-            .sil_frames_per_spk = g.getU32("sortformer.scoring.spkcache_sil_frames_per_spk", 1),
-            .head_hidden = g.getU32("sortformer.head_hidden", 192),
-            .n_mels = g.getU32("sortformer.preprocessor.n_mels", 128),
-            .sample_rate = g.getU32("sortformer.preprocessor.sample_rate", 16000),
-            .n_fft = g.getU32("sortformer.preprocessor.n_fft", 512),
-            .window_size = g.getF32("sortformer.preprocessor.window_size", 0.025),
-            .window_stride = g.getF32("sortformer.preprocessor.window_stride", 0.01),
-            .preemph = g.getF32("sortformer.preprocessor.preemph", 0.97),
+            .d_model = getU32Any(g, &.{ "stt.nemotron3_diar.encoder.d_model", "sortformer.encoder.d_model" }, 512),
+            .n_layers = getU32Any(g, &.{ "stt.nemotron3_diar.encoder.n_layers", "sortformer.encoder.n_layers" }, 31),
+            .n_heads = getU32Any(g, &.{ "stt.nemotron3_diar.encoder.n_heads", "sortformer.encoder.n_heads" }, 8),
+            .d_ff = getU32Any(g, &.{ "stt.nemotron3_diar.encoder.d_ff", "sortformer.encoder.d_ff" }, 2048),
+            .subsampling_factor = getU32Any(g, &.{ "stt.nemotron3_diar.encoder.subsampling_factor", "sortformer.encoder.subsampling_factor" }, 8),
+            .upsample_factor = getU32Any(g, &.{ "stt.nemotron3_diar.upsample_factor", "sortformer.upsample_factor" }, 8),
+            .rope_base = getF32Any(g, &.{ "stt.nemotron3_diar.encoder.rope_base", "sortformer.encoder.rope_base" }, 10000.0),
+            .num_speakers = getU32Any(g, &.{ "stt.nemotron3_diar.max_speakers", "sortformer.num_speakers" }, 8),
+            .chunk_len = getU32Any(g, &.{ "stt.nemotron3_diar.stream.chunk_len", "sortformer.streaming.chunk_len" }, 264),
+            .spkcache_len = getU32Any(g, &.{ "stt.nemotron3_diar.stream.spkcache_len", "sortformer.streaming.spkcache_len" }, 264),
+            .pred_score_threshold = getF32Any(g, &.{ "stt.nemotron3_diar.aosc.pred_score_threshold", "sortformer.scoring.pred_score_threshold" }, 0.25),
+            .sil_threshold = getF32Any(g, &.{ "stt.nemotron3_diar.aosc.sil_threshold", "sortformer.scoring.sil_threshold" }, 0.20),
+            .scores_boost_latest = getF32Any(g, &.{ "stt.nemotron3_diar.aosc.scores_boost_latest", "sortformer.scoring.scores_boost_latest" }, 0.05),
+            .sil_frames_per_spk = getU32Any(g, &.{ "stt.nemotron3_diar.aosc.spkcache_sil_frames_per_spk", "sortformer.scoring.spkcache_sil_frames_per_spk" }, 1),
+            .head_hidden = getU32Any(g, &.{ "stt.nemotron3_diar.head.d_model", "sortformer.head_hidden" }, 192),
+            .n_mels = getU32Any(g, &.{ "stt.frontend.num_mels", "stt.nemotron3_diar.encoder.feat_in", "sortformer.preprocessor.n_mels" }, 128),
+            .sample_rate = sample_rate,
+            .n_fft = getU32Any(g, &.{ "stt.frontend.n_fft", "sortformer.preprocessor.n_fft" }, 512),
+            .window_size = window_size,
+            .window_stride = window_stride,
+            .preemph = getF32Any(g, &.{ "stt.frontend.pre_emphasis", "sortformer.preprocessor.preemph" }, 0.97),
             .log_zero_guard = g.getF32("sortformer.preprocessor.log_zero_guard", 5.960464477539063e-8),
         };
     }
@@ -808,32 +833,46 @@ pub const NemotronDiarizer = struct {
         return try initInternal(allocator, null, gguf_file, n_threads);
     }
 
-    fn loadF32Tensor(allocator: std.mem.Allocator, g: *const GenericGguf, name: []const u8, expected_len: usize) ![]f32 {
-        const tv = try g.requireTensor(name);
+    fn requireTensorAny(g: *const GenericGguf, names: []const []const u8) !TensorView {
+        for (names) |name| {
+            if (g.getTensor(name)) |tv| return tv;
+        }
+        return error.MissingTensor;
+    }
+
+    fn getTensorAny(g: *const GenericGguf, names: []const []const u8) ?TensorView {
+        for (names) |name| {
+            if (g.getTensor(name)) |tv| return tv;
+        }
+        return null;
+    }
+
+    fn loadF32TensorAny(allocator: std.mem.Allocator, g: *const GenericGguf, names: []const []const u8, expected_len: usize) ![]f32 {
+        const tv = try requireTensorAny(g, names);
         const ne = try tv.numElements();
         if (ne != expected_len) return error.InvalidTensorShape;
         return try tv.copyToF32(allocator);
     }
 
-    fn loadOptionalF32Tensor(allocator: std.mem.Allocator, g: *const GenericGguf, name: []const u8, expected_len: usize) !?[]f32 {
-        const tv = g.getTensor(name) orelse return null;
+    fn loadOptionalF32TensorAny(allocator: std.mem.Allocator, g: *const GenericGguf, names: []const []const u8, expected_len: usize) !?[]f32 {
+        const tv = getTensorAny(g, names) orelse return null;
         const ne = try tv.numElements();
         if (ne != expected_len) return error.InvalidTensorShape;
         return try tv.copyToF32(allocator);
     }
 
-    fn loadLinear(
+    fn loadLinearAny(
         allocator: std.mem.Allocator,
         g: *const GenericGguf,
-        w_name: []const u8,
-        b_name: ?[]const u8,
+        w_names: []const []const u8,
+        b_names: ?[]const []const u8,
         out_dim: usize,
         in_dim: usize,
     ) !LinearLayer {
-        const tv = try g.requireTensor(w_name);
+        const tv = try requireTensorAny(g, w_names);
         var weight = try WeightMatrix.fromTensor(allocator, tv, out_dim, in_dim);
         errdefer weight.deinit(allocator);
-        const bias = if (b_name) |bn| try loadOptionalF32Tensor(allocator, g, bn, out_dim) else null;
+        const bias = if (b_names) |bn| try loadOptionalF32TensorAny(allocator, g, bn, out_dim) else null;
         return .{ .weight = weight, .bias = bias };
     }
 
@@ -847,25 +886,25 @@ pub const NemotronDiarizer = struct {
         try cfg.validate();
 
         const n_bins = cfg.n_fft / 2 + 1;
-        const fb = try loadF32Tensor(allocator, g, "preprocessor.fb", cfg.n_mels * n_bins);
+        const fb = try loadF32TensorAny(allocator, g, &.{ "frontend.mel_filterbank", "preprocessor.fb" }, cfg.n_mels * n_bins);
         errdefer allocator.free(fb);
 
-        const sil_emb = try loadF32Tensor(allocator, g, "learnable_sil_emb", cfg.d_model);
+        const sil_emb = try loadF32TensorAny(allocator, g, &.{ "diar.sil_emb", "learnable_sil_emb" }, cfg.d_model);
         errdefer allocator.free(sil_emb);
 
-        var pre_encode_proj = try loadLinear(
+        var pre_encode_proj = try loadLinearAny(
             allocator,
             g,
-            "encoder.pre_encode.proj.weight",
-            "encoder.pre_encode.proj.bias",
+            &.{ "enc.pre_encode.proj.weight", "encoder.pre_encode.proj.weight" },
+            &.{ "enc.pre_encode.proj.bias", "encoder.pre_encode.proj.bias" },
             cfg.d_model,
             cfg.n_mels * cfg.subsampling_factor,
         );
         errdefer pre_encode_proj.deinit(allocator);
 
-        const embed_norm_w = try loadF32Tensor(allocator, g, "encoder.embed_norm.weight", cfg.d_model);
+        const embed_norm_w = try loadF32TensorAny(allocator, g, &.{ "enc.embed.norm.weight", "encoder.embed_norm.weight" }, cfg.d_model);
         errdefer allocator.free(embed_norm_w);
-        const embed_norm_b = try loadF32Tensor(allocator, g, "encoder.embed_norm.bias", cfg.d_model);
+        const embed_norm_b = try loadF32TensorAny(allocator, g, &.{ "enc.embed.norm.bias", "encoder.embed_norm.bias" }, cfg.d_model);
         errdefer allocator.free(embed_norm_b);
 
         const layers = try allocator.alloc(LayerWeights, cfg.n_layers);
@@ -875,48 +914,83 @@ pub const NemotronDiarizer = struct {
             allocator.free(layers);
         }
 
-        var name_buf_w: [128]u8 = undefined;
-        var name_buf_b: [128]u8 = undefined;
+        var name_buf_w1: [128]u8 = undefined;
+        var name_buf_w2: [128]u8 = undefined;
+        var name_buf_b1: [128]u8 = undefined;
+        var name_buf_b2: [128]u8 = undefined;
         for (0..cfg.n_layers) |i| {
-            const n1w = try loadF32Tensor(allocator, g, try std.fmt.bufPrint(&name_buf_w, "encoder.layers.{d}.norm1.weight", .{i}), cfg.d_model);
+            const n1w = try loadF32TensorAny(allocator, g, &.{
+                try std.fmt.bufPrint(&name_buf_w1, "enc.blocks.{d}.norm_1.weight", .{i}),
+                try std.fmt.bufPrint(&name_buf_w2, "encoder.layers.{d}.norm1.weight", .{i}),
+            }, cfg.d_model);
             errdefer allocator.free(n1w);
-            const n1b = try loadF32Tensor(allocator, g, try std.fmt.bufPrint(&name_buf_b, "encoder.layers.{d}.norm1.bias", .{i}), cfg.d_model);
+            const n1b = try loadF32TensorAny(allocator, g, &.{
+                try std.fmt.bufPrint(&name_buf_b1, "enc.blocks.{d}.norm_1.bias", .{i}),
+                try std.fmt.bufPrint(&name_buf_b2, "encoder.layers.{d}.norm1.bias", .{i}),
+            }, cfg.d_model);
             errdefer allocator.free(n1b);
 
-            const qkv_tv = try g.requireTensor(try std.fmt.bufPrint(&name_buf_w, "encoder.layers.{d}.attn.w_qkv.weight", .{i}));
+            const qkv_tv = try requireTensorAny(g, &.{
+                try std.fmt.bufPrint(&name_buf_w1, "enc.blocks.{d}.attn.qkv.weight", .{i}),
+                try std.fmt.bufPrint(&name_buf_w2, "encoder.layers.{d}.attn.w_qkv.weight", .{i}),
+            });
             var w_qkv = try WeightMatrix.fromTensor(allocator, qkv_tv, 3 * cfg.d_model, cfg.d_model);
             errdefer w_qkv.deinit(allocator);
 
-            var out_proj = try loadLinear(
+            var out_proj = try loadLinearAny(
                 allocator,
                 g,
-                try std.fmt.bufPrint(&name_buf_w, "encoder.layers.{d}.attn.out_proj.weight", .{i}),
-                try std.fmt.bufPrint(&name_buf_b, "encoder.layers.{d}.attn.out_proj.bias", .{i}),
+                &.{
+                    try std.fmt.bufPrint(&name_buf_w1, "enc.blocks.{d}.attn.out.weight", .{i}),
+                    try std.fmt.bufPrint(&name_buf_w2, "encoder.layers.{d}.attn.out_proj.weight", .{i}),
+                },
+                &.{
+                    try std.fmt.bufPrint(&name_buf_b1, "enc.blocks.{d}.attn.out.bias", .{i}),
+                    try std.fmt.bufPrint(&name_buf_b2, "encoder.layers.{d}.attn.out_proj.bias", .{i}),
+                },
                 cfg.d_model,
                 cfg.d_model,
             );
             errdefer out_proj.deinit(allocator);
 
-            const n2w = try loadF32Tensor(allocator, g, try std.fmt.bufPrint(&name_buf_w, "encoder.layers.{d}.norm2.weight", .{i}), cfg.d_model);
+            const n2w = try loadF32TensorAny(allocator, g, &.{
+                try std.fmt.bufPrint(&name_buf_w1, "enc.blocks.{d}.norm_2.weight", .{i}),
+                try std.fmt.bufPrint(&name_buf_w2, "encoder.layers.{d}.norm2.weight", .{i}),
+            }, cfg.d_model);
             errdefer allocator.free(n2w);
-            const n2b = try loadF32Tensor(allocator, g, try std.fmt.bufPrint(&name_buf_b, "encoder.layers.{d}.norm2.bias", .{i}), cfg.d_model);
+            const n2b = try loadF32TensorAny(allocator, g, &.{
+                try std.fmt.bufPrint(&name_buf_b1, "enc.blocks.{d}.norm_2.bias", .{i}),
+                try std.fmt.bufPrint(&name_buf_b2, "encoder.layers.{d}.norm2.bias", .{i}),
+            }, cfg.d_model);
             errdefer allocator.free(n2b);
 
-            var ffn_0 = try loadLinear(
+            var ffn_0 = try loadLinearAny(
                 allocator,
                 g,
-                try std.fmt.bufPrint(&name_buf_w, "encoder.layers.{d}.ffn.net.0.weight", .{i}),
-                try std.fmt.bufPrint(&name_buf_b, "encoder.layers.{d}.ffn.net.0.bias", .{i}),
+                &.{
+                    try std.fmt.bufPrint(&name_buf_w1, "enc.blocks.{d}.ff.in.weight", .{i}),
+                    try std.fmt.bufPrint(&name_buf_w2, "encoder.layers.{d}.ffn.net.0.weight", .{i}),
+                },
+                &.{
+                    try std.fmt.bufPrint(&name_buf_b1, "enc.blocks.{d}.ff.in.bias", .{i}),
+                    try std.fmt.bufPrint(&name_buf_b2, "encoder.layers.{d}.ffn.net.0.bias", .{i}),
+                },
                 cfg.d_ff,
                 cfg.d_model,
             );
             errdefer ffn_0.deinit(allocator);
 
-            var ffn_3 = try loadLinear(
+            var ffn_3 = try loadLinearAny(
                 allocator,
                 g,
-                try std.fmt.bufPrint(&name_buf_w, "encoder.layers.{d}.ffn.net.3.weight", .{i}),
-                try std.fmt.bufPrint(&name_buf_b, "encoder.layers.{d}.ffn.net.3.bias", .{i}),
+                &.{
+                    try std.fmt.bufPrint(&name_buf_w1, "enc.blocks.{d}.ff.out.weight", .{i}),
+                    try std.fmt.bufPrint(&name_buf_w2, "encoder.layers.{d}.ffn.net.3.weight", .{i}),
+                },
+                &.{
+                    try std.fmt.bufPrint(&name_buf_b1, "enc.blocks.{d}.ff.out.bias", .{i}),
+                    try std.fmt.bufPrint(&name_buf_b2, "encoder.layers.{d}.ffn.net.3.bias", .{i}),
+                },
                 cfg.d_model,
                 cfg.d_ff,
             );
@@ -935,35 +1009,42 @@ pub const NemotronDiarizer = struct {
             loaded_layers += 1;
         }
 
-        const final_norm_w = try loadF32Tensor(allocator, g, "encoder.final_norm.weight", cfg.d_model);
+        const final_norm_w = try loadF32TensorAny(allocator, g, &.{ "enc.final_norm.weight", "encoder.final_norm.weight" }, cfg.d_model);
         errdefer allocator.free(final_norm_w);
-        const final_norm_b = try loadF32Tensor(allocator, g, "encoder.final_norm.bias", cfg.d_model);
+        const final_norm_b = try loadF32TensorAny(allocator, g, &.{ "enc.final_norm.bias", "encoder.final_norm.bias" }, cfg.d_model);
         errdefer allocator.free(final_norm_b);
 
-        var encoder_proj = try loadLinear(allocator, g, "encoder_proj.weight", "encoder_proj.bias", cfg.head_hidden, cfg.d_model);
+        var encoder_proj = try loadLinearAny(
+            allocator,
+            g,
+            &.{ "diar.encoder_proj.weight", "encoder_proj.weight" },
+            &.{ "diar.encoder_proj.bias", "encoder_proj.bias" },
+            cfg.head_hidden,
+            cfg.d_model,
+        );
         errdefer encoder_proj.deinit(allocator);
 
         const up_out = cfg.upsample_factor * cfg.head_hidden;
-        const subpixel_w = try loadF32Tensor(allocator, g, "subpixel_upsample.weight", up_out * cfg.head_hidden * 3);
+        const subpixel_w = try loadF32TensorAny(allocator, g, &.{ "diar.upsample.conv.weight", "subpixel_upsample.weight" }, up_out * cfg.head_hidden * 3);
         errdefer allocator.free(subpixel_w);
-        const subpixel_b = try loadF32Tensor(allocator, g, "subpixel_upsample.bias", up_out);
+        const subpixel_b = try loadF32TensorAny(allocator, g, &.{ "diar.upsample.conv.bias", "subpixel_upsample.bias" }, up_out);
         errdefer allocator.free(subpixel_b);
 
-        var head_fc1 = try loadLinear(
+        var head_fc1 = try loadLinearAny(
             allocator,
             g,
-            "head.first_hidden_to_hidden.weight",
-            "head.first_hidden_to_hidden.bias",
+            &.{ "diar.fc1.weight", "head.first_hidden_to_hidden.weight" },
+            &.{ "diar.fc1.bias", "head.first_hidden_to_hidden.bias" },
             cfg.head_hidden,
             cfg.head_hidden,
         );
         errdefer head_fc1.deinit(allocator);
 
-        var head_fc2 = try loadLinear(
+        var head_fc2 = try loadLinearAny(
             allocator,
             g,
-            "head.single_hidden_to_spks.weight",
-            "head.single_hidden_to_spks.bias",
+            &.{ "diar.single_spk_head.weight", "head.single_hidden_to_spks.weight" },
+            &.{ "diar.single_spk_head.bias", "head.single_hidden_to_spks.bias" },
             cfg.num_speakers,
             cfg.head_hidden,
         );

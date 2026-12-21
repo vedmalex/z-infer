@@ -28,13 +28,17 @@ pub const EcapaHParams = struct {
     mel_n_fft: u32 = 400,
     mel_hop: u32 = 160,
     mel_n_mels: u32 = 60,
+    mel_log_clamp_min: f32 = 1e-10,
+    mel_top_db: f32 = 80.0,
     channels: u32 = 1024,
     mfa_channels: u32 = 3072,
+    dilations: [3]u32 = .{ 2, 3, 4 },
     res2net_scale: u32 = 8,
     se_channels: u32 = 128,
     attention_channels: u32 = 128,
     embedding_dim: u32 = 256,
     cls_hidden: u32 = 512,
+    cls_leaky_slope: f32 = 0.01,
     n_classes: u32 = 107,
     asp_eps: f32 = 1e-12,
 
@@ -44,20 +48,48 @@ pub const EcapaHParams = struct {
             return error.UnsupportedArchitecture;
         }
 
-        const hp = EcapaHParams{
-            .mel_n_fft = getMetaU32(g, "ecapa_tdnn.mel_n_fft", "mel_n_fft", 400),
-            .mel_hop = getMetaU32(g, "ecapa_tdnn.mel_hop", "mel_hop", 160),
-            .mel_n_mels = getMetaU32(g, "ecapa_tdnn.mel_n_mels", "mel_n_mels", 60),
+        var hp = EcapaHParams{
+            .mel_n_fft = getMetaU32(g, "stt.frontend.n_fft", "ecapa_tdnn.mel_n_fft", 400),
+            .mel_hop = getMetaU32(g, "stt.frontend.hop_length", "ecapa_tdnn.mel_hop", 160),
+            .mel_n_mels = getMetaU32(g, "stt.frontend.num_mels", "ecapa_tdnn.mel_n_mels", 60),
+            .mel_log_clamp_min = getMetaF32(g, "stt.frontend.log_clamp_min", "ecapa_tdnn.log_clamp_min", 1e-10),
+            .mel_top_db = getMetaF32(g, "stt.frontend.top_db", "ecapa_tdnn.top_db", 80.0),
             .channels = getMetaU32(g, "ecapa_tdnn.channels", "channels", 1024),
             .mfa_channels = getMetaU32(g, "ecapa_tdnn.mfa_channels", "mfa_channels", 3072),
-            .res2net_scale = getMetaU32(g, "ecapa_tdnn.res2net_scale", "res2net_scale", 8),
-            .se_channels = getMetaU32(g, "ecapa_tdnn.se_channels", "se_channels", 128),
-            .attention_channels = getMetaU32(g, "ecapa_tdnn.attention_channels", "attention_channels", 128),
-            .embedding_dim = getMetaU32(g, "ecapa_tdnn.embedding_dim", "embedding_dim", 256),
-            .cls_hidden = getMetaU32(g, "ecapa_tdnn.cls_hidden", "cls_hidden", 512),
+            .res2net_scale = getMetaU32(g, "stt.ecapa_tdnn.res2net_scale", "ecapa_tdnn.res2net_scale", 8),
+            .se_channels = getMetaU32(g, "stt.ecapa_tdnn.se_channels", "ecapa_tdnn.se_channels", 128),
+            .attention_channels = getMetaU32(g, "stt.ecapa_tdnn.attention_channels", "ecapa_tdnn.attention_channels", 128),
+            .embedding_dim = getMetaU32(g, "stt.ecapa_tdnn.embedding_dim", "ecapa_tdnn.embedding_dim", 256),
+            .cls_hidden = getMetaU32(g, "stt.ecapa_tdnn.classifier_hidden", "ecapa_tdnn.cls_hidden", 512),
+            .cls_leaky_slope = getMetaF32(g, "stt.ecapa_tdnn.classifier_leaky_slope", "ecapa_tdnn.cls_leaky_slope", 0.01),
             .n_classes = getMetaU32(g, "ecapa_tdnn.n_classes", "n_classes", 107),
-            .asp_eps = getMetaF32(g, "ecapa_tdnn.asp_eps", "asp_eps", 1e-12),
+            .asp_eps = getMetaF32(g, "stt.ecapa_tdnn.asp_eps", "ecapa_tdnn.asp_eps", 1e-12),
         };
+
+        var ch_buf: [8]i32 = undefined;
+        if (findGgufI32Array(g.bytes, "stt.ecapa_tdnn.channels", &ch_buf)) |n_ch| {
+            if (n_ch >= 5 and ch_buf[0] > 0 and ch_buf[4] > 0) {
+                hp.channels = @intCast(ch_buf[0]);
+                hp.mfa_channels = @intCast(ch_buf[4]);
+            }
+        }
+
+        var dil_buf: [8]i32 = undefined;
+        if (findGgufI32Array(g.bytes, "stt.ecapa_tdnn.dilations", &dil_buf)) |n_dil| {
+            if (n_dil >= 4 and dil_buf[1] > 0 and dil_buf[2] > 0 and dil_buf[3] > 0) {
+                hp.dilations = .{
+                    @intCast(dil_buf[1]),
+                    @intCast(dil_buf[2]),
+                    @intCast(dil_buf[3]),
+                };
+            }
+        }
+
+        if (findGgufStringArrayLen(g.bytes, "stt.langid.labels.codes")) |n_lbl| {
+            if (n_lbl > 0) hp.n_classes = @intCast(n_lbl);
+        } else if (g.getTensor("cls.out.bias")) |tv| {
+            if (tv.dims[0] > 0) hp.n_classes = @intCast(tv.dims[0]);
+        }
 
         if (hp.mel_n_fft == 0 or hp.mel_hop == 0 or hp.mel_n_mels == 0) return error.InvalidHParams;
         if (hp.channels == 0 or hp.mfa_channels == 0) return error.InvalidHParams;
@@ -69,6 +101,128 @@ pub const EcapaHParams = struct {
         return hp;
     }
 };
+
+const GgufScanCursor = struct {
+    buf: []const u8,
+    pos: usize = 0,
+
+    fn readBytes(self: *GgufScanCursor, n: usize) ?[]const u8 {
+        if (self.pos + n > self.buf.len) return null;
+        const s = self.buf[self.pos .. self.pos + n];
+        self.pos += n;
+        return s;
+    }
+
+    fn readInt(self: *GgufScanCursor, comptime T: type) ?T {
+        const b = self.readBytes(@sizeOf(T)) orelse return null;
+        return std.mem.readInt(T, b[0..@sizeOf(T)], .little);
+    }
+
+    fn readStr(self: *GgufScanCursor) ?[]const u8 {
+        const len = self.readInt(u64) orelse return null;
+        const n = std.math.cast(usize, len) orelse return null;
+        return self.readBytes(n);
+    }
+
+    fn skipVal(self: *GgufScanCursor, vtype: u32) bool {
+        return switch (vtype) {
+            0, 1, 7 => self.readBytes(1) != null,
+            2, 3 => self.readBytes(2) != null,
+            4, 5, 6 => self.readBytes(4) != null,
+            10, 11, 12 => self.readBytes(8) != null,
+            8 => self.readStr() != null,
+            9 => blk: {
+                const et = self.readInt(u32) orelse break :blk false;
+                const len = self.readInt(u64) orelse break :blk false;
+                var i: u64 = 0;
+                while (i < len) : (i += 1) {
+                    if (!self.skipVal(et)) break :blk false;
+                }
+                break :blk true;
+            },
+            else => false,
+        };
+    }
+};
+
+fn findGgufI32Array(bytes: []const u8, target_key: []const u8, out: []i32) ?usize {
+    var c = GgufScanCursor{ .buf = bytes };
+    _ = c.readBytes(4) orelse return null; // magic
+    _ = c.readInt(u32) orelse return null; // version
+    _ = c.readInt(u64) orelse return null; // n_tensors
+    const n_kv = c.readInt(u64) orelse return null;
+    var i: u64 = 0;
+    while (i < n_kv) : (i += 1) {
+        const key = c.readStr() orelse return null;
+        const vtype = c.readInt(u32) orelse return null;
+        if (vtype == 9 and std.mem.eql(u8, key, target_key)) {
+            const et = c.readInt(u32) orelse return null;
+            const len = c.readInt(u64) orelse return null;
+            if (et != 5 and et != 4) return null;
+            const n: usize = @min(std.math.cast(usize, len) orelse return null, out.len);
+            for (0..n) |j| {
+                out[j] = if (et == 5) (c.readInt(i32) orelse return null) else @intCast(c.readInt(u32) orelse return null);
+            }
+            return n;
+        }
+        if (!c.skipVal(vtype)) return null;
+    }
+    return null;
+}
+
+fn findGgufStringArrayLen(bytes: []const u8, target_key: []const u8) ?usize {
+    var c = GgufScanCursor{ .buf = bytes };
+    _ = c.readBytes(4) orelse return null;
+    _ = c.readInt(u32) orelse return null;
+    _ = c.readInt(u64) orelse return null;
+    const n_kv = c.readInt(u64) orelse return null;
+    var i: u64 = 0;
+    while (i < n_kv) : (i += 1) {
+        const key = c.readStr() orelse return null;
+        const vtype = c.readInt(u32) orelse return null;
+        if (vtype == 9 and std.mem.eql(u8, key, target_key)) {
+            const et = c.readInt(u32) orelse return null;
+            const len = c.readInt(u64) orelse return null;
+            if (et != 8) return null;
+            return std.math.cast(usize, len);
+        }
+        if (!c.skipVal(vtype)) return null;
+    }
+    return null;
+}
+
+fn readGgufStringArray(allocator: std.mem.Allocator, bytes: []const u8, target_key: []const u8) !?[][]u8 {
+    var c = GgufScanCursor{ .buf = bytes };
+    _ = c.readBytes(4) orelse return null;
+    _ = c.readInt(u32) orelse return null;
+    _ = c.readInt(u64) orelse return null;
+    const n_kv = c.readInt(u64) orelse return null;
+    var i: u64 = 0;
+    while (i < n_kv) : (i += 1) {
+        const key = c.readStr() orelse return null;
+        const vtype = c.readInt(u32) orelse return null;
+        if (vtype == 9 and std.mem.eql(u8, key, target_key)) {
+            const et = c.readInt(u32) orelse return null;
+            const len = c.readInt(u64) orelse return null;
+            if (et != 8) return null;
+            const n = std.math.cast(usize, len) orelse return null;
+            const arr = try allocator.alloc([]u8, n);
+            var inited: usize = 0;
+            errdefer {
+                for (arr[0..inited]) |s| allocator.free(s);
+                allocator.free(arr);
+            }
+            for (0..n) |j| {
+                const s = c.readStr() orelse return error.TruncatedGgufFile;
+                arr[j] = try allocator.dupe(u8, s);
+                inited += 1;
+            }
+            return arr;
+        }
+        if (!c.skipVal(vtype)) return null;
+    }
+    return null;
+}
 
 fn getMetaU32(g: *const GenericGguf, primary: []const u8, fallback: []const u8, default: u32) u32 {
     if (g.metadata.contains(primary)) return g.getU32(primary, default);
@@ -143,6 +297,28 @@ const SeRes2NetWeights = struct {
 // 3. Tensor Loading Helpers
 // ============================================================================
 
+fn copyTensorToF32(allocator: std.mem.Allocator, tv: TensorView) ![]f32 {
+    if (tv.dtype == .q8_0) {
+        const ne = try tv.numElements();
+        if (ne % 32 != 0) return error.InvalidTensorShape;
+        const n_blocks = ne / 32;
+        const nbytes = n_blocks * @sizeOf(gguf.BlockQ8_0);
+        if (tv.data.len < nbytes) return error.TruncatedTensorData;
+        const out = try allocator.alloc(f32, ne);
+        const blocks = tv.asQ8_0Ptr();
+        for (0..n_blocks) |bi| {
+            const blk = blocks[bi];
+            const scale: f32 = @floatCast(blk.d);
+            const base = bi * 32;
+            for (0..32) |j| {
+                out[base + j] = scale * @as(f32, @floatFromInt(blk.qs[j]));
+            }
+        }
+        return out;
+    }
+    return tv.copyToF32(allocator);
+}
+
 fn loadTensorExact(
     allocator: std.mem.Allocator,
     g: *const GenericGguf,
@@ -152,7 +328,7 @@ fn loadTensorExact(
     const tv = g.getTensor(name) orelse return error.MissingTensor;
     const ne = try tv.numElements();
     if (ne != expected_elems) return error.InvalidTensorShape;
-    return tv.copyToF32(allocator);
+    return copyTensorToF32(allocator, tv);
 }
 
 fn loadOptionalTensor(
@@ -165,14 +341,15 @@ fn loadOptionalTensor(
     if (g.getTensor(name)) |tv| {
         const ne = try tv.numElements();
         if (ne != expected_elems) return error.InvalidTensorShape;
-        return tv.copyToF32(allocator);
+        return copyTensorToF32(allocator, tv);
     }
     const buf = try allocator.alloc(f32, expected_elems);
     @memset(buf, fill_val);
     return buf;
 }
 
-/// Repack Conv1d weight from `[out_c, in_c, k]` to `[out_c, k, in_c]`.
+/// Repack Conv1d weight from GGUF `[k, out_c, in_c]` (dims `(in_c, out_c, k)`)
+/// to `[out_c, k, in_c]` for contiguous SIMD dot products over `in_c`.
 fn repackConv1d(
     allocator: std.mem.Allocator,
     raw: []const f32,
@@ -187,11 +364,10 @@ fn repackConv1d(
     }
     const out = try allocator.alloc(f32, out_c * k * in_c);
     for (0..out_c) |oc| {
-        for (0..in_c) |ic| {
-            const src_base = (oc * in_c + ic) * k;
-            for (0..k) |ki| {
-                out[(oc * k + ki) * in_c + ic] = raw[src_base + ki];
-            }
+        for (0..k) |ki| {
+            const src_base = (ki * out_c + oc) * in_c;
+            const dst_base = (oc * k + ki) * in_c;
+            @memcpy(out[dst_base .. dst_base + in_c], raw[src_base .. src_base + in_c]);
         }
     }
     return out;
@@ -200,28 +376,29 @@ fn repackConv1d(
 fn loadTdnn(
     allocator: std.mem.Allocator,
     g: *const GenericGguf,
-    prefix: []const u8,
+    conv_prefix: []const u8,
+    bn_prefix: []const u8,
     out_c: usize,
     in_c: usize,
     k: usize,
 ) !TdnnWeights {
     var name_buf: [128]u8 = undefined;
 
-    const w_name = try std.fmt.bufPrint(&name_buf, "{s}.w", .{prefix});
+    const w_name = try std.fmt.bufPrint(&name_buf, "{s}.weight", .{conv_prefix});
     const raw_w = try loadTensorExact(allocator, g, w_name, out_c * in_c * k);
     defer allocator.free(raw_w);
     const weight = try repackConv1d(allocator, raw_w, out_c, in_c, k);
     errdefer allocator.free(weight);
 
-    const b_name = try std.fmt.bufPrint(&name_buf, "{s}.b", .{prefix});
+    const b_name = try std.fmt.bufPrint(&name_buf, "{s}.bias", .{conv_prefix});
     const bias = try loadOptionalTensor(allocator, g, b_name, out_c, 0.0);
     errdefer allocator.free(bias);
 
-    const s_name = try std.fmt.bufPrint(&name_buf, "{s}.bn_scale", .{prefix});
+    const s_name = try std.fmt.bufPrint(&name_buf, "{s}.bn.scale", .{bn_prefix});
     const bn_scale = try loadOptionalTensor(allocator, g, s_name, out_c, 1.0);
     errdefer allocator.free(bn_scale);
 
-    const sh_name = try std.fmt.bufPrint(&name_buf, "{s}.bn_shift", .{prefix});
+    const sh_name = try std.fmt.bufPrint(&name_buf, "{s}.bn.shift", .{bn_prefix});
     const bn_shift = try loadOptionalTensor(allocator, g, sh_name, out_c, 0.0);
     errdefer allocator.free(bn_shift);
 
@@ -245,11 +422,11 @@ fn loadLinear(
 ) !LinearWeights {
     var name_buf: [128]u8 = undefined;
 
-    const w_name = try std.fmt.bufPrint(&name_buf, "{s}.w", .{prefix});
+    const w_name = try std.fmt.bufPrint(&name_buf, "{s}.weight", .{prefix});
     const weight = try loadTensorExact(allocator, g, w_name, out_c * in_c);
     errdefer allocator.free(weight);
 
-    const b_name = try std.fmt.bufPrint(&name_buf, "{s}.b", .{prefix});
+    const b_name = try std.fmt.bufPrint(&name_buf, "{s}.bias", .{prefix});
     const bias = try loadOptionalTensor(allocator, g, b_name, out_c, 0.0);
     errdefer allocator.free(bias);
 
@@ -365,14 +542,16 @@ fn softmaxInPlace(vals: []f32) void {
 // 5. Hamming Log-Mel Frontend + sentence_mean Normalization
 // ============================================================================
 
-/// Compute Hamming-windowed Log-Mel spectrogram `[T, n_mels]` with `sentence_mean`
-/// per-feature normalization (subtract mean across time for each mel bin).
+/// Compute SpeechBrain Hamming-windowed Log-Mel spectrogram `[T, n_mels]` with
+/// `10 * log10`, `top_db` clamping, and `sentence_mean` per-feature normalization.
 fn computeEcapaLogMel(
     allocator: std.mem.Allocator,
     pcm_16k: []const f32,
     n_fft: usize,
     hop: usize,
     n_mels: usize,
+    log_clamp_min: f32,
+    top_db: f32,
     fb: []const f32,
 ) !struct { data: []f32, n_frames: usize } {
     const n_bins = n_fft / 2 + 1;
@@ -381,10 +560,10 @@ fn computeEcapaLogMel(
     const pad_len = @max(pcm_16k.len, n_fft);
     const n_frames: usize = (pad_len - n_fft) / hop + 1;
 
-    // Precompute Hamming window: w[n] = 0.54 - 0.46 * cos(2*pi*n / (N-1))
+    // Precompute periodic Hamming window: w[n] = 0.54 - 0.46 * cos(2*pi*n / N)
     const win = try allocator.alloc(f32, n_fft);
     defer allocator.free(win);
-    const denom: f64 = if (n_fft > 1) @floatFromInt(n_fft - 1) else 1.0;
+    const denom: f64 = @floatFromInt(n_fft);
     for (0..n_fft) |i| {
         const w = 0.54 - 0.46 * @cos(2.0 * std.math.pi * @as(f64, @floatFromInt(i)) / denom);
         win[i] = @floatCast(w);
@@ -413,6 +592,9 @@ fn computeEcapaLogMel(
     const power_buf = try allocator.alloc(f32, n_bins);
     defer allocator.free(power_buf);
 
+    const clamp_min_f64: f64 = @floatCast(log_clamp_min);
+    var global_max: f32 = -std.math.inf(f32);
+
     for (0..n_frames) |f| {
         const start = f * hop;
         for (0..n_fft) |i| {
@@ -435,7 +617,16 @@ fn computeEcapaLogMel(
             for (sp.start..sp.end) |k| {
                 acc += @as(f64, power_buf[k]) * @as(f64, fb_row[k]);
             }
-            out_row[m] = @floatCast(@log(@max(acc, 1e-10)));
+            const db: f32 = @floatCast(10.0 * std.math.log10(@max(acc, clamp_min_f64)));
+            out_row[m] = db;
+            if (db > global_max) global_max = db;
+        }
+    }
+
+    if (top_db > 0.0 and std.math.isFinite(global_max)) {
+        const floor_db = global_max - top_db;
+        for (out) |*v| {
+            if (v.* < floor_db) v.* = floor_db;
         }
     }
 
@@ -481,6 +672,8 @@ pub const EcapaLangIdModel = struct {
 
     // Attentive Statistics Pooling (ASP)
     asp_tdnn: LinearWeights, // [attention_channels, 3 * mfa_channels]
+    asp_tdnn_bn_scale: []f32,
+    asp_tdnn_bn_shift: []f32,
     asp_attn: LinearWeights, // [mfa_channels, attention_channels]
 
     // FC embedding (`2 * mfa_channels -> embedding_dim`)
@@ -522,50 +715,67 @@ pub const EcapaLangIdModel = struct {
         const cls_h: usize = hp.cls_hidden;
         const n_cls: usize = hp.n_classes;
 
-        // Build mel filterbank once at init time
-        const mel_fb = try audio.buildMelFilterbank(
-            allocator,
-            16000,
-            hp.mel_n_fft,
-            hp.mel_n_mels,
-            0.0,
-            8000.0,
-            true,
-        );
+        // Load mel filterbank from GGUF if present, otherwise build it
+        const n_bins: usize = hp.mel_n_fft / 2 + 1;
+        const mel_fb = if (g.getTensor("frontend.mel_filterbank")) |_|
+            try loadTensorExact(allocator, g, "frontend.mel_filterbank", hp.mel_n_mels * n_bins)
+        else
+            try audio.buildMelFilterbank(
+                allocator,
+                16000,
+                hp.mel_n_fft,
+                hp.mel_n_mels,
+                0.0,
+                8000.0,
+                true,
+            );
         errdefer allocator.free(mel_fb);
 
-        // Load or synthesize class labels
-        const labels = try allocator.alloc([]u8, n_cls);
-        var labels_inited: usize = 0;
+        // Load class labels from stt.langid.labels.codes (or fallback to tokenizer.ggml.tokens / synthetic)
+        const labels: [][]u8 = blk_lbl: {
+            if (try readGgufStringArray(allocator, g.bytes, "stt.langid.labels.codes")) |codes| {
+                if (codes.len == n_cls) break :blk_lbl codes;
+                for (codes) |s| allocator.free(s);
+                allocator.free(codes);
+            }
+            const arr = try allocator.alloc([]u8, n_cls);
+            var inited: usize = 0;
+            errdefer {
+                for (arr[0..inited]) |lbl| allocator.free(lbl);
+                allocator.free(arr);
+            }
+            for (0..n_cls) |i| {
+                if (i < g.tokens.len and g.tokens[i].len > 0) {
+                    arr[i] = try allocator.dupe(u8, g.tokens[i]);
+                } else {
+                    arr[i] = try std.fmt.allocPrint(allocator, "lang_{d}", .{i});
+                }
+                inited += 1;
+            }
+            break :blk_lbl arr;
+        };
         errdefer {
-            for (labels[0..labels_inited]) |lbl| allocator.free(lbl);
+            for (labels) |lbl| allocator.free(lbl);
             allocator.free(labels);
         }
-        for (0..n_cls) |i| {
-            if (i < g.tokens.len and g.tokens[i].len > 0) {
-                labels[i] = try allocator.dupe(u8, g.tokens[i]);
-            } else {
-                labels[i] = try std.fmt.allocPrint(allocator, "lang_{d}", .{i});
-            }
-            labels_inited += 1;
-        }
 
-        // Stage 0
-        var tdnn0 = try loadTdnn(allocator, g, "tdnn0", c, hp.mel_n_mels, 5);
+        // Stage 0: blk.0.conv.{weight,bias} + blk.0.bn.{scale,shift}
+        var tdnn0 = try loadTdnn(allocator, g, "blk.0.conv", "blk.0", c, hp.mel_n_mels, 5);
         errdefer tdnn0.deinit(allocator);
 
-        // Stages 1..3: SE-Res2Net
-        const dilations = [3]usize{ 2, 3, 4 };
+        // Stages 1..3: blk.{1,2,3} SE-Res2Net
         var blocks: [3]SeRes2NetWeights = undefined;
         var blocks_inited: usize = 0;
         errdefer {
             for (blocks[0..blocks_inited]) |*blk| blk.deinit(allocator);
         }
 
-        var prefix_buf: [64]u8 = undefined;
+        var conv_buf: [64]u8 = undefined;
+        var bn_buf: [64]u8 = undefined;
         for (0..3) |bi| {
-            const p_tdnn1 = try std.fmt.bufPrint(&prefix_buf, "b{d}.tdnn1", .{bi});
-            var tdnn1 = try loadTdnn(allocator, g, p_tdnn1, c, c, 1);
+            const blk_idx = bi + 1;
+            const p_tdnn1 = try std.fmt.bufPrint(&conv_buf, "blk.{d}.tdnn1", .{blk_idx});
+            var tdnn1 = try loadTdnn(allocator, g, p_tdnn1, p_tdnn1, c, c, 1);
             errdefer tdnn1.deinit(allocator);
 
             const n_sub = s_scale - 1;
@@ -576,20 +786,21 @@ pub const EcapaLangIdModel = struct {
                 allocator.free(res2);
             }
             for (0..n_sub) |si| {
-                const p_res2 = try std.fmt.bufPrint(&prefix_buf, "b{d}.res2.{d}", .{ bi, si });
-                res2[si] = try loadTdnn(allocator, g, p_res2, chunk_c, chunk_c, 3);
+                const p_res2_conv = try std.fmt.bufPrint(&conv_buf, "blk.{d}.res2.{d}.conv", .{ blk_idx, si });
+                const p_res2_bn = try std.fmt.bufPrint(&bn_buf, "blk.{d}.res2.{d}", .{ blk_idx, si });
+                res2[si] = try loadTdnn(allocator, g, p_res2_conv, p_res2_bn, chunk_c, chunk_c, 3);
                 res2_inited += 1;
             }
 
-            const p_tdnn2 = try std.fmt.bufPrint(&prefix_buf, "b{d}.tdnn2", .{bi});
-            var tdnn2 = try loadTdnn(allocator, g, p_tdnn2, c, c, 1);
+            const p_tdnn2 = try std.fmt.bufPrint(&conv_buf, "blk.{d}.tdnn2", .{blk_idx});
+            var tdnn2 = try loadTdnn(allocator, g, p_tdnn2, p_tdnn2, c, c, 1);
             errdefer tdnn2.deinit(allocator);
 
-            const p_se1 = try std.fmt.bufPrint(&prefix_buf, "b{d}.se.c1", .{bi});
+            const p_se1 = try std.fmt.bufPrint(&conv_buf, "blk.{d}.se.c1", .{blk_idx});
             var se_c1 = try loadLinear(allocator, g, p_se1, se_c, c);
             errdefer se_c1.deinit(allocator);
 
-            const p_se2 = try std.fmt.bufPrint(&prefix_buf, "b{d}.se.c2", .{bi});
+            const p_se2 = try std.fmt.bufPrint(&conv_buf, "blk.{d}.se.c2", .{blk_idx});
             var se_c2 = try loadLinear(allocator, g, p_se2, c, se_c);
             errdefer se_c2.deinit(allocator);
 
@@ -599,28 +810,56 @@ pub const EcapaLangIdModel = struct {
                 .tdnn2 = tdnn2,
                 .se_c1 = se_c1,
                 .se_c2 = se_c2,
-                .dilation = dilations[bi],
+                .dilation = hp.dilations[bi],
             };
             blocks_inited += 1;
         }
 
         // MFA
-        const mfa_w1 = try loadTensorExact(allocator, g, "mfa.w1", cm * c);
+        const mfa_w1 = try loadTensorExact(allocator, g, "mfa.w1.weight", cm * c);
         errdefer allocator.free(mfa_w1);
-        const mfa_w2 = try loadTensorExact(allocator, g, "mfa.w2", cm * c);
+        const mfa_w2 = try loadTensorExact(allocator, g, "mfa.w2.weight", cm * c);
         errdefer allocator.free(mfa_w2);
-        const mfa_w3 = try loadTensorExact(allocator, g, "mfa.w3", cm * c);
+        const mfa_w3 = try loadTensorExact(allocator, g, "mfa.w3.weight", cm * c);
         errdefer allocator.free(mfa_w3);
-        const mfa_b = try loadOptionalTensor(allocator, g, "mfa.b", cm, 0.0);
+        const mfa_b = try loadOptionalTensor(allocator, g, "mfa.bias", cm, 0.0);
         errdefer allocator.free(mfa_b);
-        const mfa_bn_scale = try loadOptionalTensor(allocator, g, "mfa.bn_scale", cm, 1.0);
+        const mfa_bn_scale = try loadOptionalTensor(allocator, g, "mfa.bn.scale", cm, 1.0);
         errdefer allocator.free(mfa_bn_scale);
-        const mfa_bn_shift = try loadOptionalTensor(allocator, g, "mfa.bn_shift", cm, 0.0);
+        const mfa_bn_shift = try loadOptionalTensor(allocator, g, "mfa.bn.shift", cm, 0.0);
         errdefer allocator.free(mfa_bn_shift);
 
-        // ASP
-        var asp_tdnn = try loadLinear(allocator, g, "asp.tdnn", attn_c, 3 * cm);
+        // ASP: combine asp.tdnn.{x,mean,std}.weight -> [attn_c, 3 * cm]
+        var asp_tdnn: LinearWeights = blk_asp: {
+            const wx = try loadTensorExact(allocator, g, "asp.tdnn.x.weight", attn_c * cm);
+            defer allocator.free(wx);
+            const wm = try loadTensorExact(allocator, g, "asp.tdnn.mean.weight", attn_c * cm);
+            defer allocator.free(wm);
+            const ws = try loadTensorExact(allocator, g, "asp.tdnn.std.weight", attn_c * cm);
+            defer allocator.free(ws);
+            const w_comb = try allocator.alloc(f32, attn_c * 3 * cm);
+            errdefer allocator.free(w_comb);
+            for (0..attn_c) |oc| {
+                const dst_base = oc * 3 * cm;
+                @memcpy(w_comb[dst_base .. dst_base + cm], wx[oc * cm .. (oc + 1) * cm]);
+                @memcpy(w_comb[dst_base + cm .. dst_base + 2 * cm], wm[oc * cm .. (oc + 1) * cm]);
+                @memcpy(w_comb[dst_base + 2 * cm .. dst_base + 3 * cm], ws[oc * cm .. (oc + 1) * cm]);
+            }
+            const b_asp = try loadOptionalTensor(allocator, g, "asp.tdnn.bias", attn_c, 0.0);
+            errdefer allocator.free(b_asp);
+            break :blk_asp .{
+                .weight = w_comb,
+                .bias = b_asp,
+                .out_c = attn_c,
+                .in_c = 3 * cm,
+            };
+        };
         errdefer asp_tdnn.deinit(allocator);
+        const asp_tdnn_bn_scale = try loadOptionalTensor(allocator, g, "asp.tdnn.bn.scale", attn_c, 1.0);
+        errdefer allocator.free(asp_tdnn_bn_scale);
+        const asp_tdnn_bn_shift = try loadOptionalTensor(allocator, g, "asp.tdnn.bn.shift", attn_c, 0.0);
+        errdefer allocator.free(asp_tdnn_bn_shift);
+
         var asp_attn = try loadLinear(allocator, g, "asp.attn", cm, attn_c);
         errdefer asp_attn.deinit(allocator);
 
@@ -648,6 +887,8 @@ pub const EcapaLangIdModel = struct {
             .mfa_bn_scale = mfa_bn_scale,
             .mfa_bn_shift = mfa_bn_shift,
             .asp_tdnn = asp_tdnn,
+            .asp_tdnn_bn_scale = asp_tdnn_bn_scale,
+            .asp_tdnn_bn_shift = asp_tdnn_bn_shift,
             .asp_attn = asp_attn,
             .fc = fc,
             .cls_l1 = cls_l1,
@@ -668,6 +909,8 @@ pub const EcapaLangIdModel = struct {
         self.allocator.free(self.mfa_bn_scale);
         self.allocator.free(self.mfa_bn_shift);
         self.asp_tdnn.deinit(self.allocator);
+        self.allocator.free(self.asp_tdnn_bn_scale);
+        self.allocator.free(self.asp_tdnn_bn_shift);
         self.asp_attn.deinit(self.allocator);
         self.fc.deinit(self.allocator);
         self.cls_l1.deinit(self.allocator);
@@ -801,6 +1044,8 @@ pub const EcapaLangIdModel = struct {
             self.hp.mel_n_fft,
             self.hp.mel_hop,
             self.hp.mel_n_mels,
+            self.hp.mel_log_clamp_min,
+            self.hp.mel_top_db,
             self.mel_fb,
         );
         defer allocator.free(mel.data);
@@ -879,7 +1124,11 @@ pub const EcapaLangIdModel = struct {
         for (0..t_len) |t| {
             @memcpy(asp_in[0..cm], mfa_out[t * cm .. (t + 1) * cm]);
             runLinearVec(asp_in, asp_mid, &self.asp_tdnn);
-            for (asp_mid) |*v| v.* = tanhF32(v.*);
+            for (asp_mid, 0..) |*v, idx| {
+                const relu_v: f32 = if (v.* > 0.0) v.* else 0.0;
+                const bn_v = relu_v * self.asp_tdnn_bn_scale[idx] + self.asp_tdnn_bn_shift[idx];
+                v.* = tanhF32(bn_v);
+            }
             runLinearVec(asp_mid, attn_logits[t * cm .. (t + 1) * cm], &self.asp_attn);
         }
 
@@ -911,12 +1160,13 @@ pub const EcapaLangIdModel = struct {
         defer allocator.free(emb);
         runLinearVec(pooled, emb, &self.fc);
 
-        // 7. Classifier (`cls.l1` + ReLU -> `cls.out` -> softmax)
+        // 7. Classifier (`cls.l1` + LeakyReLU -> `cls.out` -> softmax)
         const cls_mid = try allocator.alloc(f32, cls_h);
         defer allocator.free(cls_mid);
         runLinearVec(emb, cls_mid, &self.cls_l1);
+        const leaky = self.hp.cls_leaky_slope;
         for (cls_mid) |*v| {
-            if (v.* < 0.0) v.* = 0.0;
+            if (v.* < 0.0) v.* *= leaky;
         }
 
         const probs = try allocator.alloc(f32, n_cls);
@@ -1009,6 +1259,19 @@ const TestGgufBuilder = struct {
         self.n_kv += 1;
     }
 
+    fn addI32Array(self: *TestGgufBuilder, key: []const u8, items: []const i32) !void {
+        try writeStr(&self.kvs, self.allocator, key);
+        try writeU32(&self.kvs, self.allocator, 9); // ARRAY
+        try writeU32(&self.kvs, self.allocator, 5); // elem type = INT32
+        try writeU64(&self.kvs, self.allocator, items.len);
+        for (items) |it| {
+            var b: [4]u8 = undefined;
+            std.mem.writeInt(i32, &b, it, .little);
+            try self.kvs.appendSlice(self.allocator, &b);
+        }
+        self.n_kv += 1;
+    }
+
     fn addStringArray(self: *TestGgufBuilder, key: []const u8, items: []const []const u8) !void {
         try writeStr(&self.kvs, self.allocator, key);
         try writeU32(&self.kvs, self.allocator, 9); // ARRAY
@@ -1064,7 +1327,8 @@ fn makePatternF32(allocator: std.mem.Allocator, len: usize, seed: usize) ![]f32 
 fn addTestTdnn(
     b: *TestGgufBuilder,
     allocator: std.mem.Allocator,
-    prefix: []const u8,
+    conv_prefix: []const u8,
+    bn_prefix: []const u8,
     out_c: usize,
     in_c: usize,
     k: usize,
@@ -1074,24 +1338,28 @@ fn addTestTdnn(
 
     const w = try makePatternF32(allocator, out_c * in_c * k, seed);
     defer allocator.free(w);
-    const w_name = try std.fmt.bufPrint(&name_buf, "{s}.w", .{prefix});
-    try b.addTensorF32(w_name, &.{ @intCast(k), @intCast(in_c), @intCast(out_c) }, w);
+    const w_name = try std.fmt.bufPrint(&name_buf, "{s}.weight", .{conv_prefix});
+    if (k == 1) {
+        try b.addTensorF32(w_name, &.{ @intCast(in_c), @intCast(out_c) }, w);
+    } else {
+        try b.addTensorF32(w_name, &.{ @intCast(in_c), @intCast(out_c), @intCast(k) }, w);
+    }
 
     const bias = try makePatternF32(allocator, out_c, seed + 1);
     defer allocator.free(bias);
-    const b_name = try std.fmt.bufPrint(&name_buf, "{s}.b", .{prefix});
+    const b_name = try std.fmt.bufPrint(&name_buf, "{s}.bias", .{conv_prefix});
     try b.addTensorF32(b_name, &.{@intCast(out_c)}, bias);
 
     const bn_s = try allocator.alloc(f32, out_c);
     defer allocator.free(bn_s);
     @memset(bn_s, 1.0);
-    const s_name = try std.fmt.bufPrint(&name_buf, "{s}.bn_scale", .{prefix});
+    const s_name = try std.fmt.bufPrint(&name_buf, "{s}.bn.scale", .{bn_prefix});
     try b.addTensorF32(s_name, &.{@intCast(out_c)}, bn_s);
 
     const bn_sh = try allocator.alloc(f32, out_c);
     defer allocator.free(bn_sh);
     @memset(bn_sh, 0.0);
-    const sh_name = try std.fmt.bufPrint(&name_buf, "{s}.bn_shift", .{prefix});
+    const sh_name = try std.fmt.bufPrint(&name_buf, "{s}.bn.shift", .{bn_prefix});
     try b.addTensorF32(sh_name, &.{@intCast(out_c)}, bn_sh);
 }
 
@@ -1107,12 +1375,12 @@ fn addTestLinear(
 
     const w = try makePatternF32(allocator, out_c * in_c, seed);
     defer allocator.free(w);
-    const w_name = try std.fmt.bufPrint(&name_buf, "{s}.w", .{prefix});
+    const w_name = try std.fmt.bufPrint(&name_buf, "{s}.weight", .{prefix});
     try b.addTensorF32(w_name, &.{ @intCast(in_c), @intCast(out_c) }, w);
 
     const bias = try makePatternF32(allocator, out_c, seed + 3);
     defer allocator.free(bias);
-    const b_name = try std.fmt.bufPrint(&name_buf, "{s}.b", .{prefix});
+    const b_name = try std.fmt.bufPrint(&name_buf, "{s}.bias", .{prefix});
     try b.addTensorF32(b_name, &.{@intCast(out_c)}, bias);
 }
 
@@ -1148,53 +1416,65 @@ test "EcapaLangIdModel synthetic tiny GGUF end-to-end" {
     const n_cls: usize = 5;
 
     try b.addStr("general.architecture", "ecapa_tdnn");
-    try b.addU32("ecapa_tdnn.mel_n_fft", 400);
-    try b.addU32("ecapa_tdnn.mel_hop", 160);
-    try b.addU32("ecapa_tdnn.mel_n_mels", n_mels);
-    try b.addU32("ecapa_tdnn.channels", c);
-    try b.addU32("ecapa_tdnn.mfa_channels", cm);
-    try b.addU32("ecapa_tdnn.res2net_scale", s_scale);
-    try b.addU32("ecapa_tdnn.se_channels", se_c);
-    try b.addU32("ecapa_tdnn.attention_channels", attn_c);
-    try b.addU32("ecapa_tdnn.embedding_dim", emb_d);
-    try b.addU32("ecapa_tdnn.cls_hidden", cls_h);
-    try b.addU32("ecapa_tdnn.n_classes", n_cls);
-    try b.addF32("ecapa_tdnn.asp_eps", 1e-12);
-    try b.addStringArray("tokenizer.ggml.tokens", &.{ "en", "ru", "sa", "de", "fr" });
+    try b.addU32("stt.frontend.n_fft", 400);
+    try b.addU32("stt.frontend.hop_length", 160);
+    try b.addU32("stt.frontend.num_mels", n_mels);
+    try b.addF32("stt.frontend.log_clamp_min", 1e-10);
+    try b.addF32("stt.frontend.top_db", 80.0);
+    try b.addI32Array("stt.ecapa_tdnn.channels", &.{ @intCast(c), @intCast(c), @intCast(c), @intCast(c), @intCast(cm) });
+    try b.addI32Array("stt.ecapa_tdnn.dilations", &.{ 1, 2, 3, 4, 1 });
+    try b.addU32("stt.ecapa_tdnn.res2net_scale", s_scale);
+    try b.addU32("stt.ecapa_tdnn.se_channels", se_c);
+    try b.addU32("stt.ecapa_tdnn.attention_channels", attn_c);
+    try b.addU32("stt.ecapa_tdnn.embedding_dim", emb_d);
+    try b.addU32("stt.ecapa_tdnn.classifier_hidden", cls_h);
+    try b.addF32("stt.ecapa_tdnn.classifier_leaky_slope", 0.01);
+    try b.addF32("stt.ecapa_tdnn.asp_eps", 1e-12);
+    try b.addStringArray("stt.langid.labels.codes", &.{ "en", "ru", "sa", "de", "fr" });
 
     // Stage 0
-    try addTestTdnn(&b, allocator, "tdnn0", c, n_mels, 5, 1);
+    try addTestTdnn(&b, allocator, "blk.0.conv", "blk.0", c, n_mels, 5, 1);
 
     // Stages 1..3
-    var pbuf: [64]u8 = undefined;
+    var cbuf: [64]u8 = undefined;
+    var bbuf: [64]u8 = undefined;
     for (0..3) |bi| {
-        const p1 = try std.fmt.bufPrint(&pbuf, "b{d}.tdnn1", .{bi});
-        try addTestTdnn(&b, allocator, p1, c, c, 1, 10 + bi * 20);
+        const blk_idx = bi + 1;
+        const p1 = try std.fmt.bufPrint(&cbuf, "blk.{d}.tdnn1", .{blk_idx});
+        try addTestTdnn(&b, allocator, p1, p1, c, c, 1, 10 + bi * 20);
         for (0..(s_scale - 1)) |si| {
-            const pr = try std.fmt.bufPrint(&pbuf, "b{d}.res2.{d}", .{ bi, si });
-            try addTestTdnn(&b, allocator, pr, chunk_c, chunk_c, 3, 15 + bi * 20 + si);
+            const pr_c = try std.fmt.bufPrint(&cbuf, "blk.{d}.res2.{d}.conv", .{ blk_idx, si });
+            const pr_b = try std.fmt.bufPrint(&bbuf, "blk.{d}.res2.{d}", .{ blk_idx, si });
+            try addTestTdnn(&b, allocator, pr_c, pr_b, chunk_c, chunk_c, 3, 15 + bi * 20 + si);
         }
-        const p2 = try std.fmt.bufPrint(&pbuf, "b{d}.tdnn2", .{bi});
-        try addTestTdnn(&b, allocator, p2, c, c, 1, 25 + bi * 20);
+        const p2 = try std.fmt.bufPrint(&cbuf, "blk.{d}.tdnn2", .{blk_idx});
+        try addTestTdnn(&b, allocator, p2, p2, c, c, 1, 25 + bi * 20);
 
-        const pse1 = try std.fmt.bufPrint(&pbuf, "b{d}.se.c1", .{bi});
+        const pse1 = try std.fmt.bufPrint(&cbuf, "blk.{d}.se.c1", .{blk_idx});
         try addTestLinear(&b, allocator, pse1, se_c, c, 30 + bi * 20);
-        const pse2 = try std.fmt.bufPrint(&pbuf, "b{d}.se.c2", .{bi});
+        const pse2 = try std.fmt.bufPrint(&cbuf, "blk.{d}.se.c2", .{blk_idx});
         try addTestLinear(&b, allocator, pse2, c, se_c, 35 + bi * 20);
     }
 
     // MFA
-    inline for (.{ "mfa.w1", "mfa.w2", "mfa.w3" }, 0..) |name, idx| {
+    inline for (.{ "mfa.w1.weight", "mfa.w2.weight", "mfa.w3.weight" }, 0..) |name, idx| {
         const mw = try makePatternF32(allocator, cm * c, 100 + idx);
         defer allocator.free(mw);
         try b.addTensorF32(name, &.{ @intCast(c), @intCast(cm) }, mw);
     }
     const mb = try makePatternF32(allocator, cm, 105);
     defer allocator.free(mb);
-    try b.addTensorF32("mfa.b", &.{@intCast(cm)}, mb);
+    try b.addTensorF32("mfa.bias", &.{@intCast(cm)}, mb);
 
     // ASP
-    try addTestLinear(&b, allocator, "asp.tdnn", attn_c, 3 * cm, 110);
+    inline for (.{ "asp.tdnn.x.weight", "asp.tdnn.mean.weight", "asp.tdnn.std.weight" }, 0..) |name, idx| {
+        const aw = try makePatternF32(allocator, attn_c * cm, 110 + idx);
+        defer allocator.free(aw);
+        try b.addTensorF32(name, &.{ @intCast(cm), @intCast(attn_c) }, aw);
+    }
+    const ab = try makePatternF32(allocator, attn_c, 114);
+    defer allocator.free(ab);
+    try b.addTensorF32("asp.tdnn.bias", &.{@intCast(attn_c)}, ab);
     try addTestLinear(&b, allocator, "asp.attn", cm, attn_c, 115);
 
     // FC & Classifier

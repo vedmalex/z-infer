@@ -141,3 +141,11 @@
   - `zig build dst`: `model_manager_sim` (`50×1000`) + `aosc_sim` (`50×200`) — **0 violations**.
   - `zig build release` / `zig build -Doptimize=ReleaseFast`: **exit 0**.
 - **Риски:** parity-gate на реальных GGUF-весах (`Higgs STT`, `Qwen3-TTS`, `Higgs TTS`) зафиксирован в `R-012`.
+
+## 2026-12-21 — Wave 5a: Real-Weights Alignment & Verification (`Nemotron-3-Diarization`, `Smart Turn v3.2`, `VoxLingua107 ECAPA-TDNN`)
+
+- **Реальные Q8_0 GGUF-веса (`huggingface.co/handy-computer`, кэш `~/.cache/z-infer/models/`):**
+  - **`Nemotron-3-Diarization-Q8_0.gguf` (104 MiB, 357 тензоров):** `z-infer diarize` на `jfk.wav` (11.0 с, `ReleaseFast`, `--threads 8`) → **4.37 s**, 1 спикер (`speaker_1`), 3 чистых сегмента `[0.061–2.359]`, `[3.051–4.639]`, `[5.141–11.000]`.
+  - **`smart-turn-v3.2-Q8_0.gguf` (10.2 MiB, 81 тензор):** `z-infer turn` на `jfk.wav` → **1.03 s**, `{"probability":0.944992,"is_complete":true}`.
+  - **`lang-id-voxlingua107-ecapa-Q8_0.gguf` (25.5 MiB, 145 тензоров):** `z-infer langid` на `jfk.wav` → **6.52 s**, top-1 **`en` (`prob=0.991045`)**.
+- **Проверки:** `zig build test --summary all` (72/72 pass), `zig build -Doptimize=ReleaseFast` (exit 0).
