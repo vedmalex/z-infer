@@ -206,6 +206,16 @@
   - `zig build dst`: **0 violations**.
   - `zig build release` / `zig build -Doptimize=ReleaseFast`: **exit 0**.
 
+## 2026-12-21 — Wave 6c: Higgs Audio v3 Voice Cloning (`--ref-codes`/`--ref-text`), Batched Prefill (`B=16`) & `sdot.4s` SIMD (3.11× ускорение, `R-012 CLOSED`)
+
+- **Что сделано (`4f4bd8a`, `1e9580e`, `65518ad`):**
+  - Исправлен формат промпта на точный `<|tts|><|text|>{text}<|audio|>` и добавлена маска `BOC_ID`/`EOC_ID` + ramp-хвост по эталону `higgs_max_engine.py`.
+  - Убран скачок звука в конце (фильтрация валидных фреймов `0..1023` + 5 мс fade-in/fade-out `120` сэмплов @ `24 kHz`).
+  - Реализовано клонирование голоса через pure-Zig `.npy` загрузчик (`--ref-codes`, `--ref-text`) с автодетектом already-delayed `ref_codes` (`vedmalex_short.npy`).
+  - Реализованы **Batched Prefill (`B=16`)** и **integer `sdot.4s` SIMD** для 4-bit/8-bit `MlxAffineLinear`: полный прогон с 524-фреймовым референсом ускорился в **3.11×** (`324.65 s` → **`104.46 s`**, `sys 21.89 s → 5.68 s`).
+- **Приёмка владельцем (`R-012 CLOSED`):** прослушан `higgs_v3_cloned_v2.wav` (`82 frames`, `3.28 с`, `is_clean = true`, `click_count = 0`) — вердикт: **«звук отличный»**.
+- **Проверки (Zig `0.17.1`, `65518ad`):** `zig build test --summary all` (**87/87 pass, 0 fail**), `zig build dst` (**0 violations**), `zig build release` (**exit 0**).
+
 ## 2026-12-21 — Wave 5 Perf Pass (`ECAPA-TDNN` 7.7×, `Nemotron-3-Diarization` 11.2×, `Qwen3-ASR-0.6B` 1.73×)
 
 - **Что оптимизировано (по `Wave 5 Perf Audit` на `vedmalex / gemini-4-neon`, `thought_level=high`):**
@@ -256,3 +266,13 @@
   - `zig build test --summary all`: **86/86 pass, 0 fail**.
   - `zig build dst`: **0 violations**.
   - `zig build release` / `zig build -Doptimize=ReleaseFast`: **exit 0**.
+
+## 2026-12-21 — Wave 6c: Higgs Audio v3 Voice Cloning (`--ref-codes`/`--ref-text`), Batched Prefill (`B=16`) & `sdot.4s` SIMD (3.11× ускорение, `R-012 CLOSED`)
+
+- **Что сделано (`4f4bd8a`, `1e9580e`, `65518ad`):**
+  - Исправлен формат промпта на точный `<|tts|><|text|>{text}<|audio|>` и добавлена маска `BOC_ID`/`EOC_ID` + ramp-хвост по эталону `higgs_max_engine.py`.
+  - Убран скачок звука в конце (фильтрация валидных фреймов `0..1023` + 5 мс fade-in/fade-out `120` сэмплов @ `24 kHz`).
+  - Реализовано клонирование голоса через pure-Zig `.npy` загрузчик (`--ref-codes`, `--ref-text`) с автодетектом already-delayed `ref_codes` (`vedmalex_short.npy`).
+  - Реализованы **Batched Prefill (`B=16`)** и **integer `sdot.4s` SIMD** для 4-bit/8-bit `MlxAffineLinear`: полный прогон с 524-фреймовым референсом ускорился в **3.11×** (`324.65 s` → **`104.46 s`**, `sys 21.89 s → 5.68 s`).
+- **Приёмка владельцем (`R-012 CLOSED`):** прослушан `higgs_v3_cloned_v2.wav` (`82 frames`, `3.28 с`, `is_clean = true`, `click_count = 0`) — вердикт: **«звук отличный»**.
+- **Проверки (Zig `0.17.1`, `65518ad`):** `zig build test --summary all` (**87/87 pass, 0 fail**), `zig build dst` (**0 violations**), `zig build release` (**exit 0**).
