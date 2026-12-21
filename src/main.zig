@@ -388,7 +388,11 @@ fn cmdStt(
         var g_owned = true;
         defer if (g_owned) g.deinit();
 
-        const arch = g.getString("general.architecture") orelse "gigaam";
+        const arch = g.getString("general.architecture") orelse {
+            try stderr.writeAll("Missing required GGUF metadata key: general.architecture\n");
+            try stderr.flush();
+            std.process.exit(2);
+        };
         if (std.mem.eql(u8, arch, "gigaam")) {
             var model = try z_infer.gigaam.GigaamModel.initFromGenericGguf(allocator, io, &g, threads);
             defer model.deinit();
@@ -401,6 +405,15 @@ fn cmdStt(
         } else if (std.mem.eql(u8, arch, "qwen3_asr")) {
             g_owned = false;
             var model = try z_infer.qwen3_asr.Qwen3AsrModel.initFromGenericGguf(allocator, io, g, threads);
+            defer model.deinit();
+
+            var res = try model.transcribe(allocator, pcm_16k, .{});
+            defer res.deinit(allocator);
+
+            try stdout.print("{s}\n", .{std.mem.trim(u8, res.text, " \r\n\t")});
+            try stdout.flush();
+        } else if (std.mem.eql(u8, arch, "cohere_v2")) {
+            var model = try z_infer.cohere_transcribe.CohereTranscribeModel.initFromGenericGguf(allocator, io, &g, threads);
             defer model.deinit();
 
             var res = try model.transcribe(allocator, pcm_16k, .{});

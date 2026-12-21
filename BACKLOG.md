@@ -37,7 +37,7 @@
 > **Источник готовых GGUF-весов и архитектурный ориентир:** [`handy-computer/transcribe.cpp`](https://github.com/handy-computer/transcribe.cpp) (`huggingface.co/handy-computer` — численно верифицированные GGUF для всех семейств ниже).
 - [x] **Общий Conformer/FastConformer + RNN-T/TDT/CTC блок (`src/core/conformer.zig`):** переиспользуемая база для `GigaAM v4 E2E-RNN-T`, `Cohere Transcribe 2.0 / nano`, `Parakeet`, `Canary`, `Nemotron 3.5 ASR`
 - [x] `src/models/gigaam.zig` — **`GigaAM v4 E2E-RNN-T`** (`gigaam-v4-e2e-rnnt`, `gigaam-v3-e2e-rnnt`, `gigaam-v3-ctc` + token timestamps + auto-detect в `z-infer stt`; real-weights parity pending `R-008`)
-- [ ] `src/models/cohere_transcribe.zig` — `Cohere Transcribe 2.0` / `2.0-nano` (word timestamps)
+- [x] `src/models/cohere_transcribe.zig` — `Cohere Transcribe 2.0` / `2.0-nano` (DW-sep Conv2d + RMSNorm/SwiGLU Conformer + GQA Cross-Attn KV-Cache + auto-detect в `z-infer stt`; real-weights parity & word timestamps pending `R-010`)
 - [x] `src/core/causal_lm.zig` + `src/models/qwen3_asr.zig` — `Qwen3-ASR-0.6B` / `1.7B` (переиспользуемое Qwen3 Causal LM ядро + 3×Conv2d Audio Tower + byte-level BPE для кириллицы + auto-detect в `z-infer stt`; real-weights parity pending `R-009`)
 - [ ] `src/models/qwen3_tts.zig` — `Qwen3-TTS-0.6B`
 - [ ] `src/models/higgs_stt.zig` — `Higgs Audio v3 STT` (`bosonai/higgs-audio-v3-stt`, переиспользует Whisper-энкодер из Wave 3 + `causal_lm.zig`)

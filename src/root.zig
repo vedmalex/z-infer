@@ -20,6 +20,7 @@ pub const models = struct {
     pub const whisper = @import("models/whisper.zig");
     pub const gigaam = @import("models/gigaam.zig");
     pub const qwen3_asr = @import("models/qwen3_asr.zig");
+    pub const cohere_transcribe = @import("models/cohere_transcribe.zig");
 };
 
 // Convenience top-level re-exports
@@ -37,6 +38,7 @@ pub const nemotron_diarization = models.nemotron_diarization;
 pub const whisper = models.whisper;
 pub const gigaam = models.gigaam;
 pub const qwen3_asr = models.qwen3_asr;
+pub const cohere_transcribe = models.cohere_transcribe;
 
 test {
     std.testing.refAllDecls(core.gguf);
@@ -53,4 +55,5 @@ test {
     std.testing.refAllDecls(models.whisper);
     std.testing.refAllDecls(models.gigaam);
     std.testing.refAllDecls(models.qwen3_asr);
+    std.testing.refAllDecls(models.cohere_transcribe);
 }

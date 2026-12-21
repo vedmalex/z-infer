@@ -104,3 +104,14 @@
   - `zig build dst`: `model_manager_sim` (`50×1000`) + `aosc_sim` (`50×200`) — **0 violations**.
   - `zig build release` / `zig build -Doptimize=ReleaseFast`: **exit 0**.
 - **Аудиты:** `Critic R1` (`CONCERNS` → Rev 2); parity-gate на реальном `QWEN3_ASR_GGUF` зафиксирован в `R-009`.
+
+## 2026-12-21 — Wave 4c: Cohere Transcribe 2.0 / 2.0-nano (`cohere_transcribe.zig`)
+
+- **Треки и файлы:**
+  - `W4C-A`: `src/models/cohere_transcribe.zig` (`CohereTranscribeModel`: DW-separable Conv2d subsampler `[1, T, F] -> [C, T', F'] -> [T', C*F']`, RMSNorm + Macaron SwiGLU + RoPE Conformer Encoder с `fastExp4` online softmax и `PackedAct4` `sdot.4s` + dynamic tile stealing, GQA + Cross-Attn KV-Cache Decoder с bounded `effective_max_seq` и 0 аллокаций в `decodeStep`, 30s chunking, SentencePiece detokenizer; synthetic tiny `d_model=32` end-to-end + побитовый тест `1t == 4t`).
+  - `Coord`: `src/root.zig` (`refAllDecls`), `src/main.zig` (строгий роутинг по `general.architecture` без скрытого fallback + ветка `"cohere_v2"`).
+- **Проверки (Zig `0.17.1`):**
+  - `zig build test --summary all`: **60/60 pass, 0 fail**.
+  - `zig build dst`: `model_manager_sim` (`50×1000`) + `aosc_sim` (`50×200`) — **0 violations**.
+  - `zig build release` / `zig build -Doptimize=ReleaseFast`: **exit 0**.
+- **Аудиты:** `Critic R1` (`CONCERNS` → Rev 2); parity-gate на реальном `COHERE_V2_GGUF` и word timestamps зафиксированы в `R-010`.
