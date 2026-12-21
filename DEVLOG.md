@@ -46,3 +46,19 @@
   - `zig build dst` (Debug, ReleaseFast): **50 seeds × 1000 steps, 0 violations, `xor_hash=0xeb679cf89ce4833d`**.
   - `zig build release` / `zig build -Doptimize=ReleaseFast`: **exit 0**.
 - **DA_VERIFY (`a8ca116`, `pi / openrouter/~deepseek/deepseek-flash-latest`, `thinking=high`):** 0 функциональных регрессий, 0 UB/OOB/утечек/гонок; минорные LOW-замечания (`L1`–`L7`, вкл. `R-005` в `RISK_REGISTER.md`).
+
+## 2026-12-21 — Wave 2b: Generic GGUF, SIMD Kernels, Nemotron-3-Diarization + AOSC DST
+
+- **Коммит:** `678436f` (+ close-out фиксы `L3`/`L5`/`L6` и документация).
+- **Треки и файлы:**
+  - `W2B-A`: `src/core/gguf.zig` (`GenericGguf`: zero-copy `mmap`, неограниченная таблица тензоров, KV-метаданные, checked `std.math.add` смещения, `TensorView.copyToF32`).
+  - `W2B-K`: `src/core/kernels.zig` (`@Vector(8, f32)`: `layerNorm`, точный erf `geluExactInPlace`, `softmaxInPlace`, `sigmoidInPlace`, `addBiasInPlace`).
+  - `W2B-B`: `src/models/nemotron_diarization.zig` (`NemotronDiarizer` Sortformer v3 Q8_0/F32, предвычисленный RoPE, переиспользуемый `ScratchBuf`, `stackMelFrames`, `compressSpkcacheAosc`, `probsToSegments`, `formatRttm`) + `src/dst/aosc_sim.zig`.
+  - `Coord`: `src/root.zig`, `src/main.zig` (`z-infer diarize`), `build.zig` (`aosc_sim` в `zig build dst` и `zig build test`).
+- **Проверки (Zig `0.17.1`):**
+  - `zig build test --summary all` (Debug & ReleaseFast): **30/30 pass, 0 fail**.
+  - `zig build dst` (Debug & ReleaseFast): `model_manager_sim` (`50×1000`, `0xeb679cf89ce4833d`) + `aosc_sim` (`50×200`, `0x318527f7d2d8d4b6`), **0 violations**.
+  - `zig build release` / `zig build -Doptimize=ReleaseFast`: **exit 0**.
+- **Аудиты (`678436f`):**
+  - `Perf Audit` (`vedmalex / gemini-4-neon`, `thought_level=high`): подтверждены 0 runtime trig, 0 per-layer allocs, zero-copy mmap/reshape; дорожная карта P0/P1/P2 (`PackedAct4`, blocked attention/Conv1d) готова к применению после parity на реальных весах.
+  - `DA_VERIFY` (`pi / openrouter/~deepseek/deepseek-flash-latest`, `thinking=high`): 0 функциональных дефектов/UB/OOB/утечек/гонок; `compressSpkcacheAosc` **bit-exact (`max|Δ|=0`)** против `diarize_max_engine.py`, Q8_0 vs F32 `max|Δp|=5.96e-8`, `ThreadPool` 1 vs 4 потока **bit-exact**. Parity-gate на реальном `NEMOTRON_GGUF` зафиксирован в `R-006`.

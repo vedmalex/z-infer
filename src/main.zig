@@ -288,6 +288,12 @@ fn cmdDiarize(
         }
     }
 
+    if (!std.mem.eql(u8, format, "jsonl") and !std.mem.eql(u8, format, "rttm")) {
+        try stderr.print("Invalid --format: {s} (expected 'jsonl' or 'rttm')\n", .{format});
+        try stderr.flush();
+        std.process.exit(2);
+    }
+
     if (model_path == null or audio_path == null) {
         try stderr.writeAll("diarize requires --model <gguf> and --audio <wav>\n");
         try stderr.flush();
