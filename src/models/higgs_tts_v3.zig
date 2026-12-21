@@ -2205,7 +2205,8 @@ pub const HiggsTtsV3 = struct {
         errdefer allocator.free(final_norm);
 
         const mm_rows = cfg.num_codebooks * cfg.audio_vocab_size;
-        const mm_info = try sf.requireTensor("multimodal_embedding.weight");
+        const mm_info = sf.getTensor("multimodal_embedding.weight") orelse
+            try sf.requireTensor("tied.embedding.modality_embeddings.0.embedding.weight");
         if (mm_info.dtype != .bf16) return error.UnexpectedTensorDtype;
         if (mm_info.n_dims != 2 or mm_info.dims[0] != mm_rows or mm_info.dims[1] != cfg.hidden_size) {
             return error.UnexpectedTensorShape;
