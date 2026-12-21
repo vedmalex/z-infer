@@ -15,6 +15,19 @@ pub const DEFAULT_GROUP_SIZE: usize = 64;
 pub const PREFILL_CHUNK: usize = 16;
 pub const MAX_BATCH: usize = 8;
 
+/// Automatically select safe GPU batch size from host physical RAM:
+/// <= 16 GiB -> 4 (avoids swap on 16 GiB Apple Silicon); >= 24 GiB -> 8 (full MAX_BATCH).
+pub fn autoBatchLimit() usize {
+    if (@import("builtin").os.tag == .macos) {
+        var mem_bytes: u64 = 0;
+        var len: usize = @sizeOf(u64);
+        if (std.c.sysctlbyname("hw.memsize", &mem_bytes, &len, null, 0) == 0) {
+            if (mem_bytes >= 24 * 1024 * 1024 * 1024) return MAX_BATCH;
+        }
+    }
+    return 4;
+}
+
 /// Per-group (64-element) symmetric int8 quantized activation block for `sdot.4s` SIMD.
 pub const QuantizedGroup64 = struct {
     qs: [64]i8,
@@ -3488,9 +3501,10 @@ pub const HiggsTtsV3 = struct {
             return results;
         }
 
+        const batch_limit = autoBatchLimit();
         var offset: usize = 0;
         while (offset < texts.len) {
-            const chunk_len = @min(MAX_BATCH, texts.len - offset);
+            const chunk_len = @min(batch_limit, texts.len - offset);
             if (chunk_len == 1) {
                 var item_opts = opts;
                 item_opts.seed = opts.seed +% @as(u64, offset);
