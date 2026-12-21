@@ -29,12 +29,16 @@
 - [x] **Wave 2b:** `src/models/nemotron_diarization.zig` + `src/dst/aosc_sim.zig` + CLI `z-infer diarize` — Nemotron-3-Diarization Q8_0 GGUF (`GenericGguf`, SIMD LN/GELU/softmax/sigmoid, AOSC bit-exact; real-weights parity pending `R-006`)
 
 ## Wave 3 (P1) — Q5_0 + Whisper
-- [ ] `Q5_0` SIMD-ядро в `src/core/kernels.zig`
-- [ ] `src/models/whisper.zig` — `whisper-large-v3-turbo-q5_0` (parity-тест)
-- [ ] CLI: `z-infer stt`
+- [x] `Q5_0` / `F16` SIMD-ядра (`unpackQ5_0ToI8`, `matMulQ5_0Packed4Range` `sdot.4s`, `matVecQ5_0Q8_0Range`) в `src/core/kernels.zig`
+- [x] `src/models/whisper.zig` — `whisper-large-v3-turbo-q5_0` (100% посимвольный паритет на `jfk.wav`, `20.8 s` на M1 CPU)
+- [x] CLI: `z-infer stt`
 
-## Wave 4 (P2) — Qwen3-ASR + Qwen3-TTS + Higgs Audio v3 (STT & TTS)
-- [ ] `src/models/qwen3_asr.zig` — `Qwen3-ASR-0.6B-8bit` (основная STT-модель `audiobook-studio`, замена Python+MLX с 17с холодным стартом)
+## Wave 4 (P2) — Shared Conformer+RNN-T (GigaAM v4 / Cohere 2 / Parakeet) + Qwen3-ASR + Higgs Audio v3
+> **Источник готовых GGUF-весов и архитектурный ориентир:** [`handy-computer/transcribe.cpp`](https://github.com/handy-computer/transcribe.cpp) (`huggingface.co/handy-computer` — численно верифицированные GGUF для всех семейств ниже).
+- [ ] **Общий Conformer/FastConformer + RNN-T/TDT/CTC блок (`src/core/conformer.zig`):** переиспользуемая база для `GigaAM v4 E2E-RNN-T`, `Cohere Transcribe 2.0 / nano`, `Parakeet`, `Canary`, `Nemotron 3.5 ASR`
+- [ ] `src/models/gigaam.zig` — **`GigaAM v4 E2E-RNN-T`** (`gigaam-v4-e2e-rnnt`, `gigaam-v3-e2e-rnnt`, `gigaam-v3-ctc` — лучший открытый русский STT + token timestamps)
+- [ ] `src/models/cohere_transcribe.zig` — `Cohere Transcribe 2.0` / `2.0-nano` (word timestamps)
+- [ ] `src/models/qwen3_asr.zig` — `Qwen3-ASR-0.6B-8bit` / `1.7B` (основная STT-модель `audiobook-studio`, замена Python+MLX с 17с холодным стартом)
 - [ ] `src/models/qwen3_tts.zig` — `Qwen3-TTS-0.6B`
 - [ ] `src/models/higgs_stt.zig` — `Higgs Audio v3 STT` (`bosonai/higgs-audio-v3-stt`, переиспользует Whisper-энкодер из Wave 3)
 - [ ] `src/models/higgs_tts.zig` — `Higgs TTS 3 4B` (`bosonai/higgs-tts-3-4b`, 8/6/4 bit) + CLI `z-infer tts`

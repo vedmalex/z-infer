@@ -12,6 +12,7 @@ const audio = @import("../core/audio.zig");
 const GgmlType = gguf.GgmlType;
 const BlockQ5_0 = gguf.BlockQ5_0;
 const BlockQ8_0 = gguf.BlockQ8_0;
+const PackedAct4 = kernels.PackedAct4;
 const ThreadPool = kernels.ThreadPool;
 
 pub const WhisperMagic: u32 = 0x67676d6c; // "lmgg" little-endian
@@ -19,6 +20,7 @@ pub const WhisperNFrames: usize = 3000; // 30.0 s at 100 Hz mel frames
 
 pub const WhisperError = error{
     InvalidMagic,
+    InvalidModelHeader,
     TruncatedFile,
     UnsupportedQuantVersion,
     UnsupportedDtype,
@@ -446,6 +448,15 @@ pub const WhisperModel = struct {
         }
 
         self.special = SpecialTokens.fromVocabSize(self.hparams.n_vocab);
+        if (self.special.eot >= self.hparams.n_vocab or
+            self.special.sot >= self.hparams.n_vocab or
+            self.special.translate >= self.hparams.n_vocab or
+            self.special.transcribe >= self.hparams.n_vocab or
+            self.special.not >= self.hparams.n_vocab or
+            self.special.beg >= self.hparams.n_vocab)
+        {
+            return error.InvalidModelHeader;
+        }
 
         // Mel filters: n_mel (i32), n_fft (i32), followed by n_mel * n_fft f32 values.
         const f_n_mel = try readU32(bytes, &off);
@@ -789,32 +800,64 @@ pub const WhisperModel = struct {
         defer allocator.free(k_buf);
         const v_buf = try allocator.alloc(f32, n_audio_ctx * d_audio);
         defer allocator.free(v_buf);
+        const k_hm = try allocator.alloc(f32, n_audio_ctx * d_audio);
+        defer allocator.free(k_hm);
+        const v_hm = try allocator.alloc(f32, n_audio_ctx * d_audio);
+        defer allocator.free(v_hm);
         const attn_out = try allocator.alloc(f32, n_audio_ctx * d_audio);
         defer allocator.free(attn_out);
         const mlp_mid = try allocator.alloc(f32, n_audio_ctx * 4 * d_audio);
         defer allocator.free(mlp_mid);
 
+        // Reusable PackedAct4 scratch for Q5_0 sdot.4s GEMM (max in_dim = 4 * d_audio)
+        const n_chunks = (n_audio_ctx + 3) / 4;
+        const max_blocks = if (d_audio % 32 == 0) (4 * d_audio) / 32 else 0;
+        const x_packed = try allocator.alloc(PackedAct4, n_chunks * max_blocks);
+        defer allocator.free(x_packed);
+
         for (self.enc_layers) |layer| {
             // 3a. Pre-LN1
             self.parallelLayerNorm(norm_buf, x, layer.attn_ln_w, layer.attn_ln_b, n_audio_ctx, d_audio);
 
-            // 3b. Q, K, V projections
-            self.parallelLinearBias(q_buf, norm_buf, layer.attn_q_w, layer.attn_q_b, n_audio_ctx);
-            self.parallelLinearBias(k_buf, norm_buf, layer.attn_k_w, null, n_audio_ctx);
-            self.parallelLinearBias(v_buf, norm_buf, layer.attn_v_w, layer.attn_v_b, n_audio_ctx);
+            // 3b. Q, K, V projections (quantize norm_buf ONCE if any projection is Q5_0)
+            const qkv_q5 = (d_audio % 32 == 0) and (layer.attn_q_w.dtype == .q5_0 or layer.attn_k_w.dtype == .q5_0 or layer.attn_v_w.dtype == .q5_0);
+            const qkv_packed: ?[]const PackedAct4 = if (qkv_q5) blk: {
+                const n_blk = d_audio / 32;
+                kernels.quantizeMatrixPacked4(norm_buf.ptr, x_packed.ptr, n_audio_ctx, d_audio);
+                break :blk x_packed[0 .. n_chunks * n_blk];
+            } else null;
+            self.parallelLinearBiasPacked(q_buf, norm_buf, qkv_packed, layer.attn_q_w, layer.attn_q_b, n_audio_ctx);
+            self.parallelLinearBiasPacked(k_buf, norm_buf, qkv_packed, layer.attn_k_w, null, n_audio_ctx);
+            self.parallelLinearBiasPacked(v_buf, norm_buf, qkv_packed, layer.attn_v_w, layer.attn_v_b, n_audio_ctx);
 
-            // 3c. Multi-head streaming/online softmax attention
-            self.parallelEncoderAttention(attn_out, q_buf, k_buf, v_buf, n_audio_ctx, n_head, head_dim);
+            // 3c. Multi-head streaming/online softmax attention (head-major K/V + fastExp4 + dynamic tiles)
+            self.parallelEncoderAttention(attn_out, q_buf, k_buf, v_buf, k_hm, v_hm, n_audio_ctx, n_head, head_dim);
 
-            // 3d. Output projection + residual
-            self.parallelLinearBiasResidual(x, attn_out, layer.attn_out_w, layer.attn_out_b, n_audio_ctx);
+            // 3d. Output projection + residual (reuse q_buf as tile scratch)
+            const out_packed: ?[]const PackedAct4 = if (d_audio % 32 == 0 and layer.attn_out_w.dtype == .q5_0) blk: {
+                const n_blk = d_audio / 32;
+                kernels.quantizeMatrixPacked4(attn_out.ptr, x_packed.ptr, n_audio_ctx, d_audio);
+                break :blk x_packed[0 .. n_chunks * n_blk];
+            } else null;
+            self.parallelLinearBiasResidualPacked(x, q_buf, attn_out, out_packed, layer.attn_out_w, layer.attn_out_b, n_audio_ctx);
 
             // 3e. Pre-LN2
             self.parallelLayerNorm(norm_buf, x, layer.mlp_ln_w, layer.mlp_ln_b, n_audio_ctx, d_audio);
 
             // 3f. MLP: fc1 + bias + GELU -> fc2 + bias + residual
-            self.parallelLinearBiasGelu(mlp_mid, norm_buf, layer.mlp_0_w, layer.mlp_0_b, n_audio_ctx);
-            self.parallelLinearBiasResidual(x, mlp_mid, layer.mlp_2_w, layer.mlp_2_b, n_audio_ctx);
+            const mlp0_packed: ?[]const PackedAct4 = if (d_audio % 32 == 0 and layer.mlp_0_w.dtype == .q5_0) blk: {
+                const n_blk = d_audio / 32;
+                kernels.quantizeMatrixPacked4(norm_buf.ptr, x_packed.ptr, n_audio_ctx, d_audio);
+                break :blk x_packed[0 .. n_chunks * n_blk];
+            } else null;
+            self.parallelLinearBiasGeluPacked(mlp_mid, norm_buf, mlp0_packed, layer.mlp_0_w, layer.mlp_0_b, n_audio_ctx);
+
+            const mlp2_packed: ?[]const PackedAct4 = if (d_audio % 32 == 0 and layer.mlp_2_w.dtype == .q5_0) blk: {
+                const n_blk = (4 * d_audio) / 32;
+                kernels.quantizeMatrixPacked4(mlp_mid.ptr, x_packed.ptr, n_audio_ctx, 4 * d_audio);
+                break :blk x_packed[0 .. n_chunks * n_blk];
+            } else null;
+            self.parallelLinearBiasResidualPacked(x, q_buf, mlp_mid, mlp2_packed, layer.mlp_2_w, layer.mlp_2_b, n_audio_ctx);
         }
 
         // 4. Final LayerNorm
@@ -856,11 +899,31 @@ pub const WhisperModel = struct {
         @memset(cross_k, &.{});
         @memset(cross_v, &.{});
 
+        // Quantize enc_out ONCE for all decoder layers' cross_k / cross_v Q5_0 projections
+        var any_cross_q5 = false;
+        if (d_text % 32 == 0) {
+            for (self.dec_layers) |layer| {
+                if (layer.cross_attn_k_w.dtype == .q5_0 or layer.cross_attn_v_w.dtype == .q5_0) {
+                    any_cross_q5 = true;
+                    break;
+                }
+            }
+        }
+        const enc_packed_buf = if (any_cross_q5)
+            try allocator.alloc(PackedAct4, ((n_audio_ctx + 3) / 4) * (d_text / 32))
+        else
+            try allocator.alloc(PackedAct4, 0);
+        defer allocator.free(enc_packed_buf);
+        const enc_packed: ?[]const PackedAct4 = if (any_cross_q5) blk: {
+            kernels.quantizeMatrixPacked4(enc_out.ptr, enc_packed_buf.ptr, n_audio_ctx, d_text);
+            break :blk enc_packed_buf;
+        } else null;
+
         for (self.dec_layers, 0..) |layer, l| {
             cross_k[l] = try allocator.alloc(f32, n_audio_ctx * d_text);
             cross_v[l] = try allocator.alloc(f32, n_audio_ctx * d_text);
-            self.parallelLinearBias(cross_k[l], enc_out, layer.cross_attn_k_w, null, n_audio_ctx);
-            self.parallelLinearBias(cross_v[l], enc_out, layer.cross_attn_v_w, layer.cross_attn_v_b, n_audio_ctx);
+            self.parallelLinearBiasPacked(cross_k[l], enc_out, enc_packed, layer.cross_attn_k_w, null, n_audio_ctx);
+            self.parallelLinearBiasPacked(cross_v[l], enc_out, enc_packed, layer.cross_attn_v_w, layer.cross_attn_v_b, n_audio_ctx);
         }
 
         // 2. Allocate self-attention KV-cache for all decoder layers.
@@ -893,6 +956,8 @@ pub const WhisperModel = struct {
         defer allocator.free(attn_out);
         const mlp_mid = try allocator.alloc(f32, 4 * d_text);
         defer allocator.free(mlp_mid);
+        const x_q8 = try allocator.alloc(BlockQ8_0, if (d_text % 32 == 0) (4 * d_text) / 32 else 0);
+        defer allocator.free(x_q8);
         const logits = try allocator.alloc(f32, n_vocab);
         defer allocator.free(logits);
 
@@ -921,6 +986,7 @@ pub const WhisperModel = struct {
                 prompt_buf[i],
                 pos,
                 compute_logits,
+                opts.no_timestamps,
                 n_audio_ctx,
                 n_head,
                 head_dim,
@@ -933,6 +999,7 @@ pub const WhisperModel = struct {
                 q,
                 attn_out,
                 mlp_mid,
+                x_q8,
                 logits,
             );
             pos += 1;
@@ -956,6 +1023,7 @@ pub const WhisperModel = struct {
                 next_tok,
                 pos,
                 true,
+                opts.no_timestamps,
                 n_audio_ctx,
                 n_head,
                 head_dim,
@@ -968,6 +1036,7 @@ pub const WhisperModel = struct {
                 q,
                 attn_out,
                 mlp_mid,
+                x_q8,
                 logits,
             );
             pos += 1;
@@ -981,6 +1050,7 @@ pub const WhisperModel = struct {
         tok: u32,
         pos: usize,
         compute_logits: bool,
+        no_timestamps: bool,
         n_audio_ctx: usize,
         n_head: usize,
         head_dim: usize,
@@ -993,9 +1063,11 @@ pub const WhisperModel = struct {
         q: []f32,
         attn_out: []f32,
         mlp_mid: []f32,
+        x_q8: []BlockQ8_0,
         logits: []f32,
     ) void {
         const d_text = x.len;
+        const can_q8 = (d_text % 32 == 0) and (x_q8.len >= (4 * d_text) / 32);
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
 
         // Token embedding + positional embedding
@@ -1005,32 +1077,61 @@ pub const WhisperModel = struct {
         for (self.dec_layers, 0..) |layer, l| {
             // 1. Causal Self-Attention
             kernels.layerNorm(norm, x, layer.attn_ln_w, layer.attn_ln_b, 1e-5);
+            const qkv_q8: ?[]const BlockQ8_0 = if (can_q8 and (layer.attn_q_w.dtype == .q5_0 or layer.attn_k_w.dtype == .q5_0 or layer.attn_v_w.dtype == .q5_0)) blk: {
+                kernels.quantizeRowQ8_0(norm, x_q8.ptr);
+                break :blk x_q8[0 .. d_text / 32];
+            } else null;
             const k_slot = self_k[l][pos * d_text ..][0..d_text];
             const v_slot = self_v[l][pos * d_text ..][0..d_text];
-            self.parallelLinearBias(q, norm, layer.attn_q_w, layer.attn_q_b, 1);
-            self.parallelLinearBias(k_slot, norm, layer.attn_k_w, null, 1);
-            self.parallelLinearBias(v_slot, norm, layer.attn_v_w, layer.attn_v_b, 1);
+            self.parallelMatVecBias(q, norm, qkv_q8, layer.attn_q_w, layer.attn_q_b, layer.attn_q_w.out_dim);
+            self.parallelMatVecBias(k_slot, norm, qkv_q8, layer.attn_k_w, null, layer.attn_k_w.out_dim);
+            self.parallelMatVecBias(v_slot, norm, qkv_q8, layer.attn_v_w, layer.attn_v_b, layer.attn_v_w.out_dim);
 
             singleQueryAttention(attn_out, q, self_k[l], self_v[l], pos + 1, n_head, head_dim, scale);
-            self.parallelLinearBiasResidual(x, attn_out, layer.attn_out_w, layer.attn_out_b, 1);
+            const attn_out_q8: ?[]const BlockQ8_0 = if (can_q8 and layer.attn_out_w.dtype == .q5_0) blk: {
+                kernels.quantizeRowQ8_0(attn_out, x_q8.ptr);
+                break :blk x_q8[0 .. d_text / 32];
+            } else null;
+            self.parallelMatVecBiasResidual(x, attn_out, attn_out_q8, layer.attn_out_w, layer.attn_out_b);
 
             // 2. Cross-Attention (using precomputed cross_k/cross_v)
             kernels.layerNorm(norm, x, layer.cross_attn_ln_w, layer.cross_attn_ln_b, 1e-5);
-            self.parallelLinearBias(q, norm, layer.cross_attn_q_w, layer.cross_attn_q_b, 1);
+            const cq_q8: ?[]const BlockQ8_0 = if (can_q8 and layer.cross_attn_q_w.dtype == .q5_0) blk: {
+                kernels.quantizeRowQ8_0(norm, x_q8.ptr);
+                break :blk x_q8[0 .. d_text / 32];
+            } else null;
+            self.parallelMatVecBias(q, norm, cq_q8, layer.cross_attn_q_w, layer.cross_attn_q_b, layer.cross_attn_q_w.out_dim);
 
             self.parallelSingleQueryAttention(attn_out, q, cross_k[l], cross_v[l], n_audio_ctx, n_head, head_dim, scale);
-            self.parallelLinearBiasResidual(x, attn_out, layer.cross_attn_out_w, layer.cross_attn_out_b, 1);
+            const cout_q8: ?[]const BlockQ8_0 = if (can_q8 and layer.cross_attn_out_w.dtype == .q5_0) blk: {
+                kernels.quantizeRowQ8_0(attn_out, x_q8.ptr);
+                break :blk x_q8[0 .. d_text / 32];
+            } else null;
+            self.parallelMatVecBiasResidual(x, attn_out, cout_q8, layer.cross_attn_out_w, layer.cross_attn_out_b);
 
             // 3. MLP
             kernels.layerNorm(norm, x, layer.mlp_ln_w, layer.mlp_ln_b, 1e-5);
-            self.parallelLinearBiasGelu(mlp_mid, norm, layer.mlp_0_w, layer.mlp_0_b, 1);
-            self.parallelLinearBiasResidual(x, mlp_mid, layer.mlp_2_w, layer.mlp_2_b, 1);
+            const mlp0_q8: ?[]const BlockQ8_0 = if (can_q8 and layer.mlp_0_w.dtype == .q5_0) blk: {
+                kernels.quantizeRowQ8_0(norm, x_q8.ptr);
+                break :blk x_q8[0 .. d_text / 32];
+            } else null;
+            self.parallelMatVecBiasGelu(mlp_mid, norm, mlp0_q8, layer.mlp_0_w, layer.mlp_0_b);
+            const mlp2_q8: ?[]const BlockQ8_0 = if (can_q8 and layer.mlp_2_w.dtype == .q5_0) blk: {
+                kernels.quantizeRowQ8_0(mlp_mid, x_q8.ptr);
+                break :blk x_q8[0 .. (4 * d_text) / 32];
+            } else null;
+            self.parallelMatVecBiasResidual(x, mlp_mid, mlp2_q8, layer.mlp_2_w, layer.mlp_2_b);
         }
 
         if (compute_logits) {
             kernels.layerNorm(norm, x, self.dec_ln_w, self.dec_ln_b, 1e-5);
-            // Tied output projection: decoder.token_embedding.weight (Q5_0, [d_text, n_vocab])
-            self.parallelLinearBias(logits, norm, self.dec_tok_emb, null, 1);
+            const logit_q8: ?[]const BlockQ8_0 = if (can_q8 and self.dec_tok_emb.dtype == .q5_0) blk: {
+                kernels.quantizeRowQ8_0(norm, x_q8.ptr);
+                break :blk x_q8[0 .. d_text / 32];
+            } else null;
+            // Tied output projection: when no_timestamps == true, skip timestamp rows [special.beg..]
+            const n_logits: usize = if (no_timestamps) @min(logits.len, @as(usize, self.special.beg)) else logits.len;
+            self.parallelMatVecBias(logits, norm, logit_q8, self.dec_tok_emb, null, n_logits);
         }
     }
 
@@ -1089,6 +1190,7 @@ pub const WhisperModel = struct {
                 const chunk = (c.n_tokens + n_workers - 1) / n_workers;
                 const start = wid * chunk;
                 const end = @min(c.n_tokens, start + chunk);
+                if (start >= end) return;
                 for (start..end) |t| {
                     kernels.layerNorm(
                         c.out[t * c.dim ..][0..c.dim],
@@ -1102,70 +1204,267 @@ pub const WhisperModel = struct {
         }.run, &ctx);
     }
 
-    fn parallelLinearBias(
+    fn parallelLinearBiasPacked(
         self: *WhisperModel,
         y_out: []f32,
         x_mat: []const f32,
+        x_packed: ?[]const PackedAct4,
         w: WeightMatrix,
         bias: ?[]const f32,
         n_tokens: usize,
     ) void {
+        var next_row = std.atomic.Value(usize).init(0);
         const Ctx = struct {
             y_out: []f32,
             x_mat: []const f32,
+            x_packed: ?[]const PackedAct4,
             w: WeightMatrix,
             bias: ?[]const f32,
             n_tokens: usize,
+            next_row: *std.atomic.Value(usize),
         };
-        const ctx = Ctx{ .y_out = y_out, .x_mat = x_mat, .w = w, .bias = bias, .n_tokens = n_tokens };
+        const ctx = Ctx{
+            .y_out = y_out,
+            .x_mat = x_mat,
+            .x_packed = x_packed,
+            .w = w,
+            .bias = bias,
+            .n_tokens = n_tokens,
+            .next_row = &next_row,
+        };
         self.pool.dispatch(struct {
-            fn run(raw: *const anyopaque, wid: usize, n_workers: usize) void {
+            fn run(raw: *const anyopaque, _: usize, _: usize) void {
                 const c: *const Ctx = @ptrCast(@alignCast(raw));
                 const out_dim = c.w.out_dim;
-                const chunk = (out_dim + n_workers - 1) / n_workers;
-                const r_start = wid * chunk;
-                const r_end = @min(out_dim, r_start + chunk);
-                if (r_start >= r_end) return;
+                const tile: usize = 32;
+                while (true) {
+                    const r_start = c.next_row.fetchAdd(tile, .monotonic);
+                    if (r_start >= out_dim) break;
+                    const r_end = @min(out_dim, r_start + tile);
 
-                c.w.matMulRange(c.y_out, out_dim, c.x_mat, c.n_tokens, r_start, r_end);
-                if (c.bias) |b| {
-                    for (0..c.n_tokens) |t| {
-                        const row = c.y_out[t * out_dim ..];
-                        for (r_start..r_end) |r| row[r] += b[r];
+                    if (c.w.dtype == .q5_0 and c.x_packed != null) {
+                        const blocks: [*]align(1) const BlockQ5_0 = @ptrCast(c.w.data.ptr);
+                        kernels.matMulQ5_0Packed4Range(c.y_out, out_dim, blocks, c.x_packed.?, c.n_tokens, c.w.in_dim, r_start, r_end);
+                    } else {
+                        c.w.matMulRange(c.y_out, out_dim, c.x_mat, c.n_tokens, r_start, r_end);
+                    }
+                    if (c.bias) |b| {
+                        for (0..c.n_tokens) |t| {
+                            const row = c.y_out[t * out_dim ..];
+                            for (r_start..r_end) |r| row[r] += b[r];
+                        }
                     }
                 }
             }
         }.run, &ctx);
     }
 
-    fn parallelLinearBiasGelu(
+    fn parallelLinearBiasGeluPacked(
         self: *WhisperModel,
         y_out: []f32,
         x_mat: []const f32,
+        x_packed: ?[]const PackedAct4,
         w: WeightMatrix,
         bias: []const f32,
         n_tokens: usize,
     ) void {
+        var next_row = std.atomic.Value(usize).init(0);
         const Ctx = struct {
             y_out: []f32,
             x_mat: []const f32,
+            x_packed: ?[]const PackedAct4,
             w: WeightMatrix,
             bias: []const f32,
             n_tokens: usize,
+            next_row: *std.atomic.Value(usize),
         };
-        const ctx = Ctx{ .y_out = y_out, .x_mat = x_mat, .w = w, .bias = bias, .n_tokens = n_tokens };
+        const ctx = Ctx{
+            .y_out = y_out,
+            .x_mat = x_mat,
+            .x_packed = x_packed,
+            .w = w,
+            .bias = bias,
+            .n_tokens = n_tokens,
+            .next_row = &next_row,
+        };
         self.pool.dispatch(struct {
-            fn run(raw: *const anyopaque, wid: usize, n_workers: usize) void {
+            fn run(raw: *const anyopaque, _: usize, _: usize) void {
                 const c: *const Ctx = @ptrCast(@alignCast(raw));
                 const out_dim = c.w.out_dim;
-                const chunk = (out_dim + n_workers - 1) / n_workers;
-                const r_start = wid * chunk;
-                const r_end = @min(out_dim, r_start + chunk);
-                if (r_start >= r_end) return;
+                const tile: usize = 32;
+                while (true) {
+                    const r_start = c.next_row.fetchAdd(tile, .monotonic);
+                    if (r_start >= out_dim) break;
+                    const r_end = @min(out_dim, r_start + tile);
 
-                c.w.matMulRange(c.y_out, out_dim, c.x_mat, c.n_tokens, r_start, r_end);
-                for (0..c.n_tokens) |t| {
-                    const slice = c.y_out[t * out_dim + r_start .. t * out_dim + r_end];
+                    if (c.w.dtype == .q5_0 and c.x_packed != null) {
+                        const blocks: [*]align(1) const BlockQ5_0 = @ptrCast(c.w.data.ptr);
+                        kernels.matMulQ5_0Packed4Range(c.y_out, out_dim, blocks, c.x_packed.?, c.n_tokens, c.w.in_dim, r_start, r_end);
+                    } else {
+                        c.w.matMulRange(c.y_out, out_dim, c.x_mat, c.n_tokens, r_start, r_end);
+                    }
+                    for (0..c.n_tokens) |t| {
+                        const slice = c.y_out[t * out_dim + r_start .. t * out_dim + r_end];
+                        kernels.addBiasInPlace(slice, c.bias[r_start..r_end]);
+                        kernels.geluApproxTanhInPlace(slice);
+                    }
+                }
+            }
+        }.run, &ctx);
+    }
+
+    fn parallelLinearBiasResidualPacked(
+        self: *WhisperModel,
+        residual_io: []f32,
+        tmp_out: []f32,
+        x_mat: []const f32,
+        x_packed: ?[]const PackedAct4,
+        w: WeightMatrix,
+        bias: []const f32,
+        n_tokens: usize,
+    ) void {
+        var next_row = std.atomic.Value(usize).init(0);
+        const Ctx = struct {
+            residual_io: []f32,
+            tmp_out: []f32,
+            x_mat: []const f32,
+            x_packed: ?[]const PackedAct4,
+            w: WeightMatrix,
+            bias: []const f32,
+            n_tokens: usize,
+            next_row: *std.atomic.Value(usize),
+        };
+        const ctx = Ctx{
+            .residual_io = residual_io,
+            .tmp_out = tmp_out,
+            .x_mat = x_mat,
+            .x_packed = x_packed,
+            .w = w,
+            .bias = bias,
+            .n_tokens = n_tokens,
+            .next_row = &next_row,
+        };
+        self.pool.dispatch(struct {
+            fn run(raw: *const anyopaque, _: usize, _: usize) void {
+                const c: *const Ctx = @ptrCast(@alignCast(raw));
+                const out_dim = c.w.out_dim;
+                const tile: usize = 32;
+                while (true) {
+                    const r_start = c.next_row.fetchAdd(tile, .monotonic);
+                    if (r_start >= out_dim) break;
+                    const r_end = @min(out_dim, r_start + tile);
+
+                    if (c.w.dtype == .q5_0 and c.x_packed != null) {
+                        const blocks: [*]align(1) const BlockQ5_0 = @ptrCast(c.w.data.ptr);
+                        kernels.matMulQ5_0Packed4Range(c.tmp_out, out_dim, blocks, c.x_packed.?, c.n_tokens, c.w.in_dim, r_start, r_end);
+                    } else {
+                        c.w.matMulRange(c.tmp_out, out_dim, c.x_mat, c.n_tokens, r_start, r_end);
+                    }
+                    for (0..c.n_tokens) |t| {
+                        const dst = c.residual_io[t * out_dim ..];
+                        const src = c.tmp_out[t * out_dim ..];
+                        for (r_start..r_end) |r| {
+                            dst[r] += src[r] + c.bias[r];
+                        }
+                    }
+                }
+            }
+        }.run, &ctx);
+    }
+
+    fn parallelMatVecBias(
+        self: *WhisperModel,
+        y_out: []f32,
+        x_f32: []const f32,
+        x_q8: ?[]const BlockQ8_0,
+        w: WeightMatrix,
+        bias: ?[]const f32,
+        n_rows: usize,
+    ) void {
+        var next_row = std.atomic.Value(usize).init(0);
+        const Ctx = struct {
+            y_out: []f32,
+            x_f32: []const f32,
+            x_q8: ?[]const BlockQ8_0,
+            w: WeightMatrix,
+            bias: ?[]const f32,
+            n_rows: usize,
+            next_row: *std.atomic.Value(usize),
+        };
+        const ctx = Ctx{
+            .y_out = y_out,
+            .x_f32 = x_f32,
+            .x_q8 = x_q8,
+            .w = w,
+            .bias = bias,
+            .n_rows = n_rows,
+            .next_row = &next_row,
+        };
+        self.pool.dispatch(struct {
+            fn run(raw: *const anyopaque, _: usize, _: usize) void {
+                const c: *const Ctx = @ptrCast(@alignCast(raw));
+                const tile: usize = 32;
+                while (true) {
+                    const r_start = c.next_row.fetchAdd(tile, .monotonic);
+                    if (r_start >= c.n_rows) break;
+                    const r_end = @min(c.n_rows, r_start + tile);
+
+                    if (c.w.dtype == .q5_0 and c.x_q8 != null) {
+                        const blocks: [*]align(1) const BlockQ5_0 = @ptrCast(c.w.data.ptr);
+                        kernels.matVecQ5_0Q8_0Range(c.y_out, blocks, c.x_q8.?, c.w.in_dim, r_start, r_end);
+                    } else {
+                        c.w.matMulRange(c.y_out, c.w.out_dim, c.x_f32, 1, r_start, r_end);
+                    }
+                    if (c.bias) |b| {
+                        for (r_start..r_end) |r| c.y_out[r] += b[r];
+                    }
+                }
+            }
+        }.run, &ctx);
+    }
+
+    fn parallelMatVecBiasGelu(
+        self: *WhisperModel,
+        y_out: []f32,
+        x_f32: []const f32,
+        x_q8: ?[]const BlockQ8_0,
+        w: WeightMatrix,
+        bias: []const f32,
+    ) void {
+        var next_row = std.atomic.Value(usize).init(0);
+        const Ctx = struct {
+            y_out: []f32,
+            x_f32: []const f32,
+            x_q8: ?[]const BlockQ8_0,
+            w: WeightMatrix,
+            bias: []const f32,
+            next_row: *std.atomic.Value(usize),
+        };
+        const ctx = Ctx{
+            .y_out = y_out,
+            .x_f32 = x_f32,
+            .x_q8 = x_q8,
+            .w = w,
+            .bias = bias,
+            .next_row = &next_row,
+        };
+        self.pool.dispatch(struct {
+            fn run(raw: *const anyopaque, _: usize, _: usize) void {
+                const c: *const Ctx = @ptrCast(@alignCast(raw));
+                const out_dim = c.w.out_dim;
+                const tile: usize = 32;
+                while (true) {
+                    const r_start = c.next_row.fetchAdd(tile, .monotonic);
+                    if (r_start >= out_dim) break;
+                    const r_end = @min(out_dim, r_start + tile);
+
+                    if (c.w.dtype == .q5_0 and c.x_q8 != null) {
+                        const blocks: [*]align(1) const BlockQ5_0 = @ptrCast(c.w.data.ptr);
+                        kernels.matVecQ5_0Q8_0Range(c.y_out, blocks, c.x_q8.?, c.w.in_dim, r_start, r_end);
+                    } else {
+                        c.w.matMulRange(c.y_out, out_dim, c.x_f32, 1, r_start, r_end);
+                    }
+                    const slice = c.y_out[r_start..r_end];
                     kernels.addBiasInPlace(slice, c.bias[r_start..r_end]);
                     kernels.geluApproxTanhInPlace(slice);
                 }
@@ -1173,38 +1472,54 @@ pub const WhisperModel = struct {
         }.run, &ctx);
     }
 
-    fn parallelLinearBiasResidual(
+    fn parallelMatVecBiasResidual(
         self: *WhisperModel,
         residual_io: []f32,
-        x_mat: []const f32,
+        x_f32: []const f32,
+        x_q8: ?[]const BlockQ8_0,
         w: WeightMatrix,
         bias: []const f32,
-        n_tokens: usize,
     ) void {
+        var next_row = std.atomic.Value(usize).init(0);
         const Ctx = struct {
             residual_io: []f32,
-            x_mat: []const f32,
+            x_f32: []const f32,
+            x_q8: ?[]const BlockQ8_0,
             w: WeightMatrix,
             bias: []const f32,
-            n_tokens: usize,
+            next_row: *std.atomic.Value(usize),
         };
-        const ctx = Ctx{ .residual_io = residual_io, .x_mat = x_mat, .w = w, .bias = bias, .n_tokens = n_tokens };
+        const ctx = Ctx{
+            .residual_io = residual_io,
+            .x_f32 = x_f32,
+            .x_q8 = x_q8,
+            .w = w,
+            .bias = bias,
+            .next_row = &next_row,
+        };
         self.pool.dispatch(struct {
-            fn run(raw: *const anyopaque, wid: usize, n_workers: usize) void {
+            fn run(raw: *const anyopaque, _: usize, _: usize) void {
                 const c: *const Ctx = @ptrCast(@alignCast(raw));
                 const out_dim = c.w.out_dim;
-                const in_dim = c.w.in_dim;
-                const chunk = (out_dim + n_workers - 1) / n_workers;
-                const r_start = wid * chunk;
-                const r_end = @min(out_dim, r_start + chunk);
-                if (r_start >= r_end) return;
+                const tile: usize = 32;
+                var tmp_tile: [32]f32 = undefined;
+                while (true) {
+                    const r_start = c.next_row.fetchAdd(tile, .monotonic);
+                    if (r_start >= out_dim) break;
+                    const r_end = @min(out_dim, r_start + tile);
+                    const n_r = r_end - r_start;
 
-                var r = r_start;
-                while (r < r_end) : (r += 1) {
-                    const br = c.bias[r];
-                    for (0..c.n_tokens) |t| {
-                        const val = c.w.dotRow(r, c.x_mat[t * in_dim ..][0..in_dim]) + br;
-                        c.residual_io[t * out_dim + r] += val;
+                    if (c.w.dtype == .q5_0 and c.x_q8 != null) {
+                        const blocks: [*]align(1) const BlockQ5_0 = @ptrCast(c.w.data.ptr);
+                        const n_blocks = c.w.in_dim / 32;
+                        kernels.matVecQ5_0Q8_0Range(tmp_tile[0..n_r], blocks + r_start * n_blocks, c.x_q8.?, c.w.in_dim, 0, n_r);
+                        for (0..n_r) |i| {
+                            c.residual_io[r_start + i] += tmp_tile[i] + c.bias[r_start + i];
+                        }
+                    } else {
+                        for (r_start..r_end) |r| {
+                            c.residual_io[r] += c.w.dotRow(r, c.x_f32) + c.bias[r];
+                        }
                     }
                 }
             }
@@ -1217,41 +1532,104 @@ pub const WhisperModel = struct {
         q: []const f32,
         k: []const f32,
         v: []const f32,
+        k_hm: []f32,
+        v_hm: []f32,
         n_ctx: usize,
         n_head: usize,
         head_dim: usize,
     ) void {
+        // 1. Pack K and V into head-major contiguous layout [n_head, n_ctx, head_dim]
+        {
+            var next_head = std.atomic.Value(usize).init(0);
+            const PackCtx = struct {
+                k: []const f32,
+                v: []const f32,
+                k_hm: []f32,
+                v_hm: []f32,
+                n_ctx: usize,
+                n_head: usize,
+                head_dim: usize,
+                next_head: *std.atomic.Value(usize),
+            };
+            const pctx = PackCtx{
+                .k = k,
+                .v = v,
+                .k_hm = k_hm,
+                .v_hm = v_hm,
+                .n_ctx = n_ctx,
+                .n_head = n_head,
+                .head_dim = head_dim,
+                .next_head = &next_head,
+            };
+            self.pool.dispatch(struct {
+                fn run(raw: *const anyopaque, _: usize, _: usize) void {
+                    const c: *const PackCtx = @ptrCast(@alignCast(raw));
+                    const d_model = c.n_head * c.head_dim;
+                    const head_stride = c.n_ctx * c.head_dim;
+                    while (true) {
+                        const h = c.next_head.fetchAdd(1, .monotonic);
+                        if (h >= c.n_head) break;
+                        const h_off = h * c.head_dim;
+                        const kh = c.k_hm[h * head_stride ..][0..head_stride];
+                        const vh = c.v_hm[h * head_stride ..][0..head_stride];
+                        for (0..c.n_ctx) |j| {
+                            @memcpy(kh[j * c.head_dim ..][0..c.head_dim], c.k[j * d_model + h_off ..][0..c.head_dim]);
+                            @memcpy(vh[j * c.head_dim ..][0..c.head_dim], c.v[j * d_model + h_off ..][0..c.head_dim]);
+                        }
+                    }
+                }
+            }.run, &pctx);
+        }
+
+        // 2. Dynamic tile-stealing attention over (head, 32-query tile) using head-major K/V + fastExp4
+        var next_tile = std.atomic.Value(usize).init(0);
+        const q_tile: usize = 32;
+        const n_q_tiles = (n_ctx + q_tile - 1) / q_tile;
+        const total_tiles = n_head * n_q_tiles;
         const Ctx = struct {
             out: []f32,
             q: []const f32,
-            k: []const f32,
-            v: []const f32,
+            k_hm: []const f32,
+            v_hm: []const f32,
             n_ctx: usize,
             n_head: usize,
             head_dim: usize,
+            n_q_tiles: usize,
+            total_tiles: usize,
             scale: f32,
+            next_tile: *std.atomic.Value(usize),
         };
         const ctx = Ctx{
             .out = out,
             .q = q,
-            .k = k,
-            .v = v,
+            .k_hm = k_hm,
+            .v_hm = v_hm,
             .n_ctx = n_ctx,
             .n_head = n_head,
             .head_dim = head_dim,
+            .n_q_tiles = n_q_tiles,
+            .total_tiles = total_tiles,
             .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
+            .next_tile = &next_tile,
         };
         self.pool.dispatch(struct {
-            fn run(raw: *const anyopaque, wid: usize, n_workers: usize) void {
+            fn run(raw: *const anyopaque, _: usize, _: usize) void {
                 const c: *const Ctx = @ptrCast(@alignCast(raw));
                 const d_model = c.n_head * c.head_dim;
-                var h = wid;
-                while (h < c.n_head) : (h += n_workers) {
+                const head_stride = c.n_ctx * c.head_dim;
+                while (true) {
+                    const tile_idx = c.next_tile.fetchAdd(1, .monotonic);
+                    if (tile_idx >= c.total_tiles) break;
+                    const h = tile_idx / c.n_q_tiles;
+                    const q_start = (tile_idx % c.n_q_tiles) * q_tile;
+                    const q_end = @min(c.n_ctx, q_start + q_tile);
                     const h_off = h * c.head_dim;
-                    for (0..c.n_ctx) |i| {
+                    const kh = c.k_hm[h * head_stride ..][0..head_stride];
+                    const vh = c.v_hm[h * head_stride ..][0..head_stride];
+                    for (q_start..q_end) |i| {
                         const qi = c.q[i * d_model + h_off ..][0..c.head_dim];
                         const oi = c.out[i * d_model + h_off ..][0..c.head_dim];
-                        onlineAttentionHead(oi, qi, c.k, c.v, c.n_ctx, d_model, h_off, c.head_dim, c.scale);
+                        onlineAttentionHeadContiguous(oi, qi, kh, vh, c.n_ctx, c.head_dim, c.scale);
                     }
                 }
             }
@@ -1319,6 +1697,167 @@ fn singleQueryAttention(
     for (0..n_head) |h| {
         const h_off = h * head_dim;
         onlineAttentionHead(out[h_off..][0..head_dim], q[h_off..][0..head_dim], k_cache, v_cache, n_kv, d_model, h_off, head_dim, scale);
+    }
+}
+
+/// Head-major contiguous online softmax attention processing 4 keys at a time with `fastExp4`
+/// (ZERO scalar `@exp` / `bl _expf` calls in the inner loop).
+fn onlineAttentionHeadContiguous(
+    out: []f32,
+    q: []const f32,
+    k_head: []const f32,
+    v_head: []const f32,
+    n_kv: usize,
+    head_dim: usize,
+    scale: f32,
+) void {
+    const V8 = @Vector(8, f32);
+    const V4 = @Vector(4, f32);
+    @memset(out, 0.0);
+    var m: f32 = -std.math.inf(f32);
+    var l: f32 = 0.0;
+
+    var j: usize = 0;
+    while (j + 3 < n_kv) : (j += 4) {
+        const k0 = k_head[(j + 0) * head_dim ..][0..head_dim];
+        const k1 = k_head[(j + 1) * head_dim ..][0..head_dim];
+        const k2 = k_head[(j + 2) * head_dim ..][0..head_dim];
+        const k3 = k_head[(j + 3) * head_dim ..][0..head_dim];
+
+        var d0: V8 = @splat(0.0);
+        var d1: V8 = @splat(0.0);
+        var d2: V8 = @splat(0.0);
+        var d3: V8 = @splat(0.0);
+        var d: usize = 0;
+        while (d + 7 < head_dim) : (d += 8) {
+            const qv: V8 = q[d..][0..8].*;
+            d0 = @mulAdd(V8, qv, k0[d..][0..8].*, d0);
+            d1 = @mulAdd(V8, qv, k1[d..][0..8].*, d1);
+            d2 = @mulAdd(V8, qv, k2[d..][0..8].*, d2);
+            d3 = @mulAdd(V8, qv, k3[d..][0..8].*, d3);
+        }
+        var s0: f32 = @reduce(.Add, d0);
+        var s1: f32 = @reduce(.Add, d1);
+        var s2: f32 = @reduce(.Add, d2);
+        var s3: f32 = @reduce(.Add, d3);
+        while (d < head_dim) : (d += 1) {
+            const qd = q[d];
+            s0 = @mulAdd(f32, qd, k0[d], s0);
+            s1 = @mulAdd(f32, qd, k1[d], s1);
+            s2 = @mulAdd(f32, qd, k2[d], s2);
+            s3 = @mulAdd(f32, qd, k3[d], s3);
+        }
+
+        const scores: V4 = V4{ s0, s1, s2, s3 } * @as(V4, @splat(scale));
+        const block_max = @reduce(.Max, scores);
+        const new_m = @max(m, block_max);
+
+        const w_vec = kernels.fastExp4(scores - @as(V4, @splat(new_m)));
+        const w: [4]f32 = w_vec;
+
+        const v0 = v_head[(j + 0) * head_dim ..][0..head_dim];
+        const v1 = v_head[(j + 1) * head_dim ..][0..head_dim];
+        const v2 = v_head[(j + 2) * head_dim ..][0..head_dim];
+        const v3 = v_head[(j + 3) * head_dim ..][0..head_dim];
+        const w0_v: V8 = @splat(w[0]);
+        const w1_v: V8 = @splat(w[1]);
+        const w2_v: V8 = @splat(w[2]);
+        const w3_v: V8 = @splat(w[3]);
+
+        if (new_m > m) {
+            const alpha: f32 = if (std.math.isInf(m)) 0.0 else kernels.fastExp4(@as(V4, @splat(m - new_m)))[0];
+            l = l * alpha + (w[0] + w[1] + w[2] + w[3]);
+            m = new_m;
+            const alpha_v: V8 = @splat(alpha);
+            var u: usize = 0;
+            while (u + 7 < head_dim) : (u += 8) {
+                var acc: V8 = out[u..][0..8].* * alpha_v;
+                acc = @mulAdd(V8, v0[u..][0..8].*, w0_v, acc);
+                acc = @mulAdd(V8, v1[u..][0..8].*, w1_v, acc);
+                acc = @mulAdd(V8, v2[u..][0..8].*, w2_v, acc);
+                acc = @mulAdd(V8, v3[u..][0..8].*, w3_v, acc);
+                out[u..][0..8].* = acc;
+            }
+            while (u < head_dim) : (u += 1) {
+                var acc = out[u] * alpha;
+                acc = @mulAdd(f32, v0[u], w[0], acc);
+                acc = @mulAdd(f32, v1[u], w[1], acc);
+                acc = @mulAdd(f32, v2[u], w[2], acc);
+                acc = @mulAdd(f32, v3[u], w[3], acc);
+                out[u] = acc;
+            }
+        } else {
+            l += w[0] + w[1] + w[2] + w[3];
+            var u: usize = 0;
+            while (u + 7 < head_dim) : (u += 8) {
+                var acc: V8 = out[u..][0..8].*;
+                acc = @mulAdd(V8, v0[u..][0..8].*, w0_v, acc);
+                acc = @mulAdd(V8, v1[u..][0..8].*, w1_v, acc);
+                acc = @mulAdd(V8, v2[u..][0..8].*, w2_v, acc);
+                acc = @mulAdd(V8, v3[u..][0..8].*, w3_v, acc);
+                out[u..][0..8].* = acc;
+            }
+            while (u < head_dim) : (u += 1) {
+                var acc = out[u];
+                acc = @mulAdd(f32, v0[u], w[0], acc);
+                acc = @mulAdd(f32, v1[u], w[1], acc);
+                acc = @mulAdd(f32, v2[u], w[2], acc);
+                acc = @mulAdd(f32, v3[u], w[3], acc);
+                out[u] = acc;
+            }
+        }
+    }
+
+    while (j < n_kv) : (j += 1) {
+        const kj = k_head[j * head_dim ..][0..head_dim];
+        const vj = v_head[j * head_dim ..][0..head_dim];
+        var dot_v: V8 = @splat(0.0);
+        var d: usize = 0;
+        while (d + 7 < head_dim) : (d += 8) {
+            dot_v = @mulAdd(V8, q[d..][0..8].*, kj[d..][0..8].*, dot_v);
+        }
+        var score: f32 = @reduce(.Add, dot_v);
+        while (d < head_dim) : (d += 1) {
+            score = @mulAdd(f32, q[d], kj[d], score);
+        }
+        score *= scale;
+
+        if (score > m) {
+            const alpha: f32 = if (std.math.isInf(m)) 0.0 else kernels.fastExp4(@as(V4, @splat(m - score)))[0];
+            const alpha_v: V8 = @splat(alpha);
+            l = l * alpha + 1.0;
+            m = score;
+            var u: usize = 0;
+            while (u + 7 < head_dim) : (u += 8) {
+                out[u..][0..8].* = @mulAdd(V8, out[u..][0..8].*, alpha_v, vj[u..][0..8].*);
+            }
+            while (u < head_dim) : (u += 1) {
+                out[u] = @mulAdd(f32, out[u], alpha, vj[u]);
+            }
+        } else {
+            const w: f32 = kernels.fastExp4(@as(V4, @splat(score - m)))[0];
+            const w_v: V8 = @splat(w);
+            l += w;
+            var u: usize = 0;
+            while (u + 7 < head_dim) : (u += 8) {
+                out[u..][0..8].* = @mulAdd(V8, vj[u..][0..8].*, w_v, out[u..][0..8].*);
+            }
+            while (u < head_dim) : (u += 1) {
+                out[u] = @mulAdd(f32, vj[u], w, out[u]);
+            }
+        }
+    }
+
+    if (l > 0.0) {
+        const inv_l: f32 = 1.0 / l;
+        const inv_v: V8 = @splat(inv_l);
+        var u: usize = 0;
+        while (u + 7 < head_dim) : (u += 8) {
+            out[u..][0..8].* = out[u..][0..8].* * inv_v;
+        }
+        while (u < head_dim) : (u += 1) {
+            out[u] *= inv_l;
+        }
     }
 }
 
@@ -1499,4 +2038,167 @@ test "load ggml-large-v3-turbo-q5_0.bin header and 587 tensors if present" {
     try std.testing.expectEqual(@as(u32, 128), model.hparams.n_mels);
     try std.testing.expectEqual(@as(usize, 50257), model.vocab.len);
     try std.testing.expectEqual(@as(usize, 587), model.n_tensors);
+}
+
+fn appendU32Le(list: *std.ArrayList(u8), allocator: std.mem.Allocator, val: u32) !void {
+    var buf: [4]u8 = undefined;
+    std.mem.writeInt(u32, &buf, val, .little);
+    try list.appendSlice(allocator, &buf);
+}
+
+fn appendTensor(
+    list: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+    name: []const u8,
+    dtype: GgmlType,
+    dims: []const u32,
+) !void {
+    try appendU32Le(list, allocator, @intCast(dims.len));
+    try appendU32Le(list, allocator, @intCast(name.len));
+    try appendU32Le(list, allocator, @intFromEnum(dtype));
+    var ne: usize = 1;
+    for (dims) |d| {
+        try appendU32Le(list, allocator, d);
+        ne *= d;
+    }
+    try list.appendSlice(allocator, name);
+    const nbytes = try ggmlByteSize(dtype, ne);
+    const old_len = list.items.len;
+    try list.resize(allocator, old_len + nbytes);
+    @memset(list.items[old_len..], 0);
+}
+
+test "WhisperModel synthetic tiny GGML encode/decode/multi-chunk" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Validate M4: n_vocab too small for special tokens -> error.InvalidModelHeader
+    {
+        var bad = std.ArrayList(u8).empty;
+        defer bad.deinit(allocator);
+        try appendU32Le(&bad, allocator, WhisperMagic);
+        try appendU32Le(&bad, allocator, 100); // n_vocab < special.beg
+        try appendU32Le(&bad, allocator, 2); // n_audio_ctx
+        try appendU32Le(&bad, allocator, 32); // n_audio_state
+        try appendU32Le(&bad, allocator, 2); // n_audio_head
+        try appendU32Le(&bad, allocator, 1); // n_audio_layer
+        try appendU32Le(&bad, allocator, 8); // n_text_ctx
+        try appendU32Le(&bad, allocator, 32); // n_text_state
+        try appendU32Le(&bad, allocator, 2); // n_text_head
+        try appendU32Le(&bad, allocator, 1); // n_text_layer
+        try appendU32Le(&bad, allocator, 8); // n_mels
+        try appendU32Le(&bad, allocator, 0); // ftype
+        try std.testing.expectError(error.InvalidModelHeader, WhisperModel.initFromBytes(allocator, io, bad.items, 2));
+    }
+
+    // 2. Build a complete synthetic tiny GGML Whisper model in memory (no external files)
+    const n_vocab: u32 = 51866;
+    const n_audio_ctx: u32 = 2;
+    const d_audio: u32 = 32;
+    const n_audio_head: u32 = 2;
+    const n_audio_layer: u32 = 1;
+    const n_text_ctx: u32 = 8;
+    const d_text: u32 = 32;
+    const n_text_head: u32 = 2;
+    const n_text_layer: u32 = 1;
+    const n_mels: u32 = 8;
+    const n_fft: u32 = 201;
+
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(allocator);
+
+    try appendU32Le(&buf, allocator, WhisperMagic);
+    try appendU32Le(&buf, allocator, n_vocab);
+    try appendU32Le(&buf, allocator, n_audio_ctx);
+    try appendU32Le(&buf, allocator, d_audio);
+    try appendU32Le(&buf, allocator, n_audio_head);
+    try appendU32Le(&buf, allocator, n_audio_layer);
+    try appendU32Le(&buf, allocator, n_text_ctx);
+    try appendU32Le(&buf, allocator, d_text);
+    try appendU32Le(&buf, allocator, n_text_head);
+    try appendU32Le(&buf, allocator, n_text_layer);
+    try appendU32Le(&buf, allocator, n_mels);
+    try appendU32Le(&buf, allocator, 0); // ftype
+
+    // Mel filters [n_mels, n_fft] f32
+    try appendU32Le(&buf, allocator, n_mels);
+    try appendU32Le(&buf, allocator, n_fft);
+    const f_old = buf.items.len;
+    try buf.resize(allocator, f_old + @as(usize, n_mels) * n_fft * 4);
+    @memset(buf.items[f_old..], 0);
+
+    // Vocab: 2 tokens ("hi", " ")
+    try appendU32Le(&buf, allocator, 2);
+    try appendU32Le(&buf, allocator, 2);
+    try buf.appendSlice(allocator, "hi");
+    try appendU32Le(&buf, allocator, 1);
+    try buf.appendSlice(allocator, " ");
+
+    // Encoder tensors (Q5_0 for linear layers to exercise PackedAct4 path)
+    try appendTensor(&buf, allocator, "encoder.conv1.weight", .f32, &.{ n_mels * 3, d_audio });
+    try appendTensor(&buf, allocator, "encoder.conv1.bias", .f32, &.{d_audio});
+    try appendTensor(&buf, allocator, "encoder.conv2.weight", .f32, &.{ d_audio * 3, d_audio });
+    try appendTensor(&buf, allocator, "encoder.conv2.bias", .f32, &.{d_audio});
+    try appendTensor(&buf, allocator, "encoder.positional_embedding", .f32, &.{ d_audio, n_audio_ctx });
+    try appendTensor(&buf, allocator, "encoder.ln_post.weight", .f32, &.{d_audio});
+    try appendTensor(&buf, allocator, "encoder.ln_post.bias", .f32, &.{d_audio});
+
+    try appendTensor(&buf, allocator, "encoder.blocks.0.attn_ln.weight", .f32, &.{d_audio});
+    try appendTensor(&buf, allocator, "encoder.blocks.0.attn_ln.bias", .f32, &.{d_audio});
+    try appendTensor(&buf, allocator, "encoder.blocks.0.attn.query.weight", .q5_0, &.{ d_audio, d_audio });
+    try appendTensor(&buf, allocator, "encoder.blocks.0.attn.query.bias", .f32, &.{d_audio});
+    try appendTensor(&buf, allocator, "encoder.blocks.0.attn.key.weight", .q5_0, &.{ d_audio, d_audio });
+    try appendTensor(&buf, allocator, "encoder.blocks.0.attn.value.weight", .q5_0, &.{ d_audio, d_audio });
+    try appendTensor(&buf, allocator, "encoder.blocks.0.attn.value.bias", .f32, &.{d_audio});
+    try appendTensor(&buf, allocator, "encoder.blocks.0.attn.out.weight", .q5_0, &.{ d_audio, d_audio });
+    try appendTensor(&buf, allocator, "encoder.blocks.0.attn.out.bias", .f32, &.{d_audio});
+    try appendTensor(&buf, allocator, "encoder.blocks.0.mlp_ln.weight", .f32, &.{d_audio});
+    try appendTensor(&buf, allocator, "encoder.blocks.0.mlp_ln.bias", .f32, &.{d_audio});
+    try appendTensor(&buf, allocator, "encoder.blocks.0.mlp.0.weight", .q5_0, &.{ d_audio, 4 * d_audio });
+    try appendTensor(&buf, allocator, "encoder.blocks.0.mlp.0.bias", .f32, &.{4 * d_audio});
+    try appendTensor(&buf, allocator, "encoder.blocks.0.mlp.2.weight", .q5_0, &.{ 4 * d_audio, d_audio });
+    try appendTensor(&buf, allocator, "encoder.blocks.0.mlp.2.bias", .f32, &.{d_audio});
+
+    // Decoder tensors (Q5_0 for linear layers + tied token_embedding to exercise Q8_0 GEMV path)
+    try appendTensor(&buf, allocator, "decoder.positional_embedding", .f32, &.{ d_text, n_text_ctx });
+    try appendTensor(&buf, allocator, "decoder.token_embedding.weight", .q5_0, &.{ d_text, n_vocab });
+    try appendTensor(&buf, allocator, "decoder.ln.weight", .f32, &.{d_text});
+    try appendTensor(&buf, allocator, "decoder.ln.bias", .f32, &.{d_text});
+
+    try appendTensor(&buf, allocator, "decoder.blocks.0.attn_ln.weight", .f32, &.{d_text});
+    try appendTensor(&buf, allocator, "decoder.blocks.0.attn_ln.bias", .f32, &.{d_text});
+    try appendTensor(&buf, allocator, "decoder.blocks.0.attn.query.weight", .q5_0, &.{ d_text, d_text });
+    try appendTensor(&buf, allocator, "decoder.blocks.0.attn.query.bias", .f32, &.{d_text});
+    try appendTensor(&buf, allocator, "decoder.blocks.0.attn.key.weight", .q5_0, &.{ d_text, d_text });
+    try appendTensor(&buf, allocator, "decoder.blocks.0.attn.value.weight", .q5_0, &.{ d_text, d_text });
+    try appendTensor(&buf, allocator, "decoder.blocks.0.attn.value.bias", .f32, &.{d_text});
+    try appendTensor(&buf, allocator, "decoder.blocks.0.attn.out.weight", .q5_0, &.{ d_text, d_text });
+    try appendTensor(&buf, allocator, "decoder.blocks.0.attn.out.bias", .f32, &.{d_text});
+
+    try appendTensor(&buf, allocator, "decoder.blocks.0.cross_attn_ln.weight", .f32, &.{d_text});
+    try appendTensor(&buf, allocator, "decoder.blocks.0.cross_attn_ln.bias", .f32, &.{d_text});
+    try appendTensor(&buf, allocator, "decoder.blocks.0.cross_attn.query.weight", .q5_0, &.{ d_text, d_text });
+    try appendTensor(&buf, allocator, "decoder.blocks.0.cross_attn.query.bias", .f32, &.{d_text});
+    try appendTensor(&buf, allocator, "decoder.blocks.0.cross_attn.key.weight", .q5_0, &.{ d_text, d_text });
+    try appendTensor(&buf, allocator, "decoder.blocks.0.cross_attn.value.weight", .q5_0, &.{ d_text, d_text });
+    try appendTensor(&buf, allocator, "decoder.blocks.0.cross_attn.value.bias", .f32, &.{d_text});
+    try appendTensor(&buf, allocator, "decoder.blocks.0.cross_attn.out.weight", .q5_0, &.{ d_text, d_text });
+    try appendTensor(&buf, allocator, "decoder.blocks.0.cross_attn.out.bias", .f32, &.{d_text});
+
+    try appendTensor(&buf, allocator, "decoder.blocks.0.mlp_ln.weight", .f32, &.{d_text});
+    try appendTensor(&buf, allocator, "decoder.blocks.0.mlp_ln.bias", .f32, &.{d_text});
+    try appendTensor(&buf, allocator, "decoder.blocks.0.mlp.0.weight", .q5_0, &.{ d_text, 4 * d_text });
+    try appendTensor(&buf, allocator, "decoder.blocks.0.mlp.0.bias", .f32, &.{4 * d_text});
+    try appendTensor(&buf, allocator, "decoder.blocks.0.mlp.2.weight", .q5_0, &.{ 4 * d_text, d_text });
+    try appendTensor(&buf, allocator, "decoder.blocks.0.mlp.2.bias", .f32, &.{d_text});
+
+    // n_threads = 4 > n_audio_ctx = 2 exercises M1 guard in parallelLayerNorm
+    const model = try WhisperModel.initFromBytes(allocator, io, buf.items, 4);
+    defer model.deinit();
+
+    // 960 PCM samples -> 6 frames > chunk_frames (4), exercising 2-chunk transcription
+    var pcm: [960]f32 = @splat(0.01);
+    const text = try model.transcribe(allocator, &pcm, .{ .lang = "en", .no_timestamps = true });
+    defer allocator.free(text);
+    try std.testing.expect(text.len > 0);
 }

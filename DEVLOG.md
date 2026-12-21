@@ -62,3 +62,19 @@
 - **Аудиты (`678436f`):**
   - `Perf Audit` (`vedmalex / gemini-4-neon`, `thought_level=high`): подтверждены 0 runtime trig, 0 per-layer allocs, zero-copy mmap/reshape; дорожная карта P0/P1/P2 (`PackedAct4`, blocked attention/Conv1d) готова к применению после parity на реальных весах.
   - `DA_VERIFY` (`pi / openrouter/~deepseek/deepseek-flash-latest`, `thinking=high`): 0 функциональных дефектов/UB/OOB/утечек/гонок; `compressSpkcacheAosc` **bit-exact (`max|Δ|=0`)** против `diarize_max_engine.py`, Q8_0 vs F32 `max|Δp|=5.96e-8`, `ThreadPool` 1 vs 4 потока **bit-exact**. Parity-gate на реальном `NEMOTRON_GGUF` зафиксирован в `R-006`.
+
+## 2026-12-21 — Wave 3: Q5_0/F16 SIMD Kernels (`sdot.4s`), Whisper Log-Mel, Pure-Zig Whisper (`large-v3-turbo-q5_0`)
+
+- **Коммиты:** `25dd098` (реализация Wave 3), `23080c8` (скилл `inference-optimisation`), + текущий коммит (DA_VERIFY M1–M4 + Perf Pass P0-1/P0-2/P0-3).
+- **Что реализовано:**
+  - `W3-A` / `W3P-A`: `src/core/gguf.zig` (`BlockQ5_0`, `.q5_0` `byteSize`, `asQ5_0Ptr`), `src/core/kernels.zig` (`dequantBlockQ5_0` + golden block-0 тест, branchless `unpackQ5_0ToI8`, `matMulQ5_0Packed4Range` 4×4 `sdot.4s`, `matVecQ5_0Q8_0Range`, `dotF16F32`/`matMulF16F32Range`, `geluApproxTanhInPlace` через `fastExp4`).
+  - `W3-B`: `src/core/audio.zig` (`WhisperMel`, mel-major `computeWhisperLogMel` с reflect head-pad, 30s zero tail, `f64`-аккумуляцией и нормализацией Whisper).
+  - `W3-C` / `W3P-B`: `src/models/whisper.zig` (zero-copy `mmap` legacy-GGML reader, 32-слойный Audio Encoder с head-major online softmax + `fastExp4` + dynamic tile stealing, 4-слойный Text Decoder с Cross/Self KV-Cache, tied `51866×1280` Q5_0 logits, suppression, 30s seek loop, synthetic tiny-GGML тест) + CLI `z-infer stt`.
+- **Замеры и паритет (`ggml-large-v3-turbo-q5_0.bin`, 547 MiB + `jfk.wav`, 11.0 с, Apple M1 `ReleaseFast`, `--threads 8`):**
+  - Транскрипт: **`And so, my fellow Americans, ask not what your country can do for you, ask what you can do for your country.`** (100% посимвольное совпадение с `whisper-cli -nt -l en`).
+  - Скорость (Perf Pass P0-1/2/3): **`102.81 s` (`493.1 s` user) → `20.80 s` (`76.4 s` user)** — **4.94× wall / 6.45× CPU** ускорение при сохранении 100% посимвольного паритета!
+- **Проверки (Zig `0.17.1`):**
+  - `zig build test --summary all`: **40/40 pass, 0 fail**.
+  - `zig build dst`: `model_manager_sim` (`50×1000`) + `aosc_sim` (`50×200`) — **0 violations**.
+  - `zig build release` / `zig build -Doptimize=ReleaseFast`: **exit 0**.
+- **Аудиты:** `Critic R1` (`FAIL` → Rev 2), `Perf Audit` (`vedmalex / gemini-4-neon`, `thought_level=high`), `DA_VERIFY` (`pi / openrouter/~deepseek/deepseek-flash-latest`, `thinking=high` — все M1–M4 исправлены).

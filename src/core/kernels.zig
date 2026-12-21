@@ -989,6 +989,310 @@ pub fn sigmoidInPlace(x: []f32) void {
     }
 }
 
+/// Branchless SIMD unpack of a GGML Q5_0 block (32 5-bit weights) into `@Vector(32, i8)`.
+/// Each lane is exact `((nib | (h << 4)) - 16) ∈ [-16, +15]` for direct use with `dot32i8` (`sdot.4s`).
+pub inline fn unpackQ5_0ToI8(blk: BlockQ5_0) @Vector(32, i8) {
+    const qs: @Vector(16, u8) = blk.qs;
+    const lo_nib: @Vector(16, u8) = qs & @as(@Vector(16, u8), @splat(0x0F));
+    const hi_nib: @Vector(16, u8) = qs >> @as(@Vector(16, u3), @splat(4));
+    const nibs: @Vector(32, u8) = std.simd.join(lo_nib, hi_nib);
+
+    const qh_bytes = @shuffle(u8, @as(@Vector(4, u8), blk.qh), undefined, @Vector(32, i32){
+        0, 0, 0, 0, 0, 0, 0, 0,
+        1, 1, 1, 1, 1, 1, 1, 1,
+        2, 2, 2, 2, 2, 2, 2, 2,
+        3, 3, 3, 3, 3, 3, 3, 3,
+    });
+    const bit_masks: @Vector(32, u8) = .{
+        1, 2, 4, 8, 16, 32, 64, 128,
+        1, 2, 4, 8, 16, 32, 64, 128,
+        1, 2, 4, 8, 16, 32, 64, 128,
+        1, 2, 4, 8, 16, 32, 64, 128,
+    };
+    const zero: @Vector(32, u8) = @splat(0);
+    const sixteen: @Vector(32, u8) = @splat(16);
+    const high_bit = @select(u8, (qh_bytes & bit_masks) != zero, sixteen, zero);
+    const combined: @Vector(32, u8) = nibs | high_bit;
+    return @bitCast(combined -% sixteen);
+}
+
+/// Single Q5_0 x Q8_0 dot product using `unpackQ5_0ToI8` + `dot32i8` (`sdot.4s`).
+pub inline fn dotQ5_0Q8_0(w: [*]align(1) const BlockQ5_0, x: [*]const BlockQ8_0, n_blocks: usize) f32 {
+    var sum0: f32 = 0.0;
+    var sum1: f32 = 0.0;
+    var b: usize = 0;
+    while (b + 1 < n_blocks) : (b += 2) {
+        const wb0 = w[b];
+        const xb0 = x[b];
+        const wb1 = w[b + 1];
+        const xb1 = x[b + 1];
+        const p0: f32 = @floatFromInt(dot32i8(unpackQ5_0ToI8(wb0), xb0.qs));
+        const p1: f32 = @floatFromInt(dot32i8(unpackQ5_0ToI8(wb1), xb1.qs));
+        sum0 = @mulAdd(f32, p0, @as(f32, @floatCast(wb0.d)) * @as(f32, @floatCast(xb0.d)), sum0);
+        sum1 = @mulAdd(f32, p1, @as(f32, @floatCast(wb1.d)) * @as(f32, @floatCast(xb1.d)), sum1);
+    }
+    if (b < n_blocks) {
+        const wb = w[b];
+        const xb = x[b];
+        const p: f32 = @floatFromInt(dot32i8(unpackQ5_0ToI8(wb), xb.qs));
+        sum0 = @mulAdd(f32, p, @as(f32, @floatCast(wb.d)) * @as(f32, @floatCast(xb.d)), sum0);
+    }
+    return sum0 + sum1;
+}
+
+/// 4-weight-row x 1-token Q5_0 x Q8_0 matvec micro-kernel.
+inline fn dot4x1Q5_0Q8_0(
+    w0: [*]align(1) const BlockQ5_0,
+    w1: [*]align(1) const BlockQ5_0,
+    w2: [*]align(1) const BlockQ5_0,
+    w3: [*]align(1) const BlockQ5_0,
+    x0: [*]const BlockQ8_0,
+    n_blocks: usize,
+) @Vector(4, f32) {
+    var acc: @Vector(4, f32) = @splat(0.0);
+    var b: usize = 0;
+    while (b < n_blocks) : (b += 1) {
+        const xb = x0[b];
+        const xq: @Vector(32, i8) = xb.qs;
+        const xd: @Vector(4, f32) = @splat(@as(f32, @floatCast(xb.d)));
+        const wb0 = w0[b];
+        const wb1 = w1[b];
+        const wb2 = w2[b];
+        const wb3 = w3[b];
+        const wd: @Vector(4, f32) = .{
+            @floatCast(wb0.d),
+            @floatCast(wb1.d),
+            @floatCast(wb2.d),
+            @floatCast(wb3.d),
+        };
+        const iv: @Vector(4, i32) = .{
+            dot32i8(unpackQ5_0ToI8(wb0), xq),
+            dot32i8(unpackQ5_0ToI8(wb1), xq),
+            dot32i8(unpackQ5_0ToI8(wb2), xq),
+            dot32i8(unpackQ5_0ToI8(wb3), xq),
+        };
+        acc = @mulAdd(@Vector(4, f32), @floatFromInt(iv), wd * xd, acc);
+    }
+    return acc;
+}
+
+/// 4-row register-blocked Q5_0 x Q8_0 GEMV (for Whisper decoder & tied vocab logits).
+pub fn matVecQ5_0Q8_0Range(
+    y_out: []f32,
+    w_blocks: [*]align(1) const BlockQ5_0,
+    x_q8: []const BlockQ8_0,
+    in_dim: usize,
+    row_start: usize,
+    row_end: usize,
+) void {
+    std.debug.assert(in_dim % 32 == 0);
+    const n_blocks = in_dim / 32;
+    std.debug.assert(x_q8.len >= n_blocks);
+    var r = row_start;
+    while (r + 3 < row_end) : (r += 4) {
+        const v: [4]f32 = dot4x1Q5_0Q8_0(
+            w_blocks + r * n_blocks,
+            w_blocks + (r + 1) * n_blocks,
+            w_blocks + (r + 2) * n_blocks,
+            w_blocks + (r + 3) * n_blocks,
+            x_q8.ptr,
+            n_blocks,
+        );
+        y_out[r] = v[0];
+        y_out[r + 1] = v[1];
+        y_out[r + 2] = v[2];
+        y_out[r + 3] = v[3];
+    }
+    while (r < row_end) : (r += 1) {
+        y_out[r] = dotQ5_0Q8_0(w_blocks + r * n_blocks, x_q8.ptr, n_blocks);
+    }
+}
+
+/// 4-weight-row x 4-token Q5_0 GEMM micro-kernel over SoA `PackedAct4`.
+/// Unpacks each `BlockQ5_0` once per 4 tokens and uses `dot32i8` (`sdot.4s`).
+inline fn dot4x4Q5_0Packed4(
+    w0: [*]align(1) const BlockQ5_0,
+    w1: [*]align(1) const BlockQ5_0,
+    w2: [*]align(1) const BlockQ5_0,
+    w3: [*]align(1) const BlockQ5_0,
+    x_chunk: [*]const PackedAct4,
+    n_blocks: usize,
+) [4]@Vector(4, f32) {
+    var acc0: @Vector(4, f32) = @splat(0.0);
+    var acc1: @Vector(4, f32) = @splat(0.0);
+    var acc2: @Vector(4, f32) = @splat(0.0);
+    var acc3: @Vector(4, f32) = @splat(0.0);
+
+    var b: usize = 0;
+    while (b < n_blocks) : (b += 1) {
+        const xp = &x_chunk[b];
+        const xd = xp.d;
+        const xq0: @Vector(32, i8) = xp.qs[0];
+        const xq1: @Vector(32, i8) = xp.qs[1];
+        const xq2: @Vector(32, i8) = xp.qs[2];
+        const xq3: @Vector(32, i8) = xp.qs[3];
+
+        inline for (.{ w0, w1, w2, w3 }, .{ &acc0, &acc1, &acc2, &acc3 }) |wp, acc| {
+            const wb = wp[b];
+            const wq = unpackQ5_0ToI8(wb);
+            const wd: @Vector(4, f32) = @splat(@as(f32, @floatCast(wb.d)));
+            const iv: @Vector(4, i32) = .{
+                dot32i8(wq, xq0),
+                dot32i8(wq, xq1),
+                dot32i8(wq, xq2),
+                dot32i8(wq, xq3),
+            };
+            acc.* = @mulAdd(@Vector(4, f32), @floatFromInt(iv), wd * xd, acc.*);
+        }
+    }
+    return .{ acc0, acc1, acc2, acc3 };
+}
+
+inline fn dot2x4Q5_0Packed4(
+    w0: [*]align(1) const BlockQ5_0,
+    w1: [*]align(1) const BlockQ5_0,
+    x_chunk: [*]const PackedAct4,
+    n_blocks: usize,
+) struct { @Vector(4, f32), @Vector(4, f32) } {
+    var acc0: @Vector(4, f32) = @splat(0.0);
+    var acc1: @Vector(4, f32) = @splat(0.0);
+
+    var b: usize = 0;
+    while (b < n_blocks) : (b += 1) {
+        const xp = &x_chunk[b];
+        const xd = xp.d;
+        const xq0: @Vector(32, i8) = xp.qs[0];
+        const xq1: @Vector(32, i8) = xp.qs[1];
+        const xq2: @Vector(32, i8) = xp.qs[2];
+        const xq3: @Vector(32, i8) = xp.qs[3];
+
+        const wb0 = w0[b];
+        const wq0 = unpackQ5_0ToI8(wb0);
+        const wd0: @Vector(4, f32) = @splat(@as(f32, @floatCast(wb0.d)));
+        const iv0: @Vector(4, i32) = .{
+            dot32i8(wq0, xq0),
+            dot32i8(wq0, xq1),
+            dot32i8(wq0, xq2),
+            dot32i8(wq0, xq3),
+        };
+        acc0 = @mulAdd(@Vector(4, f32), @floatFromInt(iv0), wd0 * xd, acc0);
+
+        const wb1 = w1[b];
+        const wq1 = unpackQ5_0ToI8(wb1);
+        const wd1: @Vector(4, f32) = @splat(@as(f32, @floatCast(wb1.d)));
+        const iv1: @Vector(4, i32) = .{
+            dot32i8(wq1, xq0),
+            dot32i8(wq1, xq1),
+            dot32i8(wq1, xq2),
+            dot32i8(wq1, xq3),
+        };
+        acc1 = @mulAdd(@Vector(4, f32), @floatFromInt(iv1), wd1 * xd, acc1);
+    }
+    return .{ acc0, acc1 };
+}
+
+inline fn dot1x4Q5_0Packed4(
+    w0: [*]align(1) const BlockQ5_0,
+    x_chunk: [*]const PackedAct4,
+    n_blocks: usize,
+) @Vector(4, f32) {
+    var acc0: @Vector(4, f32) = @splat(0.0);
+    var b: usize = 0;
+    while (b < n_blocks) : (b += 1) {
+        const xp = &x_chunk[b];
+        const wb0 = w0[b];
+        const wq0 = unpackQ5_0ToI8(wb0);
+        const wd0: @Vector(4, f32) = @splat(@as(f32, @floatCast(wb0.d)));
+        const iv0: @Vector(4, i32) = .{
+            dot32i8(wq0, xp.qs[0]),
+            dot32i8(wq0, xp.qs[1]),
+            dot32i8(wq0, xp.qs[2]),
+            dot32i8(wq0, xp.qs[3]),
+        };
+        acc0 = @mulAdd(@Vector(4, f32), @floatFromInt(iv0), wd0 * xp.d, acc0);
+    }
+    return acc0;
+}
+
+/// 4-row x 4-token register-blocked Q5_0 x PackedAct4 GEMM using `unpackQ5_0ToI8` + `dot32i8`.
+pub fn matMulQ5_0Packed4Range(
+    y_out: []f32,
+    y_stride: usize,
+    w_blocks: [*]align(1) const BlockQ5_0,
+    x_packed: []const PackedAct4,
+    n_tokens: usize,
+    in_dim: usize,
+    row_start: usize,
+    row_end: usize,
+) void {
+    std.debug.assert(in_dim % 32 == 0);
+    const n_blocks = in_dim / 32;
+    const total_chunks = (n_tokens + 3) / 4;
+    var r = row_start;
+    while (r + 3 < row_end) : (r += 4) {
+        const w0 = w_blocks + r * n_blocks;
+        const w1 = w_blocks + (r + 1) * n_blocks;
+        const w2 = w_blocks + (r + 2) * n_blocks;
+        const w3 = w_blocks + (r + 3) * n_blocks;
+        var c: usize = 0;
+        while (c < total_chunks) : (c += 1) {
+            const res = dot4x4Q5_0Packed4(w0, w1, w2, w3, x_packed.ptr + c * n_blocks, n_blocks);
+            const a0: [4]f32 = res[0];
+            const a1: [4]f32 = res[1];
+            const a2: [4]f32 = res[2];
+            const a3: [4]f32 = res[3];
+            const base_t = c * 4;
+            if (base_t + 4 <= n_tokens) {
+                inline for (0..4) |k| {
+                    const dst = y_out.ptr + (base_t + k) * y_stride + r;
+                    dst[0] = a0[k];
+                    dst[1] = a1[k];
+                    dst[2] = a2[k];
+                    dst[3] = a3[k];
+                }
+            } else {
+                inline for (0..4) |k| {
+                    if (base_t + k < n_tokens) {
+                        const dst = y_out.ptr + (base_t + k) * y_stride + r;
+                        dst[0] = a0[k];
+                        dst[1] = a1[k];
+                        dst[2] = a2[k];
+                        dst[3] = a3[k];
+                    }
+                }
+            }
+        }
+    }
+    while (r + 1 < row_end) : (r += 2) {
+        const w0 = w_blocks + r * n_blocks;
+        const w1 = w_blocks + (r + 1) * n_blocks;
+        var c: usize = 0;
+        while (c < total_chunks) : (c += 1) {
+            const res = dot2x4Q5_0Packed4(w0, w1, x_packed.ptr + c * n_blocks, n_blocks);
+            const a0: [4]f32 = res[0];
+            const a1: [4]f32 = res[1];
+            const base_t = c * 4;
+            inline for (0..4) |k| {
+                if (base_t + k < n_tokens) {
+                    y_out[(base_t + k) * y_stride + r] = a0[k];
+                    y_out[(base_t + k) * y_stride + r + 1] = a1[k];
+                }
+            }
+        }
+    }
+    if (r < row_end) {
+        const w0 = w_blocks + r * n_blocks;
+        var c: usize = 0;
+        while (c < total_chunks) : (c += 1) {
+            const a0: [4]f32 = dot1x4Q5_0Packed4(w0, x_packed.ptr + c * n_blocks, n_blocks);
+            const base_t = c * 4;
+            inline for (0..4) |k| {
+                if (base_t + k < n_tokens) y_out[(base_t + k) * y_stride + r] = a0[k];
+            }
+        }
+    }
+}
+
 /// Dequantize a single GGML Q5_0 block (32 weights) into `out`.
 /// Exact GGML Q5_0 layout: low nibbles + qh[0..15] -> out[0..16], high nibbles + qh[16..31] -> out[16..32].
 pub fn dequantBlockQ5_0(blk: BlockQ5_0, out: *[32]f32) void {
@@ -1113,17 +1417,15 @@ pub fn matMulF16F32Range(
 }
 
 /// Tanh-approximated GELU in-place: 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
-/// Uses @Vector(8, f32) + scalar tail (matching ggml_gelu).
+/// Uses branchless `geluTanh4` (`fastExp4`, 0 libm `expf` calls) + scalar tail (matching ggml_gelu).
 pub fn geluApproxTanhInPlace(x: []f32) void {
-    const V8 = @Vector(8, f32);
-    const c1: V8 = @splat(1.5957691216057308); // 2 * sqrt(2 / pi)
-    const c2: V8 = @splat(0.07135481627260025); // 2 * sqrt(2 / pi) * 0.044715
-    const one_v: V8 = @splat(1.0);
     var i: usize = 0;
     while (i + 7 < x.len) : (i += 8) {
-        const v: V8 = x[i..][0..8].*;
-        const neg_2y = -(v * @mulAdd(V8, v * v, c2, c1));
-        x[i..][0..8].* = v / (one_v + @exp(neg_2y));
+        x[i..][0..4].* = geluTanh4(x[i..][0..4].*);
+        x[i + 4 ..][0..4].* = geluTanh4(x[i + 4 ..][0..4].*);
+    }
+    while (i + 3 < x.len) : (i += 4) {
+        x[i..][0..4].* = geluTanh4(x[i..][0..4].*);
     }
     while (i < x.len) : (i += 1) {
         x[i] = geluTanh(x[i]);
@@ -1419,5 +1721,124 @@ test "geluApproxTanhInPlace at {-2, -1, 0, 1, 2} (SIMD + scalar tail)" {
     for (0..5) |i| {
         try std.testing.expectApproxEqAbs(expected[i], buf[i], 1e-5);
         try std.testing.expectApproxEqAbs(expected[i], buf[8 + i], 1e-5);
+    }
+}
+
+test "dequantBlockQ5_0 golden block-0 (encoder.blocks.0.attn.out.weight)" {
+    const exps = [8]i32{ 6, -3, 12, -10, 6, 14, 0, 4 };
+    const golden = [8]f32{ 0.00490379, -0.0024519, 0.00980759, -0.00817299, 0.00490379, 0.01144218, 0.0, 0.0032692 };
+
+    var blk = BlockQ5_0{
+        .d = @as(f16, 0.0008172988891601562),
+        .qh = .{ 0x00, 0xf1, 0x2c, 0x18 },
+        .qs = @splat(0),
+    };
+    var qh_lo: u8 = 0;
+    for (0..8) |j| {
+        const u: u32 = @intCast(exps[j] + 16);
+        blk.qs[j] = @intCast(u & 0x0F);
+        if (((u >> 4) & 1) != 0) qh_lo |= (@as(u8, 1) << @intCast(j));
+    }
+    blk.qh[0] = qh_lo;
+
+    var out: [32]f32 = undefined;
+    dequantBlockQ5_0(blk, &out);
+    for (0..8) |j| {
+        try std.testing.expectApproxEqAbs(golden[j], out[j], 1e-7);
+    }
+}
+
+test "unpackQ5_0ToI8 bit-exact parity with dequantBlockQ5_0 across all 32 lanes" {
+    var blk = BlockQ5_0{
+        .d = @floatCast(@as(f32, 1.0)),
+        .qh = .{ 0, 0, 0, 0 },
+        .qs = @splat(0),
+    };
+    var qh_u32: u32 = 0;
+    for (0..16) |j| {
+        const v0: u32 = @intCast(j); // 0..15 -> -16..-1
+        const v1: u32 = @intCast(j + 16); // 16..31 -> 0..+15
+        blk.qs[j] = @intCast((v0 & 0x0F) | ((v1 & 0x0F) << 4));
+        if ((v0 & 0x10) != 0) qh_u32 |= (@as(u32, 1) << @intCast(j));
+        if ((v1 & 0x10) != 0) qh_u32 |= (@as(u32, 1) << @intCast(j + 16));
+    }
+    std.mem.writeInt(u32, &blk.qh, qh_u32, .little);
+
+    var deq: [32]f32 = undefined;
+    dequantBlockQ5_0(blk, &deq);
+    const unpacked: [32]i8 = unpackQ5_0ToI8(blk);
+    for (0..32) |i| {
+        try std.testing.expectEqual(@as(i8, @intCast(@as(i32, @intCast(i)) - 16)), unpacked[i]);
+        try std.testing.expectEqual(@as(f32, @floatFromInt(unpacked[i])), deq[i]);
+    }
+}
+
+test "matMulQ5_0Packed4Range and matVecQ5_0Q8_0Range parity with matMulQ5_0F32Range" {
+    const n_rows: usize = 7; // exercises 4-row + 2-row + 1-row tails
+    const n_tokens: usize = 5; // exercises full 4-token chunk + 1-token tail
+    const in_dim: usize = 64;
+    const n_blocks = in_dim / 32;
+
+    var w_blocks: [n_rows * n_blocks]BlockQ5_0 = undefined;
+    for (0..n_rows) |r| {
+        for (0..n_blocks) |b| {
+            var blk = BlockQ5_0{
+                .d = @floatCast(@as(f32, 0.05) + @as(f32, @floatFromInt(r * n_blocks + b)) * 0.01),
+                .qh = .{ 0, 0, 0, 0 },
+                .qs = @splat(0),
+            };
+            var qh_u32: u32 = 0;
+            for (0..16) |j| {
+                const v0: u32 = @intCast((r * 7 + b * 13 + j * 3) % 32);
+                const v1: u32 = @intCast((r * 11 + b * 5 + j * 7 + 16) % 32);
+                blk.qs[j] = @intCast((v0 & 0x0F) | ((v1 & 0x0F) << 4));
+                if ((v0 & 0x10) != 0) qh_u32 |= (@as(u32, 1) << @intCast(j));
+                if ((v1 & 0x10) != 0) qh_u32 |= (@as(u32, 1) << @intCast(j + 16));
+            }
+            std.mem.writeInt(u32, &blk.qh, qh_u32, .little);
+            w_blocks[r * n_blocks + b] = blk;
+        }
+    }
+
+    var x_f32: [n_tokens * in_dim]f32 = undefined;
+    for (0..n_tokens) |t| {
+        for (0..in_dim) |k| {
+            x_f32[t * in_dim + k] = @sin(@as(f32, @floatFromInt(t * in_dim + k)) * 0.17 + 0.3);
+        }
+    }
+
+    var y_ref: [n_tokens * n_rows]f32 = @splat(0.0);
+    matMulQ5_0F32Range(&y_ref, n_rows, &w_blocks, &x_f32, n_tokens, in_dim, 0, n_rows);
+
+    // Packed4 GEMM
+    var x_packed: [((n_tokens + 3) / 4) * n_blocks]PackedAct4 = undefined;
+    quantizeMatrixPacked4(&x_f32, &x_packed, n_tokens, in_dim);
+    var y_packed: [n_tokens * n_rows]f32 = @splat(0.0);
+    matMulQ5_0Packed4Range(&y_packed, n_rows, &w_blocks, &x_packed, n_tokens, in_dim, 0, n_rows);
+
+    const cos_packed = dotF32(&y_ref, &y_packed) / (@sqrt(dotF32(&y_ref, &y_ref)) * @sqrt(dotF32(&y_packed, &y_packed)));
+    try std.testing.expect(cos_packed >= 0.9995);
+
+    // Q8_0 GEMV (token 0)
+    var x_q8: [n_blocks]BlockQ8_0 = undefined;
+    quantizeRowQ8_0(x_f32[0..in_dim], &x_q8);
+    var y_vec: [n_rows]f32 = @splat(0.0);
+    matVecQ5_0Q8_0Range(&y_vec, &w_blocks, &x_q8, in_dim, 0, n_rows);
+
+    const y_ref0 = y_ref[0..n_rows];
+    const cos_vec = dotF32(y_ref0, &y_vec) / (@sqrt(dotF32(y_ref0, y_ref0)) * @sqrt(dotF32(&y_vec, &y_vec)));
+    try std.testing.expect(cos_vec >= 0.9995);
+}
+
+test "fastExp4 matches @exp across [-20.0, 20.0] with rel_err < 1e-4" {
+    var x: f32 = -20.0;
+    while (x <= 20.0) : (x += 0.25) {
+        const v: @Vector(4, f32) = .{ x, x + 0.0625, x + 0.125, x + 0.1875 };
+        const got: [4]f32 = fastExp4(v);
+        const ref: [4]f32 = @as(@Vector(4, f32), @exp(v));
+        for (0..4) |k| {
+            const rel_err = @abs(got[k] - ref[k]) / ref[k];
+            try std.testing.expect(rel_err < 1e-4);
+        }
     }
 }

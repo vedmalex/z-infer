@@ -4,11 +4,11 @@
 workflow_state:
   workflow: wave-coding
   wave: W3
-  phase: IMPLEMENTATION
+  phase: CLOSED
   plan_gate: APPROVED
   critic_r1: ADDRESSED (FAIL -> Rev 2 fixes H1-H6, M1-M7, L1-L6)
-  perf_audit: PENDING
-  da_verify: PENDING
+  perf_audit: DONE (neon high -> 102.8s -> 20.8s, 4.94x wall / 6.45x CPU)
+  da_verify: CLOSED (M1-M4 fixed, 40/40 pass, 100% jfk.wav parity)
   dev_model: vedmalex/gemini-4-neon
   perf_model: vedmalex/gemini-4-neon (thought_level=high)
   critic_model: pi/openrouter/~deepseek/deepseek-flash-latest (thinking=high)
