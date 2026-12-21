@@ -32,7 +32,65 @@ pub const SynthesizeOptions = struct {
     temperature: f32 = 0.8,
     top_k: usize = 50,
     seed: u64 = 42,
+    ref_text: ?[]const u8 = null,
+    ref_codes: ?[]const [NUM_CODEBOOKS]u32 = null,
 };
+
+/// Pure-Zig loader for NumPy `.npy` (v1/v2) 2D `[T, 8]` int32/uint32/int64 reference voice codes.
+pub fn loadRefCodesNpy(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+) ![][NUM_CODEBOOKS]u32 {
+    const file = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only });
+    defer file.close(io);
+
+    const stat = try file.stat(io);
+    const file_size: usize = std.math.cast(usize, stat.size) orelse return error.InvalidNpy;
+    if (file_size < 16) return error.InvalidNpy;
+
+    const buf = try allocator.alloc(u8, file_size);
+    defer allocator.free(buf);
+    const n_read = try file.readPositionalAll(io, buf, 0);
+    if (n_read != file_size) return error.InvalidNpy;
+
+    if (!std.mem.eql(u8, buf[0..6], "\x93NUMPY")) return error.InvalidNpy;
+    const major = buf[6];
+    const header_len: usize = if (major == 1)
+        std.mem.readInt(u16, buf[8..10], .little)
+    else if (major == 2)
+        std.mem.readInt(u32, buf[8..12], .little)
+    else
+        return error.UnsupportedNpyVersion;
+    const data_offset: usize = (if (major == 1) @as(usize, 10) else @as(usize, 12)) + header_len;
+    if (data_offset > file_size) return error.InvalidNpy;
+
+    const header = buf[(if (major == 1) @as(usize, 10) else @as(usize, 12))..data_offset];
+    const is_i4 = std.mem.indexOf(u8, header, "'<i4'") != null or std.mem.indexOf(u8, header, "'<u4'") != null;
+    const is_i8 = std.mem.indexOf(u8, header, "'<i8'") != null or std.mem.indexOf(u8, header, "'<u8'") != null;
+    if (!is_i4 and !is_i8) return error.UnsupportedNpyDtype;
+
+    const elem_size: usize = if (is_i4) 4 else 8;
+    const payload = buf[data_offset..];
+    const total_elems = payload.len / elem_size;
+    if (total_elems == 0 or total_elems % NUM_CODEBOOKS != 0) return error.InvalidNpyShape;
+    const n_frames = total_elems / NUM_CODEBOOKS;
+
+    const out = try allocator.alloc([NUM_CODEBOOKS]u32, n_frames);
+    errdefer allocator.free(out);
+
+    for (0..n_frames) |t| {
+        for (0..NUM_CODEBOOKS) |cb| {
+            const off = (t * NUM_CODEBOOKS + cb) * elem_size;
+            const raw: u32 = if (is_i4)
+                @intCast(@max(@as(i32, 0), std.mem.readInt(i32, payload[off..][0..4], .little)))
+            else
+                @intCast(@max(@as(i64, 0), std.mem.readInt(i64, payload[off..][0..8], .little)));
+            out[t][cb] = raw;
+        }
+    }
+    return out;
+}
 
 pub const SynthesizeResult = struct {
     pcm: []f32,
@@ -921,20 +979,46 @@ pub const HiggsTtsV3 = struct {
         text: []const u8,
         opts: SynthesizeOptions,
     ) !SynthesizeResult {
-        const prompt = try std.fmt.allocPrint(
-            allocator,
-            "<|tts|><|text|>{s}<|audio|>",
-            .{text},
-        );
-        defer allocator.free(prompt);
+        const use_ref = (opts.ref_text != null and opts.ref_codes != null and opts.ref_codes.?.len > 0);
 
-        const prompt_tokens = try self.tokenizer.encode(allocator, prompt);
-        defer allocator.free(prompt_tokens);
+        var prefix_tokens: []u32 = &.{};
+        defer if (prefix_tokens.len > 0) allocator.free(prefix_tokens);
+        var suffix_tokens: []u32 = &.{};
+        defer if (suffix_tokens.len > 0) allocator.free(suffix_tokens);
 
-        if (prompt_tokens.len == 0) return error.EmptyPrompt;
+        var ref_delayed_len: usize = 0;
+        if (use_ref) {
+            const prefix_str = try std.fmt.allocPrint(
+                allocator,
+                "<|tts|><|ref_text|>{s}<|ref_audio|>",
+                .{opts.ref_text.?},
+            );
+            defer allocator.free(prefix_str);
+            prefix_tokens = try self.tokenizer.encode(allocator, prefix_str);
+
+            const suffix_str = try std.fmt.allocPrint(
+                allocator,
+                "<|text|>{s}<|audio|>",
+                .{text},
+            );
+            defer allocator.free(suffix_str);
+            suffix_tokens = try self.tokenizer.encode(allocator, suffix_str);
+            ref_delayed_len = opts.ref_codes.?.len + NUM_CODEBOOKS;
+        } else {
+            const prompt = try std.fmt.allocPrint(
+                allocator,
+                "<|tts|><|text|>{s}<|audio|>",
+                .{text},
+            );
+            defer allocator.free(prompt);
+            suffix_tokens = try self.tokenizer.encode(allocator, prompt);
+        }
+
+        const total_prompt_len = prefix_tokens.len + ref_delayed_len + suffix_tokens.len;
+        if (total_prompt_len == 0) return error.EmptyPrompt;
 
         const max_decode_steps = opts.max_frames + NUM_CODEBOOKS;
-        const max_seq = prompt_tokens.len + max_decode_steps + 1;
+        const max_seq = total_prompt_len + max_decode_steps + 1;
 
         var rope = try conformer.RopeTable.init(allocator, max_seq, self.config.head_dim, self.config.rope_theta);
         defer rope.deinit(allocator);
@@ -948,10 +1032,35 @@ pub const HiggsTtsV3 = struct {
         self.pool.beginBurst();
         defer self.pool.endBurst();
 
-        // 1. Prefill prompt tokens
-        for (prompt_tokens, 0..) |tok_id, pos| {
+        // 1. Prefill prompt tokens (optional reference voice prefix + delayed ref codes + target text)
+        var pos: usize = 0;
+        for (prefix_tokens) |tok_id| {
             self.embed_tokens.lookupRow(@as(usize, tok_id), scratch.hidden);
             self.forwardStep(pos, &rope, &kv, &scratch);
+            pos += 1;
+        }
+        if (use_ref) {
+            const rc = opts.ref_codes.?;
+            for (0..ref_delayed_len) |t| {
+                var delayed_frame: [NUM_CODEBOOKS]u32 = undefined;
+                for (0..NUM_CODEBOOKS) |cb| {
+                    if (t < cb) {
+                        delayed_frame[cb] = BOC_ID;
+                    } else if (t - cb < rc.len) {
+                        delayed_frame[cb] = rc[t - cb][cb];
+                    } else {
+                        delayed_frame[cb] = EOC_ID;
+                    }
+                }
+                self.accumulateAudioFeedback(delayed_frame, scratch.hidden);
+                self.forwardStep(pos, &rope, &kv, &scratch);
+                pos += 1;
+            }
+        }
+        for (suffix_tokens) |tok_id| {
+            self.embed_tokens.lookupRow(@as(usize, tok_id), scratch.hidden);
+            self.forwardStep(pos, &rope, &kv, &scratch);
+            pos += 1;
         }
 
         // 2. Autoregressive audio decode with MusicGen delay pattern [0, 1, ..., 7]
@@ -1005,28 +1114,49 @@ pub const HiggsTtsV3 = struct {
 
             if (step + 1 < max_decode_steps) {
                 self.accumulateAudioFeedback(c, scratch.hidden);
-                self.forwardStep(prompt_tokens.len + step, &rope, &kv, &scratch);
+                self.forwardStep(total_prompt_len + step, &rope, &kv, &scratch);
             }
         }
 
-        // 3. Remove delay pattern shift: aligned_codes[f][cb] = clamp(raw_codes[f + cb][cb], 0..1023)
-        const n_frames: usize = if (raw_codes.items.len >= NUM_CODEBOOKS)
+        // 3. Remove delay pattern shift and keep only frames where all 8 codebooks are in 0..1023
+        // (matching `revert_delay_pattern` in `higgs_max_engine.py:151` — prevents EOC/BOC tail pop).
+        const max_frames_out: usize = if (raw_codes.items.len >= NUM_CODEBOOKS)
             raw_codes.items.len - (NUM_CODEBOOKS - 1)
         else
             0;
 
-        const aligned_codes = try allocator.alloc([NUM_CODEBOOKS]u32, n_frames);
-        defer allocator.free(aligned_codes);
+        var aligned_list: std.ArrayList([NUM_CODEBOOKS]u32) = .empty;
+        defer aligned_list.deinit(allocator);
+        try aligned_list.ensureTotalCapacity(allocator, max_frames_out);
 
-        for (0..n_frames) |f| {
+        for (0..max_frames_out) |f| {
+            var frame: [NUM_CODEBOOKS]u32 = undefined;
+            var all_valid = true;
             for (0..NUM_CODEBOOKS) |cb| {
                 const raw = raw_codes.items[f + cb][cb];
-                aligned_codes[f][cb] = if (raw <= MAX_ACOUSTIC_CODE) raw else 0;
+                if (raw > MAX_ACOUSTIC_CODE) {
+                    all_valid = false;
+                    break;
+                }
+                frame[cb] = raw;
+            }
+            if (all_valid) {
+                aligned_list.appendAssumeCapacity(frame);
             }
         }
+        const n_frames = aligned_list.items.len;
 
         // 4. Decode audio tokens to 24kHz PCM via BosonDacDecoder
-        const pcm = try self.dac.decode(allocator, aligned_codes);
+        const pcm = try self.dac.decode(allocator, aligned_list.items);
+
+        // Apply 5 ms linear fade-in / fade-out (120 samples @ 24 kHz) to eliminate edge pops.
+        const fade_samples: usize = @min(120, pcm.len / 2);
+        for (0..fade_samples) |i| {
+            const gain = @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(fade_samples));
+            pcm[i] *= gain;
+            pcm[pcm.len - 1 - i] *= gain;
+        }
+
         return .{
             .pcm = pcm,
             .sample_rate = dac_decoder.SAMPLE_RATE,

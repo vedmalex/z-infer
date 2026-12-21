@@ -608,6 +608,8 @@ fn cmdTts(
     var temperature: f32 = 0.8;
     var top_k: usize = 50;
     var seed: u64 = 42;
+    var ref_codes_path: ?[]const u8 = null;
+    var ref_text_arg: ?[]const u8 = null;
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -635,6 +637,12 @@ fn cmdTts(
         } else if (std.mem.eql(u8, args[i], "--seed") and i + 1 < args.len) {
             i += 1;
             seed = try std.fmt.parseInt(u64, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--ref-codes") and i + 1 < args.len) {
+            i += 1;
+            ref_codes_path = args[i];
+        } else if (std.mem.eql(u8, args[i], "--ref-text") and i + 1 < args.len) {
+            i += 1;
+            ref_text_arg = args[i];
         } else {
             try stderr.print("Unknown or incomplete flag: {s}\n", .{args[i]});
             try stderr.flush();
@@ -665,6 +673,28 @@ fn cmdTts(
         else
             model_path.?;
 
+        var ref_codes: ?[][8]u32 = null;
+        defer if (ref_codes) |rc| allocator.free(rc);
+        if (ref_codes_path) |rcp| {
+            ref_codes = try z_infer.higgs_tts_v3.loadRefCodesNpy(allocator, io, rcp);
+        }
+
+        var ref_text_owned: ?[]u8 = null;
+        defer if (ref_text_owned) |rt| allocator.free(rt);
+        var ref_text_slice: ?[]const u8 = ref_text_arg;
+        if (ref_text_arg) |rta| {
+            if (std.mem.endsWith(u8, rta, ".txt")) {
+                const rf = try std.Io.Dir.cwd().openFile(io, rta, .{ .mode = .read_only });
+                defer rf.close(io);
+                const rstat = try rf.stat(io);
+                const rlen: usize = @intCast(rstat.size);
+                const rbuf = try allocator.alloc(u8, rlen);
+                _ = try rf.readPositionalAll(io, rbuf, 0);
+                ref_text_owned = rbuf;
+                ref_text_slice = std.mem.trim(u8, rbuf, " \t\r\n");
+            }
+        }
+
         var model = try z_infer.higgs_tts_v3.HiggsTtsV3.initFromDir(allocator, io, dir_path, threads);
         defer model.deinit();
         var res = try model.synthesize(allocator, text_audit.clean_text, .{
@@ -672,6 +702,8 @@ fn cmdTts(
             .temperature = temperature,
             .top_k = top_k,
             .seed = seed,
+            .ref_text = ref_text_slice,
+            .ref_codes = ref_codes,
         });
         defer res.deinit(allocator);
         const q = z_infer.audio.analyzeAudioQuality(res.pcm, 0.35);
