@@ -60,6 +60,243 @@ pub const TensorView = struct {
         std.debug.assert(self.dtype == .q8_0);
         return @ptrCast(self.data.ptr);
     }
+
+    pub fn copyToF32(self: TensorView, allocator: std.mem.Allocator) ![]f32 {
+        const ne = try self.numElements();
+        switch (self.dtype) {
+            .f32 => {
+                const nbytes = try std.math.mul(usize, ne, 4);
+                if (self.data.len < nbytes) return error.TruncatedTensorData;
+                const out = try allocator.alloc(f32, ne);
+                const src: [*]align(1) const f32 = @ptrCast(self.data.ptr);
+                for (out, 0..ne) |*dst, i| dst.* = src[i];
+                return out;
+            },
+            .f16 => {
+                const nbytes = try std.math.mul(usize, ne, 2);
+                if (self.data.len < nbytes) return error.TruncatedTensorData;
+                const out = try allocator.alloc(f32, ne);
+                const src: [*]align(1) const f16 = @ptrCast(self.data.ptr);
+                for (out, 0..ne) |*dst, i| dst.* = @floatCast(src[i]);
+                return out;
+            },
+            else => return error.UnsupportedDtype,
+        }
+    }
+};
+
+pub const MetaValue = union(enum) {
+    u32: u32,
+    i32: i32,
+    u64: u64,
+    f32: f32,
+    bool: bool,
+    string: []const u8,
+};
+
+pub const GenericGguf = struct {
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+    mapped: ?[]align(std.heap.page_size_min) const u8 = null,
+    owns_mmap: bool = false,
+    metadata: std.StringHashMapUnmanaged(MetaValue) = .{},
+    tensors: std.StringHashMapUnmanaged(TensorView) = .{},
+
+    pub fn open(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !GenericGguf {
+        const file = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only });
+        defer file.close(io);
+
+        const stat = try file.stat(io);
+        const file_size: usize = @intCast(stat.size);
+        if (file_size < 24) return error.InvalidGgufFile;
+
+        const mapped = try std.posix.mmap(
+            null,
+            file_size,
+            .{ .READ = true },
+            .{ .TYPE = .PRIVATE },
+            file.handle,
+            0,
+        );
+        errdefer std.posix.munmap(mapped);
+
+        var gguf = try initFromBytes(allocator, mapped);
+        gguf.mapped = mapped;
+        gguf.owns_mmap = true;
+        return gguf;
+    }
+
+    pub fn initFromBytes(allocator: std.mem.Allocator, bytes: []const u8) !GenericGguf {
+        if (bytes.len < 24) return error.InvalidGgufFile;
+
+        var r = Cursor{ .buf = bytes, .pos = 0 };
+
+        const magic = try r.readBytes(4);
+        if (!std.mem.eql(u8, magic, "GGUF")) return error.InvalidGgufMagic;
+
+        const version = try r.readInt(u32);
+        if (version != 3) return error.UnsupportedGgufVersion;
+
+        const n_tensors = try r.readInt(u64);
+        const n_kv = try r.readInt(u64);
+
+        var metadata: std.StringHashMapUnmanaged(MetaValue) = .{};
+        errdefer metadata.deinit(allocator);
+
+        var tensors: std.StringHashMapUnmanaged(TensorView) = .{};
+        errdefer tensors.deinit(allocator);
+
+        var alignment: usize = 32;
+
+        var kv_i: u64 = 0;
+        while (kv_i < n_kv) : (kv_i += 1) {
+            const key = try r.readString();
+            const vtype = try r.readInt(u32);
+
+            switch (vtype) {
+                4 => {
+                    const val = try r.readInt(u32);
+                    if (std.mem.eql(u8, key, "general.alignment") and val > 0 and std.math.isPowerOfTwo(val)) {
+                        alignment = @intCast(val);
+                    }
+                    try metadata.put(allocator, key, .{ .u32 = val });
+                },
+                5 => {
+                    const val = try r.readInt(i32);
+                    try metadata.put(allocator, key, .{ .i32 = val });
+                },
+                6 => {
+                    const val = try r.readF32();
+                    try metadata.put(allocator, key, .{ .f32 = val });
+                },
+                7 => {
+                    const val = (try r.readInt(u8)) != 0;
+                    try metadata.put(allocator, key, .{ .bool = val });
+                },
+                8 => {
+                    const val = try r.readString();
+                    try metadata.put(allocator, key, .{ .string = val });
+                },
+                10 => {
+                    const val = try r.readInt(u64);
+                    if (std.mem.eql(u8, key, "general.alignment") and val > 0 and std.math.isPowerOfTwo(val)) {
+                        alignment = std.math.cast(usize, val) orelse return error.Overflow;
+                    }
+                    try metadata.put(allocator, key, .{ .u64 = val });
+                },
+                else => try r.skipValue(vtype),
+            }
+        }
+
+        const RawTensor = struct {
+            name: []const u8,
+            n_dims: u32,
+            dims: [4]u64,
+            dtype: GgmlType,
+            offset: u64,
+        };
+        var raw_tensors: std.ArrayList(RawTensor) = .empty;
+        defer raw_tensors.deinit(allocator);
+
+        var ti: u64 = 0;
+        while (ti < n_tensors) : (ti += 1) {
+            const name = try r.readString();
+            const n_dims = try r.readInt(u32);
+            if (n_dims > 4) return error.TooManyDims;
+            var dims: [4]u64 = .{ 1, 1, 1, 1 };
+            var d: u32 = 0;
+            while (d < n_dims) : (d += 1) {
+                dims[d] = try r.readInt(u64);
+            }
+            const dtype: GgmlType = @enumFromInt(try r.readInt(u32));
+            const offset = try r.readInt(u64);
+            try raw_tensors.append(allocator, .{
+                .name = name,
+                .n_dims = n_dims,
+                .dims = dims,
+                .dtype = dtype,
+                .offset = offset,
+            });
+        }
+
+        const data_start = std.mem.alignForward(usize, r.pos, alignment);
+        if (data_start > bytes.len) return error.TruncatedGgufFile;
+
+        for (raw_tensors.items) |rt| {
+            const off = std.math.cast(usize, rt.offset) orelse return error.Overflow;
+            const abs_off = try std.math.add(usize, data_start, off);
+            var tv = TensorView{
+                .name = rt.name,
+                .n_dims = rt.n_dims,
+                .dims = rt.dims,
+                .dtype = rt.dtype,
+                .data = &.{},
+            };
+            if (tv.byteSize()) |nbytes| {
+                const end_off = try std.math.add(usize, abs_off, nbytes);
+                if (end_off > bytes.len) return error.TruncatedTensorData;
+                tv.data = bytes[abs_off..end_off];
+            } else |err| switch (err) {
+                error.UnsupportedDtype => {
+                    tv.data = &.{};
+                },
+                else => return err,
+            }
+            try tensors.put(allocator, rt.name, tv);
+        }
+
+        return GenericGguf{
+            .allocator = allocator,
+            .bytes = bytes,
+            .mapped = null,
+            .owns_mmap = false,
+            .metadata = metadata,
+            .tensors = tensors,
+        };
+    }
+
+    pub fn deinit(self: *GenericGguf) void {
+        self.metadata.deinit(self.allocator);
+        self.tensors.deinit(self.allocator);
+        if (self.owns_mmap) {
+            if (self.mapped) |m| std.posix.munmap(m);
+            self.mapped = null;
+            self.owns_mmap = false;
+        }
+        self.bytes = &.{};
+    }
+
+    pub fn getU32(self: *const GenericGguf, key: []const u8, default: u32) u32 {
+        if (self.metadata.get(key)) |v| {
+            return switch (v) {
+                .u32 => |x| x,
+                .u64 => |x| std.math.cast(u32, x) orelse default,
+                else => default,
+            };
+        }
+        return default;
+    }
+
+    pub fn getF32(self: *const GenericGguf, key: []const u8, default: f32) f32 {
+        if (self.metadata.get(key)) |v| {
+            return switch (v) {
+                .f32 => |x| x,
+                else => default,
+            };
+        }
+        return default;
+    }
+
+    pub fn getTensor(self: *const GenericGguf, name: []const u8) ?TensorView {
+        return self.tensors.get(name);
+    }
+
+    pub fn requireTensor(self: *const GenericGguf, name: []const u8) !TensorView {
+        const tv = self.tensors.get(name) orelse return error.MissingTensor;
+        const nbytes = try tv.byteSize();
+        if (nbytes > 0 and tv.data.len < nbytes) return error.TruncatedTensorData;
+        return tv;
+    }
 };
 
 pub const ModelConfig = struct {
@@ -442,4 +679,105 @@ test "TensorView.byteSize: valid dtypes, UnsupportedDtype, InvalidTensorShape, O
 
     const overflow_tv = TensorView{ .name = "ov", .n_dims = 2, .dims = .{ std.math.maxInt(u64), 2, 1, 1 }, .dtype = .f32, .data = &.{} };
     try std.testing.expectError(error.Overflow, overflow_tv.byteSize());
+}
+
+fn appendInt(list: *std.ArrayList(u8), allocator: std.mem.Allocator, comptime T: type, val: T) !void {
+    var buf: [@sizeOf(T)]u8 = undefined;
+    std.mem.writeInt(T, &buf, val, .little);
+    try list.appendSlice(allocator, &buf);
+}
+
+fn appendString(list: *std.ArrayList(u8), allocator: std.mem.Allocator, s: []const u8) !void {
+    try appendInt(list, allocator, u64, s.len);
+    try list.appendSlice(allocator, s);
+}
+
+test "GenericGguf.initFromBytes: metadata, f32/f16 copyToF32, MissingTensor, UnsupportedGgufVersion" {
+    const allocator = std.testing.allocator;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(allocator);
+
+    // Header: magic, version=3, n_tensors=2, n_kv=4
+    try buf.appendSlice(allocator, "GGUF");
+    try appendInt(&buf, allocator, u32, 3);
+    try appendInt(&buf, allocator, u64, 2);
+    try appendInt(&buf, allocator, u64, 4);
+
+    // KV 0: u32
+    try appendString(&buf, allocator, "model.d_model");
+    try appendInt(&buf, allocator, u32, 4);
+    try appendInt(&buf, allocator, u32, 512);
+
+    // KV 1: f32
+    try appendString(&buf, allocator, "model.rope_base");
+    try appendInt(&buf, allocator, u32, 6);
+    try appendInt(&buf, allocator, u32, @bitCast(@as(f32, 10000.0)));
+
+    // KV 2: string
+    try appendString(&buf, allocator, "general.architecture");
+    try appendInt(&buf, allocator, u32, 8);
+    try appendString(&buf, allocator, "sortformer");
+
+    // KV 3: array of u32 (should be skipped without error)
+    try appendString(&buf, allocator, "general.skip_arr");
+    try appendInt(&buf, allocator, u32, 9);
+    try appendInt(&buf, allocator, u32, 4);
+    try appendInt(&buf, allocator, u64, 2);
+    try appendInt(&buf, allocator, u32, 11);
+    try appendInt(&buf, allocator, u32, 22);
+
+    // Tensor 0: "w_f32", dims=[2], f32, offset=0
+    try appendString(&buf, allocator, "w_f32");
+    try appendInt(&buf, allocator, u32, 1);
+    try appendInt(&buf, allocator, u64, 2);
+    try appendInt(&buf, allocator, u32, @intFromEnum(GgmlType.f32));
+    try appendInt(&buf, allocator, u64, 0);
+
+    // Tensor 1: "w_f16", dims=[2], f16, offset=32
+    try appendString(&buf, allocator, "w_f16");
+    try appendInt(&buf, allocator, u32, 1);
+    try appendInt(&buf, allocator, u64, 2);
+    try appendInt(&buf, allocator, u32, @intFromEnum(GgmlType.f16));
+    try appendInt(&buf, allocator, u64, 32);
+
+    // Align to 32 bytes
+    const aligned = std.mem.alignForward(usize, buf.items.len, 32);
+    try buf.appendNTimes(allocator, 0, aligned - buf.items.len);
+
+    // Data for w_f32 (8 bytes) + 24 bytes padding
+    try appendInt(&buf, allocator, u32, @bitCast(@as(f32, 1.5)));
+    try appendInt(&buf, allocator, u32, @bitCast(@as(f32, -2.25)));
+    try buf.appendNTimes(allocator, 0, 24);
+
+    // Data for w_f16 (4 bytes)
+    try appendInt(&buf, allocator, u16, @bitCast(@as(f16, 3.5)));
+    try appendInt(&buf, allocator, u16, @bitCast(@as(f16, -0.5)));
+
+    var gguf = try GenericGguf.initFromBytes(allocator, buf.items);
+    defer gguf.deinit();
+
+    try std.testing.expectEqual(@as(u32, 512), gguf.getU32("model.d_model", 0));
+    try std.testing.expectEqual(@as(u32, 99), gguf.getU32("missing.key", 99));
+    try std.testing.expectApproxEqAbs(@as(f32, 10000.0), gguf.getF32("model.rope_base", 0.0), 1e-6);
+    try std.testing.expectEqualStrings("sortformer", gguf.metadata.get("general.architecture").?.string);
+
+    const tv32 = try gguf.requireTensor("w_f32");
+    const vals32 = try tv32.copyToF32(allocator);
+    defer allocator.free(vals32);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.5), vals32[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, -2.25), vals32[1], 1e-6);
+
+    const tv16 = try gguf.requireTensor("w_f16");
+    const vals16 = try tv16.copyToF32(allocator);
+    defer allocator.free(vals16);
+    try std.testing.expectApproxEqAbs(@as(f32, 3.5), vals16[0], 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, -0.5), vals16[1], 1e-3);
+
+    try std.testing.expectError(error.MissingTensor, gguf.requireTensor("does.not.exist"));
+
+    // UnsupportedGgufVersion check
+    var bad_ver = try allocator.dupe(u8, buf.items);
+    defer allocator.free(bad_ver);
+    std.mem.writeInt(u32, bad_ver[4..8], 2, .little);
+    try std.testing.expectError(error.UnsupportedGgufVersion, GenericGguf.initFromBytes(allocator, bad_ver));
 }

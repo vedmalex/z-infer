@@ -72,13 +72,37 @@ pub fn build(b: *std.Build) void {
         .root_module = dst_mod,
     });
     const run_dst = b.addRunArtifact(dst_exe);
+
+    // AOSC DST module & smoke test
+    const aosc_dst_mod = b.createModule(.{
+        .root_source_file = b.path("src/dst/aosc_sim.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "z_infer", .module = z_infer_mod },
+        },
+    });
+    const aosc_dst_tests = b.addTest(.{
+        .root_module = aosc_dst_mod,
+        .filters = if (test_filter) |f| &.{f} else &.{},
+    });
+    const run_aosc_dst_tests = b.addRunArtifact(aosc_dst_tests);
+
+    const aosc_dst_exe = b.addExecutable(.{
+        .name = "z-infer-aosc-dst",
+        .root_module = aosc_dst_mod,
+    });
+    const run_aosc_dst = b.addRunArtifact(aosc_dst_exe);
+
     const dst_step = b.step("dst", "Run multi-seed DST simulation suite");
     dst_step.dependOn(&run_dst.step);
+    dst_step.dependOn(&run_aosc_dst.step);
 
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_lib_tests.step);
     test_step.dependOn(&run_exe_tests.step);
     test_step.dependOn(&run_dst_tests.step);
+    test_step.dependOn(&run_aosc_dst_tests.step);
 
     // Release build: fixed ReleaseSafe + strip + check for build-machine path leaks
     const release_mod = b.createModule(.{

@@ -1,0 +1,1719 @@
+const std = @import("std");
+const gguf = @import("../core/gguf.zig");
+const kernels = @import("../core/kernels.zig");
+const audio = @import("../core/audio.zig");
+
+const GenericGguf = gguf.GenericGguf;
+const TensorView = gguf.TensorView;
+const BlockQ8_0 = gguf.BlockQ8_0;
+
+pub const Config = struct {
+    d_model: usize = 512,
+    n_layers: usize = 31,
+    n_heads: usize = 8,
+    d_ff: usize = 2048,
+    subsampling_factor: usize = 8,
+    upsample_factor: usize = 8,
+    rope_base: f32 = 10000.0,
+    num_speakers: usize = 8,
+    chunk_len: usize = 264,
+    spkcache_len: usize = 264,
+    pred_score_threshold: f32 = 0.25,
+    /// Documented no-op matching reference `diarize_max_engine.py`.
+    sil_threshold: f32 = 0.20,
+    scores_boost_latest: f32 = 0.05,
+    sil_frames_per_spk: usize = 1,
+    head_hidden: usize = 192,
+    n_mels: usize = 128,
+    sample_rate: u32 = 16000,
+    n_fft: usize = 512,
+    window_size: f32 = 0.025,
+    window_stride: f32 = 0.01,
+    preemph: f32 = 0.97,
+    log_zero_guard: f32 = 5.960464477539063e-8,
+
+    pub fn headDim(self: Config) usize {
+        std.debug.assert(self.n_heads > 0 and self.d_model % self.n_heads == 0);
+        return self.d_model / self.n_heads;
+    }
+
+    pub fn validate(self: Config) !void {
+        if (self.d_model == 0 or self.n_heads == 0 or self.d_model % self.n_heads != 0) {
+            return error.InvalidConfig;
+        }
+        const hd = self.headDim();
+        if (hd == 0 or hd % 2 != 0) return error.InvalidConfig;
+        if (self.n_layers == 0 or self.d_ff == 0 or self.head_hidden == 0) return error.InvalidConfig;
+        if (self.subsampling_factor == 0 or self.upsample_factor == 0) return error.InvalidConfig;
+        if (self.num_speakers == 0 or self.num_speakers > 255) return error.InvalidConfig;
+        if (self.chunk_len == 0 or self.spkcache_len == 0) return error.InvalidConfig;
+    }
+
+    pub fn fromGguf(g: *const GenericGguf) Config {
+        return .{
+            .d_model = g.getU32("sortformer.encoder.d_model", 512),
+            .n_layers = g.getU32("sortformer.encoder.n_layers", 31),
+            .n_heads = g.getU32("sortformer.encoder.n_heads", 8),
+            .d_ff = g.getU32("sortformer.encoder.d_ff", 2048),
+            .subsampling_factor = g.getU32("sortformer.encoder.subsampling_factor", 8),
+            .upsample_factor = g.getU32("sortformer.upsample_factor", 8),
+            .rope_base = g.getF32("sortformer.encoder.rope_base", 10000.0),
+            .num_speakers = g.getU32("sortformer.num_speakers", 8),
+            .chunk_len = g.getU32("sortformer.streaming.chunk_len", 264),
+            .spkcache_len = g.getU32("sortformer.streaming.spkcache_len", 264),
+            .pred_score_threshold = g.getF32("sortformer.scoring.pred_score_threshold", 0.25),
+            .sil_threshold = g.getF32("sortformer.scoring.sil_threshold", 0.20),
+            .scores_boost_latest = g.getF32("sortformer.scoring.scores_boost_latest", 0.05),
+            .sil_frames_per_spk = g.getU32("sortformer.scoring.spkcache_sil_frames_per_spk", 1),
+            .head_hidden = g.getU32("sortformer.head_hidden", 192),
+            .n_mels = g.getU32("sortformer.preprocessor.n_mels", 128),
+            .sample_rate = g.getU32("sortformer.preprocessor.sample_rate", 16000),
+            .n_fft = g.getU32("sortformer.preprocessor.n_fft", 512),
+            .window_size = g.getF32("sortformer.preprocessor.window_size", 0.025),
+            .window_stride = g.getF32("sortformer.preprocessor.window_stride", 0.01),
+            .preemph = g.getF32("sortformer.preprocessor.preemph", 0.97),
+            .log_zero_guard = g.getF32("sortformer.preprocessor.log_zero_guard", 5.960464477539063e-8),
+        };
+    }
+};
+
+/// Stack consecutive mel frames: `(T, n_mels)` -> `(ceil(T / factor), factor * n_mels)`.
+/// Tail-pads with zeros in log-space matching `diarize_max_engine.py:197-211`.
+pub fn stackMelFrames(
+    allocator: std.mem.Allocator,
+    log_mel: []const f32,
+    n_frames: usize,
+    n_mels: usize,
+    subsampling_factor: usize,
+) ![]f32 {
+    if (subsampling_factor == 0 or n_mels == 0) return error.InvalidConfig;
+    if (n_frames == 0) return try allocator.alloc(f32, 0);
+    std.debug.assert(log_mel.len >= n_frames * n_mels);
+
+    const n_sub = (n_frames + subsampling_factor - 1) / subsampling_factor;
+    const out_len = n_sub * subsampling_factor * n_mels;
+    const out = try allocator.alloc(f32, out_len);
+    const src_len = n_frames * n_mels;
+    @memcpy(out[0..src_len], log_mel[0..src_len]);
+    if (out_len > src_len) {
+        @memset(out[src_len..out_len], 0.0);
+    }
+    return out;
+}
+
+pub const AoscResult = struct {
+    embs: []f32,
+    preds: []f32,
+    n_frames: usize,
+
+    pub fn deinit(self: *AoscResult, allocator: std.mem.Allocator) void {
+        allocator.free(self.embs);
+        allocator.free(self.preds);
+        self.embs = &.{};
+        self.preds = &.{};
+        self.n_frames = 0;
+    }
+};
+
+/// Compress speaker cache `(n_frames, d_model)` & `(n_frames, num_speakers)` down to
+/// `<= spkcache_len` frames using Sortformer Arrival-Order Speaker Cache (AOSC) scoring.
+/// Exact match to `_compress_spkcache_aosc` in `diarize_max_engine.py:893-962`.
+pub fn compressSpkcacheAosc(
+    allocator: std.mem.Allocator,
+    spkcache_embs: []const f32,
+    spkcache_preds: []const f32,
+    n_frames: usize,
+    d_model: usize,
+    num_speakers: usize,
+    spkcache_len: usize,
+    sil_emb: []const f32,
+    pred_score_threshold: f32,
+    scores_boost_latest: f32,
+    sil_frames_per_spk: usize,
+) !AoscResult {
+    std.debug.assert(spkcache_embs.len >= n_frames * d_model);
+    std.debug.assert(spkcache_preds.len >= n_frames * num_speakers);
+    std.debug.assert(sil_emb.len >= d_model);
+
+    if (n_frames <= spkcache_len) {
+        const embs = try allocator.alloc(f32, n_frames * d_model);
+        errdefer allocator.free(embs);
+        const preds = try allocator.alloc(f32, n_frames * num_speakers);
+        @memcpy(embs, spkcache_embs[0 .. n_frames * d_model]);
+        @memcpy(preds, spkcache_preds[0 .. n_frames * num_speakers]);
+        return .{ .embs = embs, .preds = preds, .n_frames = n_frames };
+    }
+
+    const eps: f32 = 1e-6;
+    const scores = try allocator.alloc(f32, n_frames * num_speakers);
+    defer allocator.free(scores);
+
+    const inv_denom: f32 = if (n_frames > 1) 1.0 / @as(f32, @floatFromInt(n_frames - 1)) else 0.0;
+
+    for (0..n_frames) |t| {
+        const p_row = spkcache_preds[t * num_speakers ..][0..num_speakers];
+        const s_row = scores[t * num_speakers ..][0..num_speakers];
+
+        var sum_log_1mp: f32 = 0.0;
+        for (0..num_speakers) |j| {
+            const p = std.math.clamp(p_row[j], eps, 1.0 - eps);
+            sum_log_1mp += @log(1.0 - p);
+        }
+
+        const recency: f32 = if (scores_boost_latest > 0.0)
+            scores_boost_latest * (@as(f32, @floatFromInt(t)) * inv_denom)
+        else
+            0.0;
+
+        for (0..num_speakers) |s| {
+            if (p_row[s] >= pred_score_threshold) {
+                const p = std.math.clamp(p_row[s], eps, 1.0 - eps);
+                const log_p = @log(p);
+                const log_1mp = @log(1.0 - p);
+                s_row[s] = log_p + (sum_log_1mp - log_1mp) + recency;
+            } else {
+                s_row[s] = -1e9;
+            }
+        }
+    }
+
+    const per_spk_budget: usize = @max(
+        @as(usize, 1),
+        (spkcache_len -| (sil_frames_per_spk * num_speakers)) / num_speakers,
+    );
+
+    const ScoredIdx = struct {
+        idx: usize,
+        score: f32,
+    };
+
+    const valid_buf = try allocator.alloc(ScoredIdx, n_frames);
+    defer allocator.free(valid_buf);
+    const order_buf = try allocator.alloc(usize, per_spk_budget);
+    defer allocator.free(order_buf);
+
+    var out_embs = std.ArrayList(f32).empty;
+    defer out_embs.deinit(allocator);
+    var out_preds = std.ArrayList(f32).empty;
+    defer out_preds.deinit(allocator);
+    var total_selected: usize = 0;
+
+    const max_possible = @min(spkcache_len, num_speakers * (per_spk_budget + sil_frames_per_spk));
+    try out_embs.ensureTotalCapacity(allocator, max_possible * d_model);
+    try out_preds.ensureTotalCapacity(allocator, max_possible * num_speakers);
+
+    for (0..num_speakers) |s| {
+        if (total_selected >= spkcache_len) break;
+
+        var valid_count: usize = 0;
+        for (0..n_frames) |t| {
+            const sc = scores[t * num_speakers + s];
+            if (sc > -1e8) {
+                valid_buf[valid_count] = .{ .idx = t, .score = sc };
+                valid_count += 1;
+            }
+        }
+
+        if (valid_count > 0) {
+            // Descending by score, deterministic ascending tie-break by idx
+            std.mem.sort(ScoredIdx, valid_buf[0..valid_count], {}, struct {
+                fn lessThan(_: void, a: ScoredIdx, b: ScoredIdx) bool {
+                    if (a.score != b.score) return a.score > b.score;
+                    return a.idx < b.idx;
+                }
+            }.lessThan);
+
+            const take = @min(valid_count, per_spk_budget);
+            for (0..take) |k| order_buf[k] = valid_buf[k].idx;
+            // Re-sort chronologically (arrival order)
+            std.mem.sort(usize, order_buf[0..take], {}, std.sort.asc(usize));
+
+            for (order_buf[0..take]) |frame_idx| {
+                if (total_selected >= spkcache_len) break;
+                try out_embs.appendSlice(allocator, spkcache_embs[frame_idx * d_model ..][0..d_model]);
+                try out_preds.appendSlice(allocator, spkcache_preds[frame_idx * num_speakers ..][0..num_speakers]);
+                total_selected += 1;
+            }
+        }
+
+        // Append silence separator frames with zero preds
+        var sil_i: usize = 0;
+        while (sil_i < sil_frames_per_spk and total_selected < spkcache_len) : (sil_i += 1) {
+            try out_embs.appendSlice(allocator, sil_emb[0..d_model]);
+            try out_preds.appendNTimes(allocator, 0.0, num_speakers);
+            total_selected += 1;
+        }
+    }
+
+    if (total_selected == 0) {
+        // Fallback: last spkcache_len frames
+        const start = n_frames - spkcache_len;
+        const embs = try allocator.alloc(f32, spkcache_len * d_model);
+        errdefer allocator.free(embs);
+        const preds = try allocator.alloc(f32, spkcache_len * num_speakers);
+        @memcpy(embs, spkcache_embs[start * d_model .. n_frames * d_model]);
+        @memcpy(preds, spkcache_preds[start * num_speakers .. n_frames * num_speakers]);
+        return .{ .embs = embs, .preds = preds, .n_frames = spkcache_len };
+    }
+
+    const embs_owned = try out_embs.toOwnedSlice(allocator);
+    errdefer allocator.free(embs_owned);
+    const preds_owned = try out_preds.toOwnedSlice(allocator);
+    return .{
+        .embs = embs_owned,
+        .preds = preds_owned,
+        .n_frames = total_selected,
+    };
+}
+
+pub const DiarSegment = struct {
+    speaker: u8,
+    start_s: f32,
+    end_s: f32,
+
+    pub fn durationS(self: DiarSegment) f32 {
+        return @max(0.0, self.end_s - self.start_s);
+    }
+};
+
+pub const DiarOptions = struct {
+    onset: f32 = 0.5,
+    offset: f32 = 0.5,
+    pad_onset: f32 = 0.219,
+    pad_offset: f32 = 0.079,
+    min_duration_on: f32 = 0.1,
+    min_duration_off: f32 = 0.20,
+    max_duration_s: f32 = 0.0,
+    frame_duration_s: f32 = 0.01,
+};
+
+fn round3(v: f32) f32 {
+    return @round(v * 1000.0) / 1000.0;
+}
+
+/// Convert `(n_frames, num_speakers)` probabilities into sorted `DiarSegment` list via hysteresis.
+/// Exact match to `probs_to_segments` in `diarize_max_engine.py:227-281`.
+pub fn probsToSegments(
+    allocator: std.mem.Allocator,
+    probs_hires: []const f32,
+    n_frames: usize,
+    num_speakers: usize,
+    opts: DiarOptions,
+) ![]DiarSegment {
+    if (n_frames == 0 or num_speakers == 0) {
+        return try allocator.alloc(DiarSegment, 0);
+    }
+    std.debug.assert(probs_hires.len >= n_frames * num_speakers);
+
+    const Interval = struct { s: f32, e: f32 };
+    var raw = std.ArrayList(Interval).empty;
+    defer raw.deinit(allocator);
+    var merged = std.ArrayList(Interval).empty;
+    defer merged.deinit(allocator);
+    var segments = std.ArrayList(DiarSegment).empty;
+    errdefer segments.deinit(allocator);
+
+    for (0..num_speakers) |spk_idx| {
+        raw.clearRetainingCapacity();
+        merged.clearRetainingCapacity();
+
+        var active = false;
+        var seg_start: usize = 0;
+
+        for (0..n_frames) |t| {
+            const val = probs_hires[t * num_speakers + spk_idx];
+            if (!active and val >= opts.onset) {
+                active = true;
+                seg_start = t;
+            } else if (active and val < opts.offset) {
+                active = false;
+                const s = @max(@as(f32, 0.0), @as(f32, @floatFromInt(seg_start)) * opts.frame_duration_s - opts.pad_onset);
+                var e = @as(f32, @floatFromInt(t)) * opts.frame_duration_s + opts.pad_offset;
+                if (opts.max_duration_s > 0.0) e = @min(e, opts.max_duration_s);
+                if (e > s) try raw.append(allocator, .{ .s = s, .e = e });
+            }
+        }
+
+        if (active) {
+            const s = @max(@as(f32, 0.0), @as(f32, @floatFromInt(seg_start)) * opts.frame_duration_s - opts.pad_onset);
+            var e = @as(f32, @floatFromInt(n_frames)) * opts.frame_duration_s + opts.pad_offset;
+            if (opts.max_duration_s > 0.0) e = @min(e, opts.max_duration_s);
+            if (e > s) try raw.append(allocator, .{ .s = s, .e = e });
+        }
+
+        if (raw.items.len == 0) continue;
+
+        try merged.append(allocator, raw.items[0]);
+        for (raw.items[1..]) |iv| {
+            var last = &merged.items[merged.items.len - 1];
+            if (iv.s - last.e <= opts.min_duration_off) {
+                last.e = @max(last.e, iv.e);
+            } else {
+                try merged.append(allocator, iv);
+            }
+        }
+
+        for (merged.items) |iv| {
+            if ((iv.e - iv.s) >= opts.min_duration_on) {
+                try segments.append(allocator, .{
+                    .speaker = @intCast(spk_idx),
+                    .start_s = round3(iv.s),
+                    .end_s = round3(iv.e),
+                });
+            }
+        }
+    }
+
+    std.mem.sort(DiarSegment, segments.items, {}, struct {
+        fn lessThan(_: void, a: DiarSegment, b: DiarSegment) bool {
+            if (a.start_s != b.start_s) return a.start_s < b.start_s;
+            if (a.end_s != b.end_s) return a.end_s < b.end_s;
+            return a.speaker < b.speaker;
+        }
+    }.lessThan);
+
+    return try segments.toOwnedSlice(allocator);
+}
+
+pub fn formatRttm(
+    allocator: std.mem.Allocator,
+    segments: []const DiarSegment,
+    recording_id: []const u8,
+) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    for (segments) |seg| {
+        var line_buf: [256]u8 = undefined;
+        const line = try std.fmt.bufPrint(
+            &line_buf,
+            "SPEAKER {s} 1 {d:.3} {d:.3} <NA> <NA> speaker_{d} <NA> <NA>\n",
+            .{ recording_id, seg.start_s, seg.durationS(), @as(usize, seg.speaker) + 1 },
+        );
+        try out.appendSlice(allocator, line);
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
+// ============================================================================
+// Linear / Conv1d / RoPE / Transformer Building Blocks
+// ============================================================================
+
+const WeightMatrix = union(enum) {
+    q8_0: struct {
+        ptr: [*]align(1) const BlockQ8_0,
+        rows: usize,
+        cols: usize,
+    },
+    f32_view: struct {
+        ptr: [*]align(1) const f32,
+        rows: usize,
+        cols: usize,
+    },
+    f32_owned: struct {
+        data: []f32,
+        rows: usize,
+        cols: usize,
+    },
+
+    fn fromTensor(allocator: std.mem.Allocator, tv: TensorView, expected_rows: usize, expected_cols: usize) !WeightMatrix {
+        const ne = try tv.numElements();
+        if (ne != expected_rows * expected_cols) return error.InvalidTensorShape;
+        return switch (tv.dtype) {
+            .q8_0 => blk: {
+                if (expected_cols % 32 != 0) return error.InvalidTensorShape;
+                break :blk .{ .q8_0 = .{ .ptr = tv.asQ8_0Ptr(), .rows = expected_rows, .cols = expected_cols } };
+            },
+            .f32 => .{ .f32_view = .{ .ptr = tv.asF32Ptr(), .rows = expected_rows, .cols = expected_cols } },
+            .f16 => .{ .f32_owned = .{ .data = try tv.copyToF32(allocator), .rows = expected_rows, .cols = expected_cols } },
+            else => error.UnsupportedDtype,
+        };
+    }
+
+    fn deinit(self: *WeightMatrix, allocator: std.mem.Allocator) void {
+        switch (self.*) {
+            .f32_owned => |o| allocator.free(o.data),
+            else => {},
+        }
+    }
+};
+
+const LinearLayer = struct {
+    weight: WeightMatrix,
+    bias: ?[]f32 = null,
+
+    fn deinit(self: *LinearLayer, allocator: std.mem.Allocator) void {
+        self.weight.deinit(allocator);
+        if (self.bias) |b| allocator.free(b);
+    }
+};
+
+const LayerWeights = struct {
+    norm1_w: []f32,
+    norm1_b: []f32,
+    w_qkv: WeightMatrix,
+    out_proj: LinearLayer,
+    norm2_w: []f32,
+    norm2_b: []f32,
+    ffn_0: LinearLayer,
+    ffn_3: LinearLayer,
+
+    fn deinit(self: *LayerWeights, allocator: std.mem.Allocator) void {
+        allocator.free(self.norm1_w);
+        allocator.free(self.norm1_b);
+        self.w_qkv.deinit(allocator);
+        self.out_proj.deinit(allocator);
+        allocator.free(self.norm2_w);
+        allocator.free(self.norm2_b);
+        self.ffn_0.deinit(allocator);
+        self.ffn_3.deinit(allocator);
+    }
+};
+
+const ScratchBuf = struct {
+    max_t: usize,
+    x: []f32, // [max_t * d_model]
+    h: []f32, // [max_t * d_model]
+    qkv: []f32, // [max_t * 3 * d_model]
+    q: []f32, // [n_heads * max_t * head_dim]
+    k: []f32, // [n_heads * max_t * head_dim]
+    v: []f32, // [n_heads * max_t * head_dim]
+    attn_scores: []f32, // [max_t]
+    ctx: []f32, // [max_t * d_model]
+    ff: []f32, // [max_t * d_ff]
+    h192: []f32, // [max_t * head_hidden]
+    up: []f32, // [max_t * upsample_factor * head_hidden]
+    head_tmp: []f32, // [max_t * upsample_factor * head_hidden]
+
+    fn init(allocator: std.mem.Allocator, cfg: Config, max_t: usize) !ScratchBuf {
+        const d = cfg.d_model;
+        const up_dim = cfg.upsample_factor * cfg.head_hidden;
+        const x = try allocator.alloc(f32, max_t * d);
+        errdefer allocator.free(x);
+        const h = try allocator.alloc(f32, max_t * d);
+        errdefer allocator.free(h);
+        const qkv = try allocator.alloc(f32, max_t * 3 * d);
+        errdefer allocator.free(qkv);
+        const q = try allocator.alloc(f32, max_t * d);
+        errdefer allocator.free(q);
+        const k = try allocator.alloc(f32, max_t * d);
+        errdefer allocator.free(k);
+        const v = try allocator.alloc(f32, max_t * d);
+        errdefer allocator.free(v);
+        const attn_scores = try allocator.alloc(f32, max_t);
+        errdefer allocator.free(attn_scores);
+        const ctx = try allocator.alloc(f32, max_t * d);
+        errdefer allocator.free(ctx);
+        const ff = try allocator.alloc(f32, max_t * cfg.d_ff);
+        errdefer allocator.free(ff);
+        const h192 = try allocator.alloc(f32, max_t * cfg.head_hidden);
+        errdefer allocator.free(h192);
+        const up = try allocator.alloc(f32, max_t * up_dim);
+        errdefer allocator.free(up);
+        const head_tmp = try allocator.alloc(f32, max_t * up_dim);
+        errdefer allocator.free(head_tmp);
+
+        return .{
+            .max_t = max_t,
+            .x = x,
+            .h = h,
+            .qkv = qkv,
+            .q = q,
+            .k = k,
+            .v = v,
+            .attn_scores = attn_scores,
+            .ctx = ctx,
+            .ff = ff,
+            .h192 = h192,
+            .up = up,
+            .head_tmp = head_tmp,
+        };
+    }
+
+    fn deinit(self: *ScratchBuf, allocator: std.mem.Allocator) void {
+        allocator.free(self.x);
+        allocator.free(self.h);
+        allocator.free(self.qkv);
+        allocator.free(self.q);
+        allocator.free(self.k);
+        allocator.free(self.v);
+        allocator.free(self.attn_scores);
+        allocator.free(self.ctx);
+        allocator.free(self.ff);
+        allocator.free(self.h192);
+        allocator.free(self.up);
+        allocator.free(self.head_tmp);
+    }
+};
+
+fn dotF32Simd(a: [*]align(1) const f32, b: [*]const f32, len: usize) f32 {
+    const V8 = @Vector(8, f32);
+    var acc0: V8 = @splat(0.0);
+    var acc1: V8 = @splat(0.0);
+    var acc2: V8 = @splat(0.0);
+    var acc3: V8 = @splat(0.0);
+    var i: usize = 0;
+    while (i + 32 <= len) : (i += 32) {
+        const a0: V8 = a[i..][0..8].*;
+        const a1: V8 = a[i + 8 ..][0..8].*;
+        const a2: V8 = a[i + 16 ..][0..8].*;
+        const a3: V8 = a[i + 24 ..][0..8].*;
+        const b0: V8 = b[i..][0..8].*;
+        const b1: V8 = b[i + 8 ..][0..8].*;
+        const b2: V8 = b[i + 16 ..][0..8].*;
+        const b3: V8 = b[i + 24 ..][0..8].*;
+        acc0 = @mulAdd(V8, a0, b0, acc0);
+        acc1 = @mulAdd(V8, a1, b1, acc1);
+        acc2 = @mulAdd(V8, a2, b2, acc2);
+        acc3 = @mulAdd(V8, a3, b3, acc3);
+    }
+    var acc = (acc0 + acc1) + (acc2 + acc3);
+    while (i + 8 <= len) : (i += 8) {
+        const av: V8 = a[i..][0..8].*;
+        const bv: V8 = b[i..][0..8].*;
+        acc = @mulAdd(V8, av, bv, acc);
+    }
+    var sum: f32 = @reduce(.Add, acc);
+    while (i < len) : (i += 1) {
+        sum = @mulAdd(f32, a[i], b[i], sum);
+    }
+    return sum;
+}
+
+fn matMulF32Range(
+    w_base: [*]align(1) const f32,
+    x: [*]const f32,
+    y_out: [*]f32,
+    n_tokens: usize,
+    in_dim: usize,
+    out_dim: usize,
+    row_start: usize,
+    row_end: usize,
+) void {
+    var r = row_start;
+    while (r < row_end) : (r += 1) {
+        const w_row = w_base + r * in_dim;
+        for (0..n_tokens) |t| {
+            y_out[t * out_dim + r] = dotF32Simd(w_row, x + t * in_dim, in_dim);
+        }
+    }
+}
+
+fn linearForward(
+    pool: ?*kernels.ThreadPool,
+    w: WeightMatrix,
+    bias: ?[]const f32,
+    x: []const f32,
+    y: []f32,
+    n_tokens: usize,
+) void {
+    switch (w) {
+        .q8_0 => |q| {
+            const n_blocks = q.cols / 32;
+            const Ctx = struct {
+                w_base: [*]align(1) const BlockQ8_0,
+                x_ptr: [*]const f32,
+                y_ptr: [*]f32,
+                n_tokens: usize,
+                n_blocks: usize,
+                rows: usize,
+            };
+            const ctx = Ctx{
+                .w_base = q.ptr,
+                .x_ptr = x.ptr,
+                .y_ptr = y.ptr,
+                .n_tokens = n_tokens,
+                .n_blocks = n_blocks,
+                .rows = q.rows,
+            };
+            const job = struct {
+                fn run(raw: *const anyopaque, wid: usize, nw: usize) void {
+                    const c: *const Ctx = @ptrCast(@alignCast(raw));
+                    const chunk = (c.rows + nw - 1) / nw;
+                    const r0 = @min(wid * chunk, c.rows);
+                    const r1 = @min(r0 + chunk, c.rows);
+                    if (r0 < r1) {
+                        kernels.matMulQ8_0F32Range(c.w_base, c.x_ptr, c.y_ptr, c.n_tokens, c.n_blocks, c.rows, r0, r1);
+                    }
+                }
+            }.run;
+            if (pool) |p| {
+                p.dispatch(job, &ctx);
+            } else {
+                kernels.matMulQ8_0F32Range(q.ptr, x.ptr, y.ptr, n_tokens, n_blocks, q.rows, 0, q.rows);
+            }
+            if (bias) |b| {
+                for (0..n_tokens) |t| {
+                    kernels.addBiasInPlace(y[t * q.rows ..][0..q.rows], b);
+                }
+            }
+        },
+        .f32_view => |f| {
+            const Ctx = struct {
+                w_base: [*]align(1) const f32,
+                x_ptr: [*]const f32,
+                y_ptr: [*]f32,
+                n_tokens: usize,
+                cols: usize,
+                rows: usize,
+            };
+            const ctx = Ctx{
+                .w_base = f.ptr,
+                .x_ptr = x.ptr,
+                .y_ptr = y.ptr,
+                .n_tokens = n_tokens,
+                .cols = f.cols,
+                .rows = f.rows,
+            };
+            const job = struct {
+                fn run(raw: *const anyopaque, wid: usize, nw: usize) void {
+                    const c: *const Ctx = @ptrCast(@alignCast(raw));
+                    const chunk = (c.rows + nw - 1) / nw;
+                    const r0 = @min(wid * chunk, c.rows);
+                    const r1 = @min(r0 + chunk, c.rows);
+                    if (r0 < r1) {
+                        matMulF32Range(c.w_base, c.x_ptr, c.y_ptr, c.n_tokens, c.cols, c.rows, r0, r1);
+                    }
+                }
+            }.run;
+            if (pool) |p| {
+                p.dispatch(job, &ctx);
+            } else {
+                matMulF32Range(f.ptr, x.ptr, y.ptr, n_tokens, f.cols, f.rows, 0, f.rows);
+            }
+            if (bias) |b| {
+                for (0..n_tokens) |t| {
+                    kernels.addBiasInPlace(y[t * f.rows ..][0..f.rows], b);
+                }
+            }
+        },
+        .f32_owned => |f| {
+            matMulF32Range(f.data.ptr, x.ptr, y.ptr, n_tokens, f.cols, f.rows, 0, f.rows);
+            if (bias) |b| {
+                for (0..n_tokens) |t| {
+                    kernels.addBiasInPlace(y[t * f.rows ..][0..f.rows], b);
+                }
+            }
+        },
+    }
+}
+
+fn reluInPlace(x: []f32) void {
+    const V8 = @Vector(8, f32);
+    const zero: V8 = @splat(0.0);
+    var i: usize = 0;
+    while (i + 8 <= x.len) : (i += 8) {
+        const v: V8 = x[i..][0..8].*;
+        x[i..][0..8].* = @max(v, zero);
+    }
+    while (i < x.len) : (i += 1) {
+        if (x[i] < 0.0) x[i] = 0.0;
+    }
+}
+
+fn precomputeRopeTable(
+    allocator: std.mem.Allocator,
+    max_len: usize,
+    head_dim: usize,
+    rope_base: f32,
+) !struct { cos: []f32, sin: []f32 } {
+    const half = head_dim / 2;
+    const cos_tbl = try allocator.alloc(f32, max_len * half);
+    errdefer allocator.free(cos_tbl);
+    const sin_tbl = try allocator.alloc(f32, max_len * half);
+    errdefer allocator.free(sin_tbl);
+
+    const inv_freq = try allocator.alloc(f64, half);
+    defer allocator.free(inv_freq);
+
+    const hd_f: f64 = @floatFromInt(head_dim);
+    const base_f: f64 = @floatCast(rope_base);
+    for (0..half) |i| {
+        const exp_val = @as(f64, @floatFromInt(2 * i)) / hd_f;
+        inv_freq[i] = 1.0 / std.math.pow(f64, base_f, exp_val);
+    }
+
+    for (0..max_len) |pos| {
+        const pos_f: f64 = @floatFromInt(pos);
+        const row_off = pos * half;
+        for (0..half) |i| {
+            const angle = pos_f * inv_freq[i];
+            cos_tbl[row_off + i] = @floatCast(@cos(angle));
+            sin_tbl[row_off + i] = @floatCast(@sin(angle));
+        }
+    }
+
+    return .{ .cos = cos_tbl, .sin = sin_tbl };
+}
+
+pub const ProbsResult = struct {
+    probs_hires: []f32,
+    n_frames: usize,
+    num_speakers: usize,
+
+    pub fn deinit(self: *ProbsResult, allocator: std.mem.Allocator) void {
+        allocator.free(self.probs_hires);
+        self.probs_hires = &.{};
+        self.n_frames = 0;
+    }
+};
+
+pub const NemotronDiarizer = struct {
+    allocator: std.mem.Allocator,
+    cfg: Config,
+    owned_gguf: ?GenericGguf = null,
+    pool: ?*kernels.ThreadPool = null,
+
+    fb: []f32, // [n_mels * (n_fft/2 + 1)]
+    sil_emb: []f32, // [d_model]
+    pre_encode_proj: LinearLayer,
+    embed_norm_w: []f32,
+    embed_norm_b: []f32,
+
+    layers: []LayerWeights,
+    final_norm_w: []f32,
+    final_norm_b: []f32,
+
+    encoder_proj: LinearLayer,
+    subpixel_w: []f32, // [upsample_factor * head_hidden, head_hidden, 3]
+    subpixel_b: []f32, // [upsample_factor * head_hidden]
+
+    head_fc1: LinearLayer,
+    head_fc2: LinearLayer,
+
+    rope_max_len: usize,
+    rope_cos: []f32,
+    rope_sin: []f32,
+
+    scratch: ScratchBuf,
+
+    pub fn initFromGguf(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        path: []const u8,
+        n_threads: usize,
+    ) !NemotronDiarizer {
+        var g = try GenericGguf.open(allocator, io, path);
+        errdefer g.deinit();
+
+        var self = try initInternal(allocator, io, &g, n_threads);
+        self.owned_gguf = g;
+        return self;
+    }
+
+    pub fn initFromGenericGguf(
+        allocator: std.mem.Allocator,
+        gguf_file: *const GenericGguf,
+        n_threads: usize,
+    ) !NemotronDiarizer {
+        return try initInternal(allocator, null, gguf_file, n_threads);
+    }
+
+    fn loadF32Tensor(allocator: std.mem.Allocator, g: *const GenericGguf, name: []const u8, expected_len: usize) ![]f32 {
+        const tv = try g.requireTensor(name);
+        const ne = try tv.numElements();
+        if (ne != expected_len) return error.InvalidTensorShape;
+        return try tv.copyToF32(allocator);
+    }
+
+    fn loadOptionalF32Tensor(allocator: std.mem.Allocator, g: *const GenericGguf, name: []const u8, expected_len: usize) !?[]f32 {
+        const tv = g.getTensor(name) orelse return null;
+        const ne = try tv.numElements();
+        if (ne != expected_len) return error.InvalidTensorShape;
+        return try tv.copyToF32(allocator);
+    }
+
+    fn loadLinear(
+        allocator: std.mem.Allocator,
+        g: *const GenericGguf,
+        w_name: []const u8,
+        b_name: ?[]const u8,
+        out_dim: usize,
+        in_dim: usize,
+    ) !LinearLayer {
+        const tv = try g.requireTensor(w_name);
+        var weight = try WeightMatrix.fromTensor(allocator, tv, out_dim, in_dim);
+        errdefer weight.deinit(allocator);
+        const bias = if (b_name) |bn| try loadOptionalF32Tensor(allocator, g, bn, out_dim) else null;
+        return .{ .weight = weight, .bias = bias };
+    }
+
+    fn initInternal(
+        allocator: std.mem.Allocator,
+        io_opt: ?std.Io,
+        g: *const GenericGguf,
+        n_threads: usize,
+    ) !NemotronDiarizer {
+        const cfg = Config.fromGguf(g);
+        try cfg.validate();
+
+        const n_bins = cfg.n_fft / 2 + 1;
+        const fb = try loadF32Tensor(allocator, g, "preprocessor.fb", cfg.n_mels * n_bins);
+        errdefer allocator.free(fb);
+
+        const sil_emb = try loadF32Tensor(allocator, g, "learnable_sil_emb", cfg.d_model);
+        errdefer allocator.free(sil_emb);
+
+        var pre_encode_proj = try loadLinear(
+            allocator,
+            g,
+            "encoder.pre_encode.proj.weight",
+            "encoder.pre_encode.proj.bias",
+            cfg.d_model,
+            cfg.n_mels * cfg.subsampling_factor,
+        );
+        errdefer pre_encode_proj.deinit(allocator);
+
+        const embed_norm_w = try loadF32Tensor(allocator, g, "encoder.embed_norm.weight", cfg.d_model);
+        errdefer allocator.free(embed_norm_w);
+        const embed_norm_b = try loadF32Tensor(allocator, g, "encoder.embed_norm.bias", cfg.d_model);
+        errdefer allocator.free(embed_norm_b);
+
+        const layers = try allocator.alloc(LayerWeights, cfg.n_layers);
+        var loaded_layers: usize = 0;
+        errdefer {
+            for (layers[0..loaded_layers]) |*l| l.deinit(allocator);
+            allocator.free(layers);
+        }
+
+        var name_buf_w: [128]u8 = undefined;
+        var name_buf_b: [128]u8 = undefined;
+        for (0..cfg.n_layers) |i| {
+            const n1w = try loadF32Tensor(allocator, g, try std.fmt.bufPrint(&name_buf_w, "encoder.layers.{d}.norm1.weight", .{i}), cfg.d_model);
+            errdefer allocator.free(n1w);
+            const n1b = try loadF32Tensor(allocator, g, try std.fmt.bufPrint(&name_buf_b, "encoder.layers.{d}.norm1.bias", .{i}), cfg.d_model);
+            errdefer allocator.free(n1b);
+
+            const qkv_tv = try g.requireTensor(try std.fmt.bufPrint(&name_buf_w, "encoder.layers.{d}.attn.w_qkv.weight", .{i}));
+            var w_qkv = try WeightMatrix.fromTensor(allocator, qkv_tv, 3 * cfg.d_model, cfg.d_model);
+            errdefer w_qkv.deinit(allocator);
+
+            var out_proj = try loadLinear(
+                allocator,
+                g,
+                try std.fmt.bufPrint(&name_buf_w, "encoder.layers.{d}.attn.out_proj.weight", .{i}),
+                try std.fmt.bufPrint(&name_buf_b, "encoder.layers.{d}.attn.out_proj.bias", .{i}),
+                cfg.d_model,
+                cfg.d_model,
+            );
+            errdefer out_proj.deinit(allocator);
+
+            const n2w = try loadF32Tensor(allocator, g, try std.fmt.bufPrint(&name_buf_w, "encoder.layers.{d}.norm2.weight", .{i}), cfg.d_model);
+            errdefer allocator.free(n2w);
+            const n2b = try loadF32Tensor(allocator, g, try std.fmt.bufPrint(&name_buf_b, "encoder.layers.{d}.norm2.bias", .{i}), cfg.d_model);
+            errdefer allocator.free(n2b);
+
+            var ffn_0 = try loadLinear(
+                allocator,
+                g,
+                try std.fmt.bufPrint(&name_buf_w, "encoder.layers.{d}.ffn.net.0.weight", .{i}),
+                try std.fmt.bufPrint(&name_buf_b, "encoder.layers.{d}.ffn.net.0.bias", .{i}),
+                cfg.d_ff,
+                cfg.d_model,
+            );
+            errdefer ffn_0.deinit(allocator);
+
+            var ffn_3 = try loadLinear(
+                allocator,
+                g,
+                try std.fmt.bufPrint(&name_buf_w, "encoder.layers.{d}.ffn.net.3.weight", .{i}),
+                try std.fmt.bufPrint(&name_buf_b, "encoder.layers.{d}.ffn.net.3.bias", .{i}),
+                cfg.d_model,
+                cfg.d_ff,
+            );
+            errdefer ffn_3.deinit(allocator);
+
+            layers[i] = .{
+                .norm1_w = n1w,
+                .norm1_b = n1b,
+                .w_qkv = w_qkv,
+                .out_proj = out_proj,
+                .norm2_w = n2w,
+                .norm2_b = n2b,
+                .ffn_0 = ffn_0,
+                .ffn_3 = ffn_3,
+            };
+            loaded_layers += 1;
+        }
+
+        const final_norm_w = try loadF32Tensor(allocator, g, "encoder.final_norm.weight", cfg.d_model);
+        errdefer allocator.free(final_norm_w);
+        const final_norm_b = try loadF32Tensor(allocator, g, "encoder.final_norm.bias", cfg.d_model);
+        errdefer allocator.free(final_norm_b);
+
+        var encoder_proj = try loadLinear(allocator, g, "encoder_proj.weight", "encoder_proj.bias", cfg.head_hidden, cfg.d_model);
+        errdefer encoder_proj.deinit(allocator);
+
+        const up_out = cfg.upsample_factor * cfg.head_hidden;
+        const subpixel_w = try loadF32Tensor(allocator, g, "subpixel_upsample.weight", up_out * cfg.head_hidden * 3);
+        errdefer allocator.free(subpixel_w);
+        const subpixel_b = try loadF32Tensor(allocator, g, "subpixel_upsample.bias", up_out);
+        errdefer allocator.free(subpixel_b);
+
+        var head_fc1 = try loadLinear(
+            allocator,
+            g,
+            "head.first_hidden_to_hidden.weight",
+            "head.first_hidden_to_hidden.bias",
+            cfg.head_hidden,
+            cfg.head_hidden,
+        );
+        errdefer head_fc1.deinit(allocator);
+
+        var head_fc2 = try loadLinear(
+            allocator,
+            g,
+            "head.single_hidden_to_spks.weight",
+            "head.single_hidden_to_spks.bias",
+            cfg.num_speakers,
+            cfg.head_hidden,
+        );
+        errdefer head_fc2.deinit(allocator);
+
+        const rope_max_len = cfg.spkcache_len + cfg.chunk_len;
+        const rope = try precomputeRopeTable(allocator, rope_max_len, cfg.headDim(), cfg.rope_base);
+        errdefer {
+            allocator.free(rope.cos);
+            allocator.free(rope.sin);
+        }
+
+        var scratch = try ScratchBuf.init(allocator, cfg, rope_max_len);
+        errdefer scratch.deinit(allocator);
+
+        var pool_ptr: ?*kernels.ThreadPool = null;
+        if (io_opt) |io| {
+            if (n_threads > 1) {
+                const p = try allocator.create(kernels.ThreadPool);
+                errdefer allocator.destroy(p);
+                try p.init(io, n_threads);
+                pool_ptr = p;
+            }
+        }
+
+        return .{
+            .allocator = allocator,
+            .cfg = cfg,
+            .owned_gguf = null,
+            .pool = pool_ptr,
+            .fb = fb,
+            .sil_emb = sil_emb,
+            .pre_encode_proj = pre_encode_proj,
+            .embed_norm_w = embed_norm_w,
+            .embed_norm_b = embed_norm_b,
+            .layers = layers,
+            .final_norm_w = final_norm_w,
+            .final_norm_b = final_norm_b,
+            .encoder_proj = encoder_proj,
+            .subpixel_w = subpixel_w,
+            .subpixel_b = subpixel_b,
+            .head_fc1 = head_fc1,
+            .head_fc2 = head_fc2,
+            .rope_max_len = rope_max_len,
+            .rope_cos = rope.cos,
+            .rope_sin = rope.sin,
+            .scratch = scratch,
+        };
+    }
+
+    pub fn deinit(self: *NemotronDiarizer) void {
+        if (self.pool) |p| {
+            p.deinit();
+            self.allocator.destroy(p);
+            self.pool = null;
+        }
+        self.scratch.deinit(self.allocator);
+        self.allocator.free(self.rope_cos);
+        self.allocator.free(self.rope_sin);
+        self.head_fc2.deinit(self.allocator);
+        self.head_fc1.deinit(self.allocator);
+        self.allocator.free(self.subpixel_b);
+        self.allocator.free(self.subpixel_w);
+        self.encoder_proj.deinit(self.allocator);
+        self.allocator.free(self.final_norm_b);
+        self.allocator.free(self.final_norm_w);
+        for (self.layers) |*l| l.deinit(self.allocator);
+        self.allocator.free(self.layers);
+        self.allocator.free(self.embed_norm_b);
+        self.allocator.free(self.embed_norm_w);
+        self.pre_encode_proj.deinit(self.allocator);
+        self.allocator.free(self.sil_emb);
+        self.allocator.free(self.fb);
+        if (self.owned_gguf) |*g| {
+            g.deinit();
+            self.owned_gguf = null;
+        }
+    }
+
+    fn ensureCapacity(self: *NemotronDiarizer, t_len: usize) !void {
+        if (t_len <= self.rope_max_len and t_len <= self.scratch.max_t) return;
+        const new_max = @max(t_len, self.rope_max_len);
+        if (new_max > self.rope_max_len) {
+            const rope = try precomputeRopeTable(self.allocator, new_max, self.cfg.headDim(), self.cfg.rope_base);
+            self.allocator.free(self.rope_cos);
+            self.allocator.free(self.rope_sin);
+            self.rope_cos = rope.cos;
+            self.rope_sin = rope.sin;
+            self.rope_max_len = new_max;
+        }
+        if (new_max > self.scratch.max_t) {
+            const new_scratch = try ScratchBuf.init(self.allocator, self.cfg, new_max);
+            self.scratch.deinit(self.allocator);
+            self.scratch = new_scratch;
+        }
+    }
+
+    /// Forward pass on `embs` `[t_len, d_model]` -> writes `probs_hires` `[t_len * upsample_factor, num_speakers]`
+    /// and `probs_coarse` `[t_len, num_speakers]`. Zero heap allocations when `t_len <= rope_max_len`.
+    pub fn forwardChunk(
+        self: *NemotronDiarizer,
+        embs: []const f32,
+        t_len: usize,
+        probs_hires: []f32,
+        probs_coarse: []f32,
+    ) !void {
+        if (t_len == 0) return;
+        try self.ensureCapacity(t_len);
+
+        const cfg = self.cfg;
+        const d = cfg.d_model;
+        const n_heads = cfg.n_heads;
+        const hd = cfg.headDim();
+        const half_hd = hd / 2;
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+        const eps: f32 = 1e-5;
+
+        const x = self.scratch.x[0 .. t_len * d];
+        const h = self.scratch.h[0 .. t_len * d];
+        const qkv = self.scratch.qkv[0 .. t_len * 3 * d];
+        const q_buf = self.scratch.q[0 .. t_len * d];
+        const k_buf = self.scratch.k[0 .. t_len * d];
+        const v_buf = self.scratch.v[0 .. t_len * d];
+        const scores = self.scratch.attn_scores[0..t_len];
+        const ctx = self.scratch.ctx[0 .. t_len * d];
+        const ff = self.scratch.ff[0 .. t_len * cfg.d_ff];
+
+        @memcpy(x, embs[0 .. t_len * d]);
+
+        if (self.pool) |p| p.beginBurst();
+        defer if (self.pool) |p| p.endBurst();
+
+        for (self.layers) |layer| {
+            // 1. Pre-attention LayerNorm
+            for (0..t_len) |t| {
+                kernels.layerNorm(h[t * d ..][0..d], x[t * d ..][0..d], layer.norm1_w, layer.norm1_b, eps);
+            }
+
+            // 2. QKV projection (no bias)
+            linearForward(self.pool, layer.w_qkv, null, h, qkv, t_len);
+
+            // Split & transpose to [n_heads, t_len, head_dim] + apply NEOX RoPE
+            for (0..t_len) |t| {
+                const qkv_row = qkv[t * 3 * d ..][0 .. 3 * d];
+                const cos_row = self.rope_cos[t * half_hd ..][0..half_hd];
+                const sin_row = self.rope_sin[t * half_hd ..][0..half_hd];
+                for (0..n_heads) |hi| {
+                    const dst_off = (hi * t_len + t) * hd;
+                    const q_dst = q_buf[dst_off..][0..hd];
+                    const k_dst = k_buf[dst_off..][0..hd];
+                    const v_dst = v_buf[dst_off..][0..hd];
+                    @memcpy(q_dst, qkv_row[hi * hd ..][0..hd]);
+                    @memcpy(k_dst, qkv_row[d + hi * hd ..][0..hd]);
+                    @memcpy(v_dst, qkv_row[2 * d + hi * hd ..][0..hd]);
+                    kernels.ropeNeoxInPlace(q_dst, cos_row, sin_row);
+                    kernels.ropeNeoxInPlace(k_dst, cos_row, sin_row);
+                }
+            }
+
+            // 3. Multi-head self-attention
+            @memset(ctx, 0.0);
+            for (0..n_heads) |hi| {
+                const head_base = hi * t_len * hd;
+                for (0..t_len) |tq| {
+                    const q_vec = q_buf[head_base + tq * hd ..][0..hd];
+                    for (0..t_len) |tk| {
+                        const k_vec = k_buf[head_base + tk * hd ..][0..hd];
+                        scores[tk] = dotF32Simd(q_vec.ptr, k_vec.ptr, hd) * scale;
+                    }
+                    kernels.softmaxInPlace(scores);
+
+                    const ctx_dst = ctx[tq * d + hi * hd ..][0..hd];
+                    for (0..t_len) |tk| {
+                        const w_attn = scores[tk];
+                        const v_vec = v_buf[head_base + tk * hd ..][0..hd];
+                        var j: usize = 0;
+                        const V8 = @Vector(8, f32);
+                        const wv: V8 = @splat(w_attn);
+                        while (j + 8 <= hd) : (j += 8) {
+                            const cv: V8 = ctx_dst[j..][0..8].*;
+                            const vv: V8 = v_vec[j..][0..8].*;
+                            ctx_dst[j..][0..8].* = @mulAdd(V8, wv, vv, cv);
+                        }
+                        while (j < hd) : (j += 1) {
+                            ctx_dst[j] = @mulAdd(f32, w_attn, v_vec[j], ctx_dst[j]);
+                        }
+                    }
+                }
+            }
+
+            // 4. Out projection + residual
+            linearForward(self.pool, layer.out_proj.weight, layer.out_proj.bias, ctx, h, t_len);
+            kernels.addBiasInPlace(x, h);
+
+            // 5. FFN: LayerNorm -> Linear(d_ff) -> GELU -> Linear(d_model) + residual
+            for (0..t_len) |t| {
+                kernels.layerNorm(h[t * d ..][0..d], x[t * d ..][0..d], layer.norm2_w, layer.norm2_b, eps);
+            }
+            linearForward(self.pool, layer.ffn_0.weight, layer.ffn_0.bias, h, ff, t_len);
+            kernels.geluExactInPlace(ff);
+            linearForward(self.pool, layer.ffn_3.weight, layer.ffn_3.bias, ff, h, t_len);
+            kernels.addBiasInPlace(x, h);
+        }
+
+        // Final LayerNorm
+        for (0..t_len) |t| {
+            kernels.layerNorm(h[t * d ..][0..d], x[t * d ..][0..d], self.final_norm_w, self.final_norm_b, eps);
+        }
+
+        // encoder_proj: [t_len, d_model] -> [t_len, head_hidden]
+        const hh = cfg.head_hidden;
+        const h192 = self.scratch.h192[0 .. t_len * hh];
+        linearForward(self.pool, self.encoder_proj.weight, self.encoder_proj.bias, h, h192, t_len);
+
+        // subpixel_upsample Conv1d(in=hh, out=upsample_factor*hh, k=3, pad=1)
+        const up_out = cfg.upsample_factor * hh;
+        const up = self.scratch.up[0 .. t_len * up_out];
+        for (0..t_len) |t| {
+            const out_row = up[t * up_out ..][0..up_out];
+            for (0..up_out) |co| {
+                var acc: f32 = self.subpixel_b[co];
+                const w_co = self.subpixel_w[co * hh * 3 ..];
+                inline for (0..3) |ki| {
+                    const ti_signed: isize = @as(isize, @intCast(t)) + @as(isize, @intCast(ki)) - 1;
+                    if (ti_signed >= 0 and ti_signed < @as(isize, @intCast(t_len))) {
+                        const ti: usize = @intCast(ti_signed);
+                        const in_row = h192[ti * hh ..][0..hh];
+                        for (0..hh) |ci| {
+                            acc = @mulAdd(f32, in_row[ci], w_co[ci * 3 + ki], acc);
+                        }
+                    }
+                }
+                out_row[co] = acc;
+            }
+        }
+
+        // Reshape [t_len, upsample_factor * hh] -> [t_len * upsample_factor, hh] (zero-copy!)
+        const t_hires = t_len * cfg.upsample_factor;
+        const head_tmp = self.scratch.head_tmp[0 .. t_hires * hh];
+        reluInPlace(up);
+        linearForward(self.pool, self.head_fc1.weight, self.head_fc1.bias, up, head_tmp, t_hires);
+        reluInPlace(head_tmp);
+        linearForward(self.pool, self.head_fc2.weight, self.head_fc2.bias, head_tmp, probs_hires[0 .. t_hires * cfg.num_speakers], t_hires);
+        kernels.sigmoidInPlace(probs_hires[0 .. t_hires * cfg.num_speakers]);
+
+        // Coarse probs: mean over upsample_factor subframes
+        const inv_up: f32 = 1.0 / @as(f32, @floatFromInt(cfg.upsample_factor));
+        for (0..t_len) |t| {
+            const c_row = probs_coarse[t * cfg.num_speakers ..][0..cfg.num_speakers];
+            @memset(c_row, 0.0);
+            for (0..cfg.upsample_factor) |u| {
+                const h_row = probs_hires[(t * cfg.upsample_factor + u) * cfg.num_speakers ..][0..cfg.num_speakers];
+                for (0..cfg.num_speakers) |s| {
+                    c_row[s] += h_row[s];
+                }
+            }
+            for (0..cfg.num_speakers) |s| {
+                c_row[s] *= inv_up;
+            }
+        }
+    }
+
+    fn preEncode(self: *NemotronDiarizer, allocator: std.mem.Allocator, pcm_16k: []const f32) !struct { embs: []f32, n_sub: usize } {
+        const cfg = self.cfg;
+        const win_len: usize = @intFromFloat(@round(cfg.window_size * @as(f32, @floatFromInt(cfg.sample_rate))));
+        const hop_len: usize = @intFromFloat(@round(cfg.window_stride * @as(f32, @floatFromInt(cfg.sample_rate))));
+        const mel_cfg = audio.MelConfig{
+            .sample_rate = cfg.sample_rate,
+            .n_fft = cfg.n_fft,
+            .win_len = win_len,
+            .hop_len = hop_len,
+            .n_mels = cfg.n_mels,
+            .f_min = 0.0,
+            .f_max = @as(f32, @floatFromInt(cfg.sample_rate)) * 0.5,
+            .preemph = cfg.preemph,
+            .pad_mode = .center_zero,
+            .spectrum = .power,
+            .log_guard = cfg.log_zero_guard,
+            .fb_source = .{ .external = self.fb },
+        };
+
+        var mel = try audio.computeLogMel(allocator, pcm_16k, mel_cfg);
+        defer mel.deinit(allocator);
+
+        if (mel.n_frames == 0) {
+            return .{ .embs = try allocator.alloc(f32, 0), .n_sub = 0 };
+        }
+
+        const stacked = try stackMelFrames(allocator, mel.data, mel.n_frames, cfg.n_mels, cfg.subsampling_factor);
+        defer allocator.free(stacked);
+
+        const n_sub = stacked.len / (cfg.subsampling_factor * cfg.n_mels);
+        const embs = try allocator.alloc(f32, n_sub * cfg.d_model);
+        errdefer allocator.free(embs);
+
+        linearForward(self.pool, self.pre_encode_proj.weight, self.pre_encode_proj.bias, stacked, embs, n_sub);
+        for (0..n_sub) |t| {
+            const row = embs[t * cfg.d_model ..][0..cfg.d_model];
+            kernels.layerNorm(row, row, self.embed_norm_w, self.embed_norm_b, 1e-5);
+        }
+        return .{ .embs = embs, .n_sub = n_sub };
+    }
+
+    /// Run streaming or non-streaming inference on pre-encoded embeddings `[n_sub, d_model]`.
+    pub fn predictProbsFromEmbs(
+        self: *NemotronDiarizer,
+        allocator: std.mem.Allocator,
+        embs_all: []const f32,
+        n_sub: usize,
+        streaming: bool,
+    ) !ProbsResult {
+        const cfg = self.cfg;
+        if (n_sub == 0) {
+            return .{
+                .probs_hires = try allocator.alloc(f32, 0),
+                .n_frames = 0,
+                .num_speakers = cfg.num_speakers,
+            };
+        }
+
+        const total_hires = n_sub * cfg.upsample_factor;
+        const out_hires = try allocator.alloc(f32, total_hires * cfg.num_speakers);
+        errdefer allocator.free(out_hires);
+
+        if (!streaming or n_sub <= cfg.chunk_len) {
+            const coarse = try allocator.alloc(f32, n_sub * cfg.num_speakers);
+            defer allocator.free(coarse);
+            try self.forwardChunk(embs_all, n_sub, out_hires, coarse);
+            return .{
+                .probs_hires = out_hires,
+                .n_frames = total_hires,
+                .num_speakers = cfg.num_speakers,
+            };
+        }
+
+        var spkcache_embs = try allocator.alloc(f32, 0);
+        defer allocator.free(spkcache_embs);
+        var spkcache_preds = try allocator.alloc(f32, 0);
+        defer allocator.free(spkcache_preds);
+        var cache_n: usize = 0;
+
+        const max_in = cfg.spkcache_len + cfg.chunk_len;
+        const inp_buf = try allocator.alloc(f32, max_in * cfg.d_model);
+        defer allocator.free(inp_buf);
+        const chunk_hires_buf = try allocator.alloc(f32, max_in * cfg.upsample_factor * cfg.num_speakers);
+        defer allocator.free(chunk_hires_buf);
+        const chunk_coarse_buf = try allocator.alloc(f32, max_in * cfg.num_speakers);
+        defer allocator.free(chunk_coarse_buf);
+        const merged_preds_buf = try allocator.alloc(f32, max_in * cfg.num_speakers);
+        defer allocator.free(merged_preds_buf);
+
+        var start: usize = 0;
+        while (start < n_sub) : (start += cfg.chunk_len) {
+            const cur_len = @min(cfg.chunk_len, n_sub - start);
+            const total_in = cache_n + cur_len;
+
+            if (cache_n > 0) {
+                @memcpy(inp_buf[0 .. cache_n * cfg.d_model], spkcache_embs[0 .. cache_n * cfg.d_model]);
+            }
+            @memcpy(
+                inp_buf[cache_n * cfg.d_model .. total_in * cfg.d_model],
+                embs_all[start * cfg.d_model .. (start + cur_len) * cfg.d_model],
+            );
+
+            try self.forwardChunk(
+                inp_buf[0 .. total_in * cfg.d_model],
+                total_in,
+                chunk_hires_buf[0 .. total_in * cfg.upsample_factor * cfg.num_speakers],
+                chunk_coarse_buf[0 .. total_in * cfg.num_speakers],
+            );
+
+            // Extract chunk hires probs
+            const src_hires_off = cache_n * cfg.upsample_factor * cfg.num_speakers;
+            const dst_hires_off = start * cfg.upsample_factor * cfg.num_speakers;
+            const copy_hires_len = cur_len * cfg.upsample_factor * cfg.num_speakers;
+            @memcpy(out_hires[dst_hires_off .. dst_hires_off + copy_hires_len], chunk_hires_buf[src_hires_off .. src_hires_off + copy_hires_len]);
+
+            // Update & compress AOSC speaker cache
+            if (cache_n > 0) {
+                @memcpy(merged_preds_buf[0 .. cache_n * cfg.num_speakers], spkcache_preds[0 .. cache_n * cfg.num_speakers]);
+            }
+            @memcpy(
+                merged_preds_buf[cache_n * cfg.num_speakers .. total_in * cfg.num_speakers],
+                chunk_coarse_buf[cache_n * cfg.num_speakers .. total_in * cfg.num_speakers],
+            );
+
+            const compressed = try compressSpkcacheAosc(
+                allocator,
+                inp_buf[0 .. total_in * cfg.d_model],
+                merged_preds_buf[0 .. total_in * cfg.num_speakers],
+                total_in,
+                cfg.d_model,
+                cfg.num_speakers,
+                cfg.spkcache_len,
+                self.sil_emb,
+                cfg.pred_score_threshold,
+                cfg.scores_boost_latest,
+                cfg.sil_frames_per_spk,
+            );
+            allocator.free(spkcache_embs);
+            allocator.free(spkcache_preds);
+            spkcache_embs = compressed.embs;
+            spkcache_preds = compressed.preds;
+            cache_n = compressed.n_frames;
+        }
+
+        return .{
+            .probs_hires = out_hires,
+            .n_frames = total_hires,
+            .num_speakers = cfg.num_speakers,
+        };
+    }
+
+    pub fn predictProbs(
+        self: *NemotronDiarizer,
+        allocator: std.mem.Allocator,
+        pcm_16k: []const f32,
+        streaming: bool,
+    ) !ProbsResult {
+        const pe = try self.preEncode(allocator, pcm_16k);
+        defer allocator.free(pe.embs);
+        return try self.predictProbsFromEmbs(allocator, pe.embs, pe.n_sub, streaming);
+    }
+
+    pub fn diarize(
+        self: *NemotronDiarizer,
+        allocator: std.mem.Allocator,
+        pcm_16k: []const f32,
+        opts: DiarOptions,
+    ) ![]DiarSegment {
+        var res = try self.predictProbs(allocator, pcm_16k, true);
+        defer res.deinit(allocator);
+
+        var eff_opts = opts;
+        if (eff_opts.max_duration_s <= 0.0 and pcm_16k.len > 0) {
+            eff_opts.max_duration_s = @as(f32, @floatFromInt(pcm_16k.len)) / @as(f32, @floatFromInt(self.cfg.sample_rate));
+        }
+        return try probsToSegments(allocator, res.probs_hires, res.n_frames, res.num_speakers, eff_opts);
+    }
+};
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+test "stackMelFrames exact and tail zero-padding" {
+    const allocator = std.testing.allocator;
+
+    // Empty input
+    const empty = try stackMelFrames(allocator, &.{}, 0, 4, 8);
+    defer allocator.free(empty);
+    try std.testing.expectEqual(@as(usize, 0), empty.len);
+
+    // Exact multiple: 4 frames, n_mels=2, factor=2 -> 2 stacked frames of 4
+    const exact_in = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const exact_out = try stackMelFrames(allocator, &exact_in, 4, 2, 2);
+    defer allocator.free(exact_out);
+    try std.testing.expectEqualSlices(f32, &exact_in, exact_out);
+
+    // Tail zero-pad: 3 frames, n_mels=2, factor=4 -> 1 stacked frame of 8 with last 2 zeros
+    const tail_in = [_]f32{ -1.5, -2.5, -3.5, -4.5, -5.5, -6.5 };
+    const tail_out = try stackMelFrames(allocator, &tail_in, 3, 2, 4);
+    defer allocator.free(tail_out);
+    try std.testing.expectEqual(@as(usize, 8), tail_out.len);
+    try std.testing.expectEqualSlices(f32, &tail_in, tail_out[0..6]);
+    try std.testing.expectEqual(@as(f32, 0.0), tail_out[6]);
+    try std.testing.expectEqual(@as(f32, 0.0), tail_out[7]);
+}
+
+test "compressSpkcacheAosc per-speaker selection, chronological order, silence rows, fallback" {
+    const allocator = std.testing.allocator;
+    const d_model: usize = 2;
+    const num_spks: usize = 2;
+    const n_frames: usize = 10;
+    const spkcache_len: usize = 6;
+    const sil_emb = [_]f32{ -99.0, -99.0 };
+
+    // Build embs where emb[t] = {t, t*10} so we can verify chronological order
+    var embs: [n_frames * d_model]f32 = undefined;
+    var preds: [n_frames * num_spks]f32 = @splat(0.01);
+    for (0..n_frames) |t| {
+        embs[t * d_model] = @floatFromInt(t);
+        embs[t * d_model + 1] = @floatFromInt(t * 10);
+    }
+    // Speaker 0 strong at frames 7, 2, 5 (budget = (6 - 2)/2 = 2 -> picks 7 and 5, re-sorted to 5, 7)
+    preds[2 * num_spks + 0] = 0.60;
+    preds[5 * num_spks + 0] = 0.80;
+    preds[7 * num_spks + 0] = 0.90;
+    // Speaker 1 strong at frames 8, 1 (picks 1, 8 in chronological order)
+    preds[1 * num_spks + 1] = 0.85;
+    preds[8 * num_spks + 1] = 0.75;
+
+    var res = try compressSpkcacheAosc(
+        allocator,
+        &embs,
+        &preds,
+        n_frames,
+        d_model,
+        num_spks,
+        spkcache_len,
+        &sil_emb,
+        0.25,
+        0.05,
+        1,
+    );
+    defer res.deinit(allocator);
+
+    try std.testing.expectEqual(@as(usize, 6), res.n_frames);
+    // Expected order: spk0(5, 7), sil, spk1(1, 8), sil
+    try std.testing.expectEqual(@as(f32, 5.0), res.embs[0 * d_model]);
+    try std.testing.expectEqual(@as(f32, 7.0), res.embs[1 * d_model]);
+    try std.testing.expectEqual(@as(f32, -99.0), res.embs[2 * d_model]);
+    try std.testing.expectEqual(@as(f32, 0.0), res.preds[2 * num_spks + 0]);
+    try std.testing.expectEqual(@as(f32, 0.0), res.preds[2 * num_spks + 1]);
+    try std.testing.expectEqual(@as(f32, 1.0), res.embs[3 * d_model]);
+    try std.testing.expectEqual(@as(f32, 8.0), res.embs[4 * d_model]);
+    try std.testing.expectEqual(@as(f32, -99.0), res.embs[5 * d_model]);
+
+    // Fallback when sil_frames_per_spk=0 and all preds < threshold
+    var low_preds: [n_frames * num_spks]f32 = @splat(0.05);
+    var fb_res = try compressSpkcacheAosc(
+        allocator,
+        &embs,
+        &low_preds,
+        n_frames,
+        d_model,
+        num_spks,
+        spkcache_len,
+        &sil_emb,
+        0.25,
+        0.05,
+        0,
+    );
+    defer fb_res.deinit(allocator);
+    try std.testing.expectEqual(spkcache_len, fb_res.n_frames);
+    // Last 6 frames: 4, 5, 6, 7, 8, 9
+    try std.testing.expectEqual(@as(f32, 4.0), fb_res.embs[0]);
+    try std.testing.expectEqual(@as(f32, 9.0), fb_res.embs[(spkcache_len - 1) * d_model]);
+}
+
+test "probsToSegments hysteresis, padding, merging, clamping, and formatRttm" {
+    const allocator = std.testing.allocator;
+    const n_frames: usize = 100; // 1.0s at 10ms
+    const num_spks: usize = 2;
+    var probs: [n_frames * num_spks]f32 = @splat(0.0);
+
+    // Speaker 0: frames 10..30 (0.10..0.30) and 35..50 (0.35..0.50) -> gap 0.05 <= 0.10 merged!
+    for (10..30) |t| probs[t * num_spks + 0] = 0.8;
+    for (35..50) |t| probs[t * num_spks + 0] = 0.8;
+
+    // Speaker 1: frames 5..20 (0.05..0.20) -> earlier start, should sort first!
+    for (5..20) |t| probs[t * num_spks + 1] = 0.9;
+
+    const segs = try probsToSegments(allocator, &probs, n_frames, num_spks, .{
+        .onset = 0.5,
+        .offset = 0.5,
+        .pad_onset = 0.0,
+        .pad_offset = 0.0,
+        .min_duration_on = 0.1,
+        .min_duration_off = 0.1,
+        .max_duration_s = 0.45,
+        .frame_duration_s = 0.01,
+    });
+    defer allocator.free(segs);
+
+    try std.testing.expectEqual(@as(usize, 2), segs.len);
+    // First segment: speaker 1 (0.05..0.20)
+    try std.testing.expectEqual(@as(u8, 1), segs[0].speaker);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.05), segs[0].start_s, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.20), segs[0].end_s, 1e-4);
+    // Second segment: speaker 0 merged & clamped to 0.45 (0.10..0.45)
+    try std.testing.expectEqual(@as(u8, 0), segs[1].speaker);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.10), segs[1].start_s, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.45), segs[1].end_s, 1e-4);
+
+    const rttm = try formatRttm(allocator, segs, "rec1");
+    defer allocator.free(rttm);
+    try std.testing.expect(std.mem.indexOf(u8, rttm, "SPEAKER rec1 1 0.050 0.150 <NA> <NA> speaker_2 <NA> <NA>\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rttm, "SPEAKER rec1 1 0.100 0.350 <NA> <NA> speaker_1 <NA> <NA>\n") != null);
+}
+
+// Helper to build a synthetic tiny GGUF v3 in memory for end-to-end testing
+fn appendU32(list: *std.ArrayList(u8), allocator: std.mem.Allocator, v: u32) !void {
+    var b: [4]u8 = undefined;
+    std.mem.writeInt(u32, &b, v, .little);
+    try list.appendSlice(allocator, &b);
+}
+
+fn appendU64(list: *std.ArrayList(u8), allocator: std.mem.Allocator, v: u64) !void {
+    var b: [8]u8 = undefined;
+    std.mem.writeInt(u64, &b, v, .little);
+    try list.appendSlice(allocator, &b);
+}
+
+fn appendF32(list: *std.ArrayList(u8), allocator: std.mem.Allocator, v: f32) !void {
+    try appendU32(list, allocator, @bitCast(v));
+}
+
+fn appendStr(list: *std.ArrayList(u8), allocator: std.mem.Allocator, s: []const u8) !void {
+    try appendU64(list, allocator, s.len);
+    try list.appendSlice(allocator, s);
+}
+
+fn appendKvU32(list: *std.ArrayList(u8), allocator: std.mem.Allocator, k: []const u8, v: u32) !void {
+    try appendStr(list, allocator, k);
+    try appendU32(list, allocator, 4); // GGUF_TYPE_UINT32
+    try appendU32(list, allocator, v);
+}
+
+const TinyTensorDesc = struct {
+    name: []const u8,
+    n_elems: usize,
+    fill: f32,
+};
+
+fn buildTinySortformerGguf(allocator: std.mem.Allocator) ![]u8 {
+    const d_model: usize = 32;
+    const n_layers: usize = 2;
+    const n_heads: usize = 2;
+    const d_ff: usize = 64;
+    const head_hidden: usize = 16;
+    const num_speakers: usize = 4;
+    const chunk_len: usize = 8;
+    const spkcache_len: usize = 8;
+    const subsampling_factor: usize = 2;
+    const upsample_factor: usize = 2;
+    const n_mels: usize = 8;
+    const n_fft: usize = 16;
+    const n_bins: usize = n_fft / 2 + 1;
+
+    var descs = std.ArrayList(TinyTensorDesc).empty;
+    defer descs.deinit(allocator);
+    var owned_names = std.ArrayList([]u8).empty;
+    defer {
+        for (owned_names.items) |s| allocator.free(s);
+        owned_names.deinit(allocator);
+    }
+
+    try descs.append(allocator, .{ .name = "preprocessor.fb", .n_elems = n_mels * n_bins, .fill = 0.01 });
+    try descs.append(allocator, .{ .name = "learnable_sil_emb", .n_elems = d_model, .fill = 0.0 });
+    try descs.append(allocator, .{ .name = "encoder.pre_encode.proj.weight", .n_elems = d_model * n_mels * subsampling_factor, .fill = 0.02 });
+    try descs.append(allocator, .{ .name = "encoder.embed_norm.weight", .n_elems = d_model, .fill = 1.0 });
+    try descs.append(allocator, .{ .name = "encoder.embed_norm.bias", .n_elems = d_model, .fill = 0.0 });
+
+    for (0..n_layers) |i| {
+        const specs = [_]struct { suffix: []const u8, n: usize, f: f32 }{
+            .{ .suffix = "norm1.weight", .n = d_model, .f = 1.0 },
+            .{ .suffix = "norm1.bias", .n = d_model, .f = 0.0 },
+            .{ .suffix = "attn.w_qkv.weight", .n = 3 * d_model * d_model, .f = 0.01 },
+            .{ .suffix = "attn.out_proj.weight", .n = d_model * d_model, .f = 0.01 },
+            .{ .suffix = "attn.out_proj.bias", .n = d_model, .f = 0.0 },
+            .{ .suffix = "norm2.weight", .n = d_model, .f = 1.0 },
+            .{ .suffix = "norm2.bias", .n = d_model, .f = 0.0 },
+            .{ .suffix = "ffn.net.0.weight", .n = d_ff * d_model, .f = 0.01 },
+            .{ .suffix = "ffn.net.0.bias", .n = d_ff, .f = 0.0 },
+            .{ .suffix = "ffn.net.3.weight", .n = d_model * d_ff, .f = 0.01 },
+            .{ .suffix = "ffn.net.3.bias", .n = d_model, .f = 0.0 },
+        };
+        for (specs) |sp| {
+            const name = try std.fmt.allocPrint(allocator, "encoder.layers.{d}.{s}", .{ i, sp.suffix });
+            try owned_names.append(allocator, name);
+            try descs.append(allocator, .{ .name = name, .n_elems = sp.n, .fill = sp.f });
+        }
+    }
+
+    try descs.append(allocator, .{ .name = "encoder.final_norm.weight", .n_elems = d_model, .fill = 1.0 });
+    try descs.append(allocator, .{ .name = "encoder.final_norm.bias", .n_elems = d_model, .fill = 0.0 });
+    try descs.append(allocator, .{ .name = "encoder_proj.weight", .n_elems = head_hidden * d_model, .fill = 0.02 });
+    try descs.append(allocator, .{ .name = "encoder_proj.bias", .n_elems = head_hidden, .fill = 0.0 });
+    try descs.append(allocator, .{ .name = "subpixel_upsample.weight", .n_elems = upsample_factor * head_hidden * head_hidden * 3, .fill = 0.01 });
+    try descs.append(allocator, .{ .name = "subpixel_upsample.bias", .n_elems = upsample_factor * head_hidden, .fill = 0.0 });
+    try descs.append(allocator, .{ .name = "head.first_hidden_to_hidden.weight", .n_elems = head_hidden * head_hidden, .fill = 0.02 });
+    try descs.append(allocator, .{ .name = "head.first_hidden_to_hidden.bias", .n_elems = head_hidden, .fill = 0.0 });
+    try descs.append(allocator, .{ .name = "head.single_hidden_to_spks.weight", .n_elems = num_speakers * head_hidden, .fill = 0.02 });
+    try descs.append(allocator, .{ .name = "head.single_hidden_to_spks.bias", .n_elems = num_speakers, .fill = 0.0 });
+
+    var buf = std.ArrayList(u8).empty;
+    errdefer buf.deinit(allocator);
+
+    try buf.appendSlice(allocator, "GGUF");
+    try appendU32(&buf, allocator, 3);
+    try appendU64(&buf, allocator, descs.items.len);
+    try appendU64(&buf, allocator, 12); // n_kv
+
+    try appendKvU32(&buf, allocator, "sortformer.encoder.d_model", d_model);
+    try appendKvU32(&buf, allocator, "sortformer.encoder.n_layers", n_layers);
+    try appendKvU32(&buf, allocator, "sortformer.encoder.n_heads", n_heads);
+    try appendKvU32(&buf, allocator, "sortformer.encoder.d_ff", d_ff);
+    try appendKvU32(&buf, allocator, "sortformer.head_hidden", head_hidden);
+    try appendKvU32(&buf, allocator, "sortformer.num_speakers", num_speakers);
+    try appendKvU32(&buf, allocator, "sortformer.streaming.chunk_len", chunk_len);
+    try appendKvU32(&buf, allocator, "sortformer.streaming.spkcache_len", spkcache_len);
+    try appendKvU32(&buf, allocator, "sortformer.encoder.subsampling_factor", subsampling_factor);
+    try appendKvU32(&buf, allocator, "sortformer.upsample_factor", upsample_factor);
+    try appendKvU32(&buf, allocator, "sortformer.preprocessor.n_mels", n_mels);
+    try appendKvU32(&buf, allocator, "sortformer.preprocessor.n_fft", n_fft);
+
+    // Tensor info table
+    var offset: u64 = 0;
+    for (descs.items) |desc| {
+        try appendStr(&buf, allocator, desc.name);
+        try appendU32(&buf, allocator, 1); // 1D flattened
+        try appendU64(&buf, allocator, desc.n_elems);
+        try appendU32(&buf, allocator, 0); // GGML_TYPE_F32
+        try appendU64(&buf, allocator, offset);
+        const bytes = @as(u64, desc.n_elems) * 4;
+        offset = std.mem.alignForward(u64, offset + bytes, 32);
+    }
+
+    // Pad header to 32-byte alignment
+    const aligned_hdr = std.mem.alignForward(usize, buf.items.len, 32);
+    try buf.appendNTimes(allocator, 0, aligned_hdr - buf.items.len);
+
+    // Tensor data
+    for (descs.items) |desc| {
+        for (0..desc.n_elems) |_| try appendF32(&buf, allocator, desc.fill);
+        const aligned_cur = std.mem.alignForward(usize, buf.items.len, 32);
+        try buf.appendNTimes(allocator, 0, aligned_cur - buf.items.len);
+    }
+
+    return try buf.toOwnedSlice(allocator);
+}
+
+test "NemotronDiarizer synthetic tiny-model end-to-end streaming" {
+    const allocator = std.testing.allocator;
+    const gguf_bytes = try buildTinySortformerGguf(allocator);
+    defer allocator.free(gguf_bytes);
+
+    var g = try GenericGguf.initFromBytes(allocator, gguf_bytes);
+    defer g.deinit();
+
+    var diar = try NemotronDiarizer.initFromGenericGguf(allocator, &g, 1);
+    defer diar.deinit();
+
+    const cases = [_]usize{ 0, 1, 4, 8, 9, 16 };
+    for (cases) |n_sub| {
+        const embs = try allocator.alloc(f32, n_sub * diar.cfg.d_model);
+        defer allocator.free(embs);
+        for (embs, 0..) |*v, idx| {
+            v.* = @sin(@as(f32, @floatFromInt(idx)) * 0.07) * 0.5;
+        }
+
+        var res = try diar.predictProbsFromEmbs(allocator, embs, n_sub, true);
+        defer res.deinit(allocator);
+
+        try std.testing.expectEqual(n_sub * diar.cfg.upsample_factor, res.n_frames);
+        try std.testing.expectEqual(diar.cfg.num_speakers, res.num_speakers);
+        for (res.probs_hires) |p| {
+            try std.testing.expect(std.math.isFinite(p));
+            try std.testing.expect(p >= 0.0 and p <= 1.0);
+        }
+    }
+}

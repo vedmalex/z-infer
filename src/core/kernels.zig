@@ -808,3 +808,392 @@ pub fn l2Normalize(src: []const f32, dst: []f32) void {
         dst[i] = v * inv;
     }
 }
+
+/// Vectorized LayerNorm (2-pass for numerical stability):
+/// out[i] = (x[i] - mean) * inv_std * gamma[i] + beta[i]
+pub fn layerNorm(out: []f32, x: []const f32, gamma: []const f32, beta: []const f32, eps: f32) void {
+    const n = x.len;
+    std.debug.assert(out.len == n and gamma.len == n and beta.len == n);
+    if (n == 0) return;
+
+    const V8 = @Vector(8, f32);
+    const inv_n: f32 = 1.0 / @as(f32, @floatFromInt(n));
+
+    // Pass 1: mean
+    var sum0: V8 = @splat(0.0);
+    var sum1: V8 = @splat(0.0);
+    var i: usize = 0;
+    while (i + 15 < n) : (i += 16) {
+        sum0 += @as(V8, x[i..][0..8].*);
+        sum1 += @as(V8, x[i + 8 ..][0..8].*);
+    }
+    while (i + 7 < n) : (i += 8) {
+        sum0 += @as(V8, x[i..][0..8].*);
+    }
+    var sum = @reduce(.Add, sum0 + sum1);
+    while (i < n) : (i += 1) {
+        sum += x[i];
+    }
+    const mean = sum * inv_n;
+    const mean_v: V8 = @splat(mean);
+
+    // Pass 2: variance
+    var var0: V8 = @splat(0.0);
+    var var1: V8 = @splat(0.0);
+    i = 0;
+    while (i + 15 < n) : (i += 16) {
+        const d0 = @as(V8, x[i..][0..8].*) - mean_v;
+        const d1 = @as(V8, x[i + 8 ..][0..8].*) - mean_v;
+        var0 = @mulAdd(V8, d0, d0, var0);
+        var1 = @mulAdd(V8, d1, d1, var1);
+    }
+    while (i + 7 < n) : (i += 8) {
+        const d0 = @as(V8, x[i..][0..8].*) - mean_v;
+        var0 = @mulAdd(V8, d0, d0, var0);
+    }
+    var var_sum = @reduce(.Add, var0 + var1);
+    while (i < n) : (i += 1) {
+        const d = x[i] - mean;
+        var_sum = @mulAdd(f32, d, d, var_sum);
+    }
+    const inv_std: f32 = 1.0 / @sqrt(var_sum * inv_n + eps);
+    const inv_std_v: V8 = @splat(inv_std);
+
+    // Pass 3: normalize + affine
+    i = 0;
+    while (i + 7 < n) : (i += 8) {
+        const v: V8 = x[i..][0..8].*;
+        const g: V8 = gamma[i..][0..8].*;
+        const b: V8 = beta[i..][0..8].*;
+        out[i..][0..8].* = @mulAdd(V8, (v - mean_v) * inv_std_v, g, b);
+    }
+    while (i < n) : (i += 1) {
+        out[i] = @mulAdd(f32, (x[i] - mean) * inv_std, gamma[i], beta[i]);
+    }
+}
+
+/// Exact erf-based GELU in-place: 0.5 * x * (1 + erf(x / sqrt(2)))
+/// Uses Abramowitz & Stegun 7.1.26 rational approximation in @Vector(8, f32)
+/// (max abs error < 1.5e-7 over all f32, matching PyTorch/MAX ops.gelu).
+pub fn geluExactInPlace(x: []f32) void {
+    const V8 = @Vector(8, f32);
+    const inv_sqrt2: f32 = 0.7071067811865475;
+    const p_s: f32 = 0.3275911;
+    const a1_s: f32 = 0.254829592;
+    const a2_s: f32 = -0.284496736;
+    const a3_s: f32 = 1.421413741;
+    const a4_s: f32 = -1.453152027;
+    const a5_s: f32 = 1.061405429;
+
+    const inv_sqrt2_v: V8 = @splat(inv_sqrt2);
+    const p_v: V8 = @splat(p_s);
+    const a1_v: V8 = @splat(a1_s);
+    const a2_v: V8 = @splat(a2_s);
+    const a3_v: V8 = @splat(a3_s);
+    const a4_v: V8 = @splat(a4_s);
+    const a5_v: V8 = @splat(a5_s);
+    const one_v: V8 = @splat(1.0);
+    const half_v: V8 = @splat(0.5);
+    const zero_v: V8 = @splat(0.0);
+
+    var i: usize = 0;
+    while (i + 7 < x.len) : (i += 8) {
+        const v: V8 = x[i..][0..8].*;
+        const z = @abs(v) * inv_sqrt2_v;
+        const t = one_v / @mulAdd(V8, p_v, z, one_v);
+        var poly = @mulAdd(V8, a5_v, t, a4_v);
+        poly = @mulAdd(V8, poly, t, a3_v);
+        poly = @mulAdd(V8, poly, t, a2_v);
+        poly = @mulAdd(V8, poly, t, a1_v);
+        poly *= t;
+        const erf_abs = one_v - poly * @exp(-(z * z));
+        const erf_val = @select(f32, v >= zero_v, erf_abs, -erf_abs);
+        x[i..][0..8].* = half_v * v * (one_v + erf_val);
+    }
+    while (i < x.len) : (i += 1) {
+        const v = x[i];
+        const z = @abs(v) * inv_sqrt2;
+        const t = 1.0 / @mulAdd(f32, p_s, z, 1.0);
+        var poly = @mulAdd(f32, a5_s, t, a4_s);
+        poly = @mulAdd(f32, poly, t, a3_s);
+        poly = @mulAdd(f32, poly, t, a2_s);
+        poly = @mulAdd(f32, poly, t, a1_s);
+        poly *= t;
+        const erf_abs = 1.0 - poly * @exp(-(z * z));
+        const erf_val = if (v >= 0.0) erf_abs else -erf_abs;
+        x[i] = 0.5 * v * (1.0 + erf_val);
+    }
+}
+
+/// Numerically stable in-place softmax using @Vector(8, f32) + scalar tail.
+pub fn softmaxInPlace(x: []f32) void {
+    const n = x.len;
+    if (n == 0) return;
+
+    const V8 = @Vector(8, f32);
+
+    // Pass 1: max reduction
+    var max_v: V8 = @splat(-std.math.inf(f32));
+    var i: usize = 0;
+    while (i + 7 < n) : (i += 8) {
+        const v: V8 = x[i..][0..8].*;
+        max_v = @max(max_v, v);
+    }
+    var max_val = @reduce(.Max, max_v);
+    while (i < n) : (i += 1) {
+        if (x[i] > max_val) max_val = x[i];
+    }
+
+    // Pass 2: exp(x - max) and sum
+    const mv: V8 = @splat(max_val);
+    var sum_v: V8 = @splat(0.0);
+    i = 0;
+    while (i + 7 < n) : (i += 8) {
+        const v: V8 = x[i..][0..8].*;
+        const e = @exp(v - mv);
+        x[i..][0..8].* = e;
+        sum_v += e;
+    }
+    var sum = @reduce(.Add, sum_v);
+    while (i < n) : (i += 1) {
+        const e = @exp(x[i] - max_val);
+        x[i] = e;
+        sum += e;
+    }
+
+    // Pass 3: normalize
+    const inv_sum: f32 = if (sum > 0.0) 1.0 / sum else 0.0;
+    const inv_v: V8 = @splat(inv_sum);
+    i = 0;
+    while (i + 7 < n) : (i += 8) {
+        const v: V8 = x[i..][0..8].*;
+        x[i..][0..8].* = v * inv_v;
+    }
+    while (i < n) : (i += 1) {
+        x[i] *= inv_sum;
+    }
+}
+
+/// Vectorized in-place sigmoid: x[i] = 1 / (1 + exp(-x[i]))
+pub fn sigmoidInPlace(x: []f32) void {
+    const V8 = @Vector(8, f32);
+    const one_v: V8 = @splat(1.0);
+    var i: usize = 0;
+    while (i + 7 < x.len) : (i += 8) {
+        const v: V8 = x[i..][0..8].*;
+        x[i..][0..8].* = one_v / (one_v + @exp(-v));
+    }
+    while (i < x.len) : (i += 1) {
+        x[i] = 1.0 / (1.0 + @exp(-x[i]));
+    }
+}
+
+/// Vectorized in-place bias addition: y[i] += bias[i]
+pub fn addBiasInPlace(y: []f32, bias: []const f32) void {
+    std.debug.assert(y.len == bias.len);
+    const V8 = @Vector(8, f32);
+    var i: usize = 0;
+    while (i + 7 < y.len) : (i += 8) {
+        const yv: V8 = y[i..][0..8].*;
+        const bv: V8 = bias[i..][0..8].*;
+        y[i..][0..8].* = yv + bv;
+    }
+    while (i < y.len) : (i += 1) {
+        y[i] += bias[i];
+    }
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+test "layerNorm zero-mean unit-var and affine (len 13 and 192)" {
+    // Non-multiple-of-8 length = 13
+    {
+        var x: [13]f32 = undefined;
+        var gamma: [13]f32 = undefined;
+        var beta: [13]f32 = undefined;
+        var out: [13]f32 = undefined;
+        for (0..13) |i| {
+            x[i] = @as(f32, @floatFromInt(i)) * 2.5 - 10.0;
+            gamma[i] = 1.0;
+            beta[i] = 0.0;
+        }
+        layerNorm(&out, &x, &gamma, &beta, 1e-5);
+        var mean: f32 = 0.0;
+        for (out) |v| mean += v;
+        mean /= 13.0;
+        var variance: f32 = 0.0;
+        for (out) |v| variance += (v - mean) * (v - mean);
+        variance /= 13.0;
+        try std.testing.expectApproxEqAbs(@as(f32, 0.0), mean, 1e-5);
+        try std.testing.expectApproxEqAbs(@as(f32, 1.0), variance, 1e-4);
+
+        // With affine gamma=2, beta=3
+        for (0..13) |i| {
+            gamma[i] = 2.0;
+            beta[i] = 3.0;
+        }
+        var out2: [13]f32 = undefined;
+        layerNorm(&out2, &x, &gamma, &beta, 1e-5);
+        for (0..13) |i| {
+            try std.testing.expectApproxEqAbs(out[i] * 2.0 + 3.0, out2[i], 1e-5);
+        }
+    }
+
+    // Multiple-of-8 length = 192
+    {
+        var x: [192]f32 = undefined;
+        var gamma: [192]f32 = undefined;
+        var beta: [192]f32 = undefined;
+        var out: [192]f32 = undefined;
+        for (0..192) |i| {
+            x[i] = @as(f32, @floatFromInt(i)) * 0.1 - 9.5;
+            gamma[i] = 1.0;
+            beta[i] = 0.0;
+        }
+        layerNorm(&out, &x, &gamma, &beta, 1e-5);
+        var mean: f32 = 0.0;
+        for (out) |v| mean += v;
+        mean /= 192.0;
+        var variance: f32 = 0.0;
+        for (out) |v| variance += (v - mean) * (v - mean);
+        variance /= 192.0;
+        try std.testing.expectApproxEqAbs(@as(f32, 0.0), mean, 1e-5);
+        try std.testing.expectApproxEqAbs(@as(f32, 1.0), variance, 1e-4);
+    }
+}
+
+test "geluExactInPlace known values and SIMD+tail lengths" {
+    // Exact reference values: 0.5 * x * (1 + erf(x / sqrt(2)))
+    // x = -2: -0.045500263896
+    // x = -1: -0.158655253931
+    // x =  0:  0.0
+    // x =  1:  0.841344746069
+    // x =  2:  1.954499736104
+    const expected = [_]f32{
+        -0.045500264,
+        -0.15865525,
+        0.0,
+        0.84134475,
+        1.9544997,
+    };
+
+    // Test both SIMD lane (indices 0..7) and scalar tail (indices 8..12) with len=13
+    var buf: [13]f32 = .{
+        -2.0, -1.0, 0.0, 1.0, 2.0, -2.0, 1.0, 2.0,
+        -2.0, -1.0, 0.0, 1.0, 2.0,
+    };
+    geluExactInPlace(&buf);
+    for (0..5) |i| {
+        try std.testing.expectApproxEqAbs(expected[i], buf[i], 1e-5);
+        try std.testing.expectApproxEqAbs(expected[i], buf[8 + i], 1e-5);
+    }
+
+    // Also test len = 192
+    var buf192: [192]f32 = undefined;
+    for (0..192) |i| {
+        buf192[i] = switch (i % 5) {
+            0 => -2.0,
+            1 => -1.0,
+            2 => 0.0,
+            3 => 1.0,
+            else => 2.0,
+        };
+    }
+    geluExactInPlace(&buf192);
+    for (0..192) |i| {
+        try std.testing.expectApproxEqAbs(expected[i % 5], buf192[i], 1e-5);
+    }
+}
+
+test "softmaxInPlace sums to 1.0 with large shift +1000.0 (len 13 and 192)" {
+    // len = 13 with +1000.0 shift
+    {
+        var x: [13]f32 = undefined;
+        var x_shifted: [13]f32 = undefined;
+        for (0..13) |i| {
+            const v = @as(f32, @floatFromInt(i)) * 0.3 - 1.5;
+            x[i] = v;
+            x_shifted[i] = v + 1000.0;
+        }
+        softmaxInPlace(&x);
+        softmaxInPlace(&x_shifted);
+
+        var sum: f32 = 0.0;
+        var sum_shifted: f32 = 0.0;
+        for (0..13) |i| {
+            try std.testing.expect(x_shifted[i] >= 0.0 and x_shifted[i] <= 1.0);
+            try std.testing.expectApproxEqAbs(x[i], x_shifted[i], 1e-5);
+            sum += x[i];
+            sum_shifted += x_shifted[i];
+        }
+        try std.testing.expectApproxEqAbs(@as(f32, 1.0), sum, 1e-5);
+        try std.testing.expectApproxEqAbs(@as(f32, 1.0), sum_shifted, 1e-5);
+    }
+
+    // len = 192 with +1000.0 shift
+    {
+        var x: [192]f32 = undefined;
+        for (0..192) |i| {
+            x[i] = @as(f32, @floatFromInt(i % 17)) * 0.25 + 1000.0;
+        }
+        softmaxInPlace(&x);
+        var sum: f32 = 0.0;
+        for (x) |v| {
+            try std.testing.expect(!std.math.isNan(v));
+            try std.testing.expect(v > 0.0 and v < 1.0);
+            sum += v;
+        }
+        try std.testing.expectApproxEqAbs(@as(f32, 1.0), sum, 1e-5);
+    }
+}
+
+test "sigmoidInPlace known values and SIMD+tail lengths" {
+    var x: [13]f32 = .{ -2.0, -1.0, 0.0, 1.0, 2.0, 0.0, 1.0, -1.0, -2.0, -1.0, 0.0, 1.0, 2.0 };
+    sigmoidInPlace(&x);
+    const expected = [_]f32{
+        1.0 / (1.0 + @exp(@as(f32, 2.0))),
+        1.0 / (1.0 + @exp(@as(f32, 1.0))),
+        0.5,
+        1.0 / (1.0 + @exp(@as(f32, -1.0))),
+        1.0 / (1.0 + @exp(@as(f32, -2.0))),
+    };
+    for (0..5) |i| {
+        try std.testing.expectApproxEqAbs(expected[i], x[i], 1e-6);
+        try std.testing.expectApproxEqAbs(expected[i], x[8 + i], 1e-6);
+    }
+
+    var x192: [192]f32 = undefined;
+    for (0..192) |i| x192[i] = 0.0;
+    sigmoidInPlace(&x192);
+    for (x192) |v| try std.testing.expectApproxEqAbs(@as(f32, 0.5), v, 1e-6);
+}
+
+test "addBiasInPlace (len 13 and 192)" {
+    {
+        var y: [13]f32 = undefined;
+        var bias: [13]f32 = undefined;
+        for (0..13) |i| {
+            y[i] = @as(f32, @floatFromInt(i));
+            bias[i] = @as(f32, @floatFromInt(i)) * 0.5 + 1.0;
+        }
+        addBiasInPlace(&y, &bias);
+        for (0..13) |i| {
+            const expected = @as(f32, @floatFromInt(i)) * 1.5 + 1.0;
+            try std.testing.expectApproxEqAbs(expected, y[i], 1e-6);
+        }
+    }
+    {
+        var y: [192]f32 = undefined;
+        var bias: [192]f32 = undefined;
+        for (0..192) |i| {
+            y[i] = @as(f32, @floatFromInt(i));
+            bias[i] = -0.25;
+        }
+        addBiasInPlace(&y, &bias);
+        for (0..192) |i| {
+            try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(i)) - 0.25, y[i], 1e-6);
+        }
+    }
+}

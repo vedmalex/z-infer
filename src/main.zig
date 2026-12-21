@@ -5,9 +5,10 @@ const usage =
     \\z-infer — pure-Zig inference engine
     \\
     \\Usage:
-    \\  z-infer embed  --model <gguf> --text <text> [--dims <256|768>] [--threads <n>]
-    \\  z-infer search --model <gguf> --index <npy> --query <text> [--ids <jsonl>] [--top-k <n>] [--threads <n>]
-    \\  z-infer vad    --model <ggml.bin> --audio <wav> [--threshold <f>] [--min-speech-ms <n>] [--min-silence-ms <n>]
+    \\  z-infer embed   --model <gguf> --text <text> [--dims <256|768>] [--threads <n>]
+    \\  z-infer search  --model <gguf> --index <npy> --query <text> [--ids <jsonl>] [--top-k <n>] [--threads <n>]
+    \\  z-infer vad     --model <ggml.bin> --audio <wav> [--threshold <f>] [--min-speech-ms <n>] [--min-silence-ms <n>]
+    \\  z-infer diarize --model <gguf> --audio <wav> [--format rttm|jsonl] [--onset <f>] [--offset <f>] [--min-duration-on <f>] [--min-duration-off <f>] [--threads <n>]
     \\  z-infer --help
     \\
 ;
@@ -38,6 +39,8 @@ pub fn main(init: std.process.Init) !void {
         try cmdSearch(gpa, io, args[2..], stdout, stderr);
     } else if (std.mem.eql(u8, cmd, "vad")) {
         try cmdVad(gpa, io, args[2..], stdout, stderr);
+    } else if (std.mem.eql(u8, cmd, "diarize")) {
+        try cmdDiarize(gpa, io, args[2..], stdout, stderr);
     } else {
         try stderr.print("Unknown command: {s}\n\n{s}", .{ cmd, usage });
         try stderr.flush();
@@ -235,6 +238,88 @@ fn cmdVad(
             "{{\"start_ms\":{d},\"end_ms\":{d},\"start_sample\":{d},\"end_sample\":{d}}}\n",
             .{ seg.start_ms, seg.end_ms, seg.start_sample, seg.end_sample },
         );
+    }
+    try stdout.flush();
+}
+
+fn cmdDiarize(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    args: []const []const u8,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+) !void {
+    var model_path: ?[]const u8 = null;
+    var audio_path: ?[]const u8 = null;
+    var format: []const u8 = "jsonl";
+    var threads: usize = 0;
+    var opts: z_infer.nemotron_diarization.DiarOptions = .{};
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--model") and i + 1 < args.len) {
+            i += 1;
+            model_path = args[i];
+        } else if (std.mem.eql(u8, args[i], "--audio") and i + 1 < args.len) {
+            i += 1;
+            audio_path = args[i];
+        } else if (std.mem.eql(u8, args[i], "--format") and i + 1 < args.len) {
+            i += 1;
+            format = args[i];
+        } else if (std.mem.eql(u8, args[i], "--onset") and i + 1 < args.len) {
+            i += 1;
+            opts.onset = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, args[i], "--offset") and i + 1 < args.len) {
+            i += 1;
+            opts.offset = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, args[i], "--min-duration-on") and i + 1 < args.len) {
+            i += 1;
+            opts.min_duration_on = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, args[i], "--min-duration-off") and i + 1 < args.len) {
+            i += 1;
+            opts.min_duration_off = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, args[i], "--threads") and i + 1 < args.len) {
+            i += 1;
+            threads = try std.fmt.parseInt(usize, args[i], 10);
+        } else {
+            try stderr.print("Unknown or incomplete flag: {s}\n", .{args[i]});
+            try stderr.flush();
+            std.process.exit(2);
+        }
+    }
+
+    if (model_path == null or audio_path == null) {
+        try stderr.writeAll("diarize requires --model <gguf> and --audio <wav>\n");
+        try stderr.flush();
+        std.process.exit(2);
+    }
+
+    var wav = try z_infer.audio.readWavFile(allocator, io, audio_path.?);
+    defer wav.deinit(allocator);
+
+    const pcm_16k = if (wav.sample_rate == 16000)
+        wav.samples
+    else
+        try z_infer.audio.resampleTo16k(allocator, wav.samples, wav.sample_rate);
+    defer if (wav.sample_rate != 16000) allocator.free(pcm_16k);
+
+    var diarizer = try z_infer.nemotron_diarization.NemotronDiarizer.initFromGguf(allocator, io, model_path.?, threads);
+    defer diarizer.deinit();
+
+    const segments = try diarizer.diarize(allocator, pcm_16k, opts);
+    defer allocator.free(segments);
+
+    if (std.mem.eql(u8, format, "rttm")) {
+        const rttm = try z_infer.nemotron_diarization.formatRttm(allocator, segments, "audio");
+        defer allocator.free(rttm);
+        try stdout.writeAll(rttm);
+    } else {
+        for (segments) |seg| {
+            try stdout.print(
+                "{{\"speaker\":\"speaker_{d}\",\"start_s\":{d:.3},\"end_s\":{d:.3}}}\n",
+                .{ @as(usize, seg.speaker) + 1, seg.start_s, seg.end_s },
+            );
+        }
     }
     try stdout.flush();
 }

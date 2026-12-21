@@ -14,6 +14,7 @@ pub const core = struct {
 pub const models = struct {
     pub const embeddinggemma = @import("models/embeddinggemma.zig");
     pub const silero_vad = @import("models/silero_vad.zig");
+    pub const nemotron_diarization = @import("models/nemotron_diarization.zig");
 };
 
 // Convenience top-level re-exports
@@ -25,6 +26,7 @@ pub const model_manager = core.model_manager;
 pub const audio = core.audio;
 pub const embeddinggemma = models.embeddinggemma;
 pub const silero_vad = models.silero_vad;
+pub const nemotron_diarization = models.nemotron_diarization;
 
 test {
     std.testing.refAllDecls(core.gguf);
@@ -35,4 +37,5 @@ test {
     std.testing.refAllDecls(core.audio);
     std.testing.refAllDecls(models.embeddinggemma);
     std.testing.refAllDecls(models.silero_vad);
+    std.testing.refAllDecls(models.nemotron_diarization);
 }
