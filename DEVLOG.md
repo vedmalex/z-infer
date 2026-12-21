@@ -167,6 +167,17 @@
   - **`sava-Q8_0.gguf` (27.1 MiB, 86 тензоров, Mamba-2 SSM + SWA + XSA):** **`2.86 s`** (0 аллокаций в `step()`), валидный JSON `{"speech_prob":0.191141,"lookahead_prob":0.182217,"turn_prob":0.554293,"is_complete":false}`.
 - **Проверки:** `zig build test --summary all` (**72/72 pass, 0 fail**), `zig build dst` (**0 violations**), `zig build release` / `ReleaseFast` (**exit 0**).
 
+## 2026-12-21 — Wave 6a: Pure-Zig Zero-Copy `safetensors.zig` (BF16 + MLX Affine 8-bit) & TTS Audio Quality Analyzer
+
+- **Новые модули и функции:**
+  - `src/core/safetensors.zig`: zero-copy `mmap` парсер `safetensors` (`F32`, `F16`, `BF16`, `U32`, `I8`/`U8`), `bf16ToF32` и SIMD `dequantMlxAffine8BitRow`; проверен на реальном 4.4 GiB `/Users/vedmalex/work/audiobook-studio/models/higgs-tts-3-4b-8bit/model.safetensors` (**1 433 тензора**, 0 утечек).
+  - `src/core/audio.zig`: `AudioQualityMetrics` + `analyzeAudioQuality` (детекция щелчков/попов `click_count`, клиппинга `clipped_samples`, `dc_offset`, `rms`, `non_finite_samples`, `isClean()`) + round-trip тест `encodeWavPcm16`.
+  - `src/root.zig`: экспорт и `refAllDecls(core.safetensors)`.
+- **Проверки (Zig `0.17.1`):**
+  - `zig build test --summary all`: **76/76 pass, 0 fail** (0 утечек).
+  - `zig build dst`: **0 violations**.
+  - `zig build release` / `zig build -Doptimize=ReleaseFast`: **exit 0**.
+
 ## 2026-12-21 — Wave 5 Perf Pass (`ECAPA-TDNN` 7.7×, `Nemotron-3-Diarization` 11.2×, `Qwen3-ASR-0.6B` 1.73×)
 
 - **Что оптимизировано (по `Wave 5 Perf Audit` на `vedmalex / gemini-4-neon`, `thought_level=high`):**
@@ -178,3 +189,14 @@
   - **`lang-id-voxlingua107-ecapa-Q8_0.gguf`:** **`6.52 s` → `0.85 s`** (**7.67×**, ~13× realtime!), top-1 `en` (`0.9857`).
   - **`Qwen3-ASR-0.6B-Q8_0.gguf`:** **`10.97 s` → `6.35 s`** (**1.73×**, ~1.73× realtime!), 100% посимвольный паритет.
 - **Проверки:** `zig build test --summary all` (**72/72 pass, 0 fail**), `zig build dst` (**0 violations**), `zig build release` / `ReleaseFast` (**exit 0**).
+
+## 2026-12-21 — Wave 6a: Pure-Zig Zero-Copy `safetensors.zig` (BF16 + MLX Affine 8-bit) & TTS Audio Quality Analyzer
+
+- **Новые модули и функции:**
+  - `src/core/safetensors.zig`: zero-copy `mmap` парсер `safetensors` (`F32`, `F16`, `BF16`, `U32`, `I8`/`U8`), `bf16ToF32` и SIMD `dequantMlxAffine8BitRow`; проверен на реальном 4.4 GiB `/Users/vedmalex/work/audiobook-studio/models/higgs-tts-3-4b-8bit/model.safetensors` (**1 433 тензора**, 0 утечек).
+  - `src/core/audio.zig`: `AudioQualityMetrics` + `analyzeAudioQuality` (детекция щелчков/попов `click_count`, клиппинга `clipped_samples`, `dc_offset`, `rms`, `non_finite_samples`, `isClean()`) + round-trip тест `encodeWavPcm16`.
+  - `src/root.zig`: экспорт и `refAllDecls(core.safetensors)`.
+- **Проверки (Zig `0.17.1`):**
+  - `zig build test --summary all`: **76/76 pass, 0 fail** (0 утечек).
+  - `zig build dst`: **0 violations**.
+  - `zig build release` / `zig build -Doptimize=ReleaseFast`: **exit 0**.

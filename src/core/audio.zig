@@ -1722,3 +1722,186 @@ test "RFFT: exact mixed-radix 320 matches naive DFT within 1e-4" {
 
     try std.testing.expect(max_abs_diff < 1e-4);
 }
+
+// ---------------------------------------------------------------------------
+// 5. Audio Quality & Click/Pop Analyzer
+// ---------------------------------------------------------------------------
+
+pub const AudioQualityMetrics = struct {
+    n_samples: usize,
+    rms: f32,
+    peak: f32,
+    dc_offset: f32,
+    max_sample_delta: f32,
+    clipped_samples: usize,
+    non_finite_samples: usize,
+    click_count: usize,
+
+    pub fn isClean(self: AudioQualityMetrics) bool {
+        return self.non_finite_samples == 0 and
+            self.clipped_samples == 0 and
+            self.click_count == 0 and
+            @abs(self.dc_offset) < 0.05;
+    }
+};
+
+/// Analyze mono f32 audio samples for clipping, DC offset, non-finite values,
+/// and adjacent-sample discontinuities (clicks/pops).
+/// If `click_threshold <= 0` or non-finite, defaults to `0.35`.
+pub fn analyzeAudioQuality(samples: []const f32, click_threshold: f32) AudioQualityMetrics {
+    if (samples.len == 0) {
+        return .{
+            .n_samples = 0,
+            .rms = 0.0,
+            .peak = 0.0,
+            .dc_offset = 0.0,
+            .max_sample_delta = 0.0,
+            .clipped_samples = 0,
+            .non_finite_samples = 0,
+            .click_count = 0,
+        };
+    }
+
+    const thresh: f32 = if (std.math.isFinite(click_threshold) and click_threshold > 0.0)
+        click_threshold
+    else
+        0.35;
+
+    var sum: f64 = 0.0;
+    var sum_sq: f64 = 0.0;
+    var peak: f32 = 0.0;
+    var max_delta: f32 = 0.0;
+    var clipped: usize = 0;
+    var non_finite: usize = 0;
+    var clicks: usize = 0;
+    var finite_count: usize = 0;
+    var prev_finite = false;
+    var prev_val: f32 = 0.0;
+
+    for (samples) |x| {
+        if (!std.math.isFinite(x)) {
+            non_finite += 1;
+            prev_finite = false;
+            continue;
+        }
+
+        const ax = @abs(x);
+        if (ax > peak) peak = ax;
+        if (ax >= 0.999) clipped += 1;
+
+        const xd: f64 = @floatCast(x);
+        sum += xd;
+        sum_sq += xd * xd;
+        finite_count += 1;
+
+        if (prev_finite) {
+            const delta = @abs(x - prev_val);
+            if (delta > max_delta) max_delta = delta;
+            if (delta > thresh) clicks += 1;
+        }
+        prev_val = x;
+        prev_finite = true;
+    }
+
+    const rms: f32 = if (finite_count > 0)
+        @floatCast(@sqrt(sum_sq / @as(f64, @floatFromInt(finite_count))))
+    else
+        0.0;
+    const dc_offset: f32 = if (finite_count > 0)
+        @floatCast(sum / @as(f64, @floatFromInt(finite_count)))
+    else
+        0.0;
+
+    return .{
+        .n_samples = samples.len,
+        .rms = rms,
+        .peak = peak,
+        .dc_offset = dc_offset,
+        .max_sample_delta = max_delta,
+        .clipped_samples = clipped,
+        .non_finite_samples = non_finite,
+        .click_count = clicks,
+    };
+}
+
+test "AudioQuality: clean sine passes, click/pop and clipping detected" {
+    const n: usize = 2400; // 100 ms at 24 kHz
+    var pcm: [n]f32 = undefined;
+    for (0..n) |i| {
+        const t = @as(f64, @floatFromInt(i)) / 24000.0;
+        pcm[i] = @floatCast(0.5 * @sin(2.0 * std.math.pi * 440.0 * t));
+    }
+
+    const clean = analyzeAudioQuality(&pcm, 0.35);
+    try std.testing.expectEqual(n, clean.n_samples);
+    try std.testing.expect(clean.isClean());
+    try std.testing.expectEqual(@as(usize, 0), clean.clipped_samples);
+    try std.testing.expectEqual(@as(usize, 0), clean.non_finite_samples);
+    try std.testing.expectEqual(@as(usize, 0), clean.click_count);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), clean.peak, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5 / @sqrt(2.0)), clean.rms, 0.01);
+    try std.testing.expect(@abs(clean.dc_offset) < 0.01);
+    try std.testing.expect(clean.max_sample_delta < 0.1);
+
+    // Inject a click/pop discontinuity
+    var with_click = pcm;
+    with_click[500] = pcm[499] + 0.6;
+    const click_m = analyzeAudioQuality(&with_click, 0.35);
+    try std.testing.expect(!click_m.isClean());
+    try std.testing.expect(click_m.click_count >= 1);
+    try std.testing.expect(click_m.max_sample_delta > 0.35);
+
+    // Inject clipping
+    var with_clip = pcm;
+    with_clip[100] = 1.0;
+    with_clip[200] = -0.9995;
+    const clip_m = analyzeAudioQuality(&with_clip, 0.35);
+    try std.testing.expect(!clip_m.isClean());
+    try std.testing.expectEqual(@as(usize, 2), clip_m.clipped_samples);
+
+    // Inject non-finite values
+    var with_nan = pcm;
+    with_nan[10] = std.math.nan(f32);
+    with_nan[20] = std.math.inf(f32);
+    const nan_m = analyzeAudioQuality(&with_nan, 0.35);
+    try std.testing.expect(!nan_m.isClean());
+    try std.testing.expectEqual(@as(usize, 2), nan_m.non_finite_samples);
+    try std.testing.expect(std.math.isFinite(nan_m.rms));
+    try std.testing.expect(std.math.isFinite(nan_m.dc_offset));
+
+    // Empty input
+    const empty_m = analyzeAudioQuality(&.{}, 0.35);
+    try std.testing.expectEqual(@as(usize, 0), empty_m.n_samples);
+    try std.testing.expect(empty_m.isClean());
+}
+
+test "WAV encodeWavPcm16 round-trip with decodeWav" {
+    const allocator = std.testing.allocator;
+    const sr: u32 = 24000;
+    const n: usize = 2400;
+
+    var orig: [n]f32 = undefined;
+    for (0..n) |i| {
+        const t = @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(sr));
+        orig[i] = @floatCast(0.6 * @sin(2.0 * std.math.pi * 440.0 * t));
+    }
+
+    const wav_bytes = try encodeWavPcm16(allocator, &orig, sr);
+    defer allocator.free(wav_bytes);
+
+    var decoded = try decodeWav(allocator, wav_bytes);
+    defer decoded.deinit(allocator);
+
+    try std.testing.expectEqual(sr, decoded.sample_rate);
+    try std.testing.expectEqual(@as(u16, 1), decoded.channels);
+    try std.testing.expectEqual(n, decoded.samples.len);
+
+    var max_err: f32 = 0.0;
+    for (orig, decoded.samples) |a, b| {
+        max_err = @max(max_err, @abs(a - b));
+    }
+    try std.testing.expect(max_err < 1e-4);
+
+    const metrics = analyzeAudioQuality(decoded.samples, 0.35);
+    try std.testing.expect(metrics.isClean());
+}
