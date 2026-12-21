@@ -148,6 +148,7 @@ pub const ModelManager = struct {
     active_leases: usize = 0,
     total_loads: u64 = 0,
     total_evictions: u64 = 0,
+    next_expiry_ns: u64 = std.math.maxInt(u64),
 
     pub fn init(allocator: std.mem.Allocator, config: ManagerConfig) ModelManager {
         return .{
@@ -233,12 +234,18 @@ pub const ModelManager = struct {
     }
 
     pub fn acquire(self: *ModelManager, id: []const u8) !Lease {
-        // Opportunistic TTL eviction before lookup/load.
-        _ = self.evictExpired();
-
+        var ttl_batch: EvictBatch = .{};
         self.mu.lock(self.config.io);
+        if (self.config.ttl_ns > 0 and self.next_expiry_ns != std.math.maxInt(u64)) {
+            const t_now = self.now();
+            if (t_now >= self.next_expiry_ns) {
+                _ = self.evictExpiredLocked(t_now, &ttl_batch);
+            }
+        }
+
         const slot = self.index.get(id) orelse {
             self.mu.unlock(self.config.io);
+            ttl_batch.freeAll(self.allocator);
             return error.UnknownModel;
         };
 
@@ -247,7 +254,6 @@ pub const ModelManager = struct {
             switch (entry.state) {
                 .ready => {
                     entry.refcount += 1;
-                    entry.last_used_ns = self.now();
                     self.active_leases += 1;
                     const lease = Lease{
                         .slot = slot,
@@ -257,12 +263,14 @@ pub const ModelManager = struct {
                         .released = false,
                     };
                     self.mu.unlock(self.config.io);
+                    ttl_batch.freeAll(self.allocator);
                     return lease;
                 },
                 .loading => {
                     const seq = entry.wait_seq.load(.acquire);
                     const wait_ptr = &entry.wait_seq.raw;
                     self.mu.unlock(self.config.io);
+                    ttl_batch.freeAll(self.allocator);
                     self.waitOnSeq(wait_ptr, seq);
                     self.mu.lock(self.config.io);
                     continue;
@@ -274,12 +282,14 @@ pub const ModelManager = struct {
                         .satisfied => {},
                         .batch_full => {
                             self.mu.unlock(self.config.io);
+                            ttl_batch.freeAll(self.allocator);
                             pre_batch.freeAll(self.allocator);
                             self.mu.lock(self.config.io);
                             continue;
                         },
                         .budget_exceeded => {
                             self.mu.unlock(self.config.io);
+                            ttl_batch.freeAll(self.allocator);
                             pre_batch.freeAll(self.allocator);
                             return error.MemoryBudgetExceeded;
                         },
@@ -289,7 +299,8 @@ pub const ModelManager = struct {
                     const spec_copy = entry.spec;
                     self.mu.unlock(self.config.io);
 
-                    // Free any LRU-evicted handles outside the lock.
+                    // Free any TTL/LRU-evicted handles outside the lock.
+                    ttl_batch.freeAll(self.allocator);
                     pre_batch.freeAll(self.allocator);
 
                     // Call user loader OUTSIDE the lock.
@@ -394,31 +405,49 @@ pub const ModelManager = struct {
         var total_evicted: usize = 0;
         while (true) {
             var batch: EvictBatch = .{};
-            var more = false;
             self.mu.lock(self.config.io);
-            const t_now = self.now();
-            for (self.entries.items) |e| {
-                if (e.state == .ready and e.refcount == 0) {
-                    if (t_now >= e.last_used_ns and (t_now - e.last_used_ns) >= self.config.ttl_ns) {
-                        const h = e.handle.?;
-                        if (!batch.push(h)) {
-                            more = true;
-                            break;
-                        }
-                        e.handle = null;
-                        e.state = .absent;
-                        self.resident_count -= 1;
-                        self.resident_bytes -= h.bytes;
-                        self.total_evictions += 1;
-                        total_evicted += 1;
-                    }
-                }
+            if (self.next_expiry_ns == std.math.maxInt(u64)) {
+                self.mu.unlock(self.config.io);
+                break;
             }
+            const t_now = self.now();
+            if (t_now < self.next_expiry_ns) {
+                self.mu.unlock(self.config.io);
+                break;
+            }
+            const res = self.evictExpiredLocked(t_now, &batch);
+            total_evicted += res.evicted;
             self.mu.unlock(self.config.io);
             batch.freeAll(self.allocator);
-            if (!more) break;
+            if (!res.more) break;
         }
         return total_evicted;
+    }
+
+    fn evictExpiredLocked(self: *ModelManager, t_now: u64, batch: *EvictBatch) struct { evicted: usize, more: bool } {
+        var evicted: usize = 0;
+        var next_exp: u64 = std.math.maxInt(u64);
+        for (self.entries.items) |e| {
+            if (e.state == .ready and e.refcount == 0) {
+                if (t_now >= e.last_used_ns and (t_now - e.last_used_ns) >= self.config.ttl_ns) {
+                    const h = e.handle.?;
+                    if (!batch.push(h)) {
+                        return .{ .evicted = evicted, .more = true };
+                    }
+                    e.handle = null;
+                    e.state = .absent;
+                    self.resident_count -= 1;
+                    self.resident_bytes -= h.bytes;
+                    self.total_evictions += 1;
+                    evicted += 1;
+                } else {
+                    const exp = e.last_used_ns +| self.config.ttl_ns;
+                    if (exp < next_exp) next_exp = exp;
+                }
+            }
+        }
+        self.next_expiry_ns = next_exp;
+        return .{ .evicted = evicted, .more = false };
     }
 
     pub fn stats(self: *ModelManager) Stats {
@@ -467,19 +496,33 @@ pub const ModelManager = struct {
     }
 
     fn releaseLease(self: *ModelManager, slot: u32, generation: u32) void {
+        var ttl_batch: EvictBatch = .{};
         self.mu.lock(self.config.io);
+        var t_now_opt: ?u64 = null;
         if (slot < self.entries.items.len) {
             const entry = self.entries.items[slot];
             if (entry.generation == generation and entry.refcount > 0) {
                 entry.refcount -= 1;
-                entry.last_used_ns = self.now();
                 self.active_leases -= 1;
+                if (entry.refcount == 0) {
+                    const t_now = self.now();
+                    t_now_opt = t_now;
+                    entry.last_used_ns = t_now;
+                    if (self.config.ttl_ns > 0) {
+                        const exp = t_now +| self.config.ttl_ns;
+                        if (exp < self.next_expiry_ns) self.next_expiry_ns = exp;
+                    }
+                }
+            }
+        }
+        if (self.config.ttl_ns > 0 and self.next_expiry_ns != std.math.maxInt(u64)) {
+            const t_now = t_now_opt orelse self.now();
+            if (t_now >= self.next_expiry_ns) {
+                _ = self.evictExpiredLocked(t_now, &ttl_batch);
             }
         }
         self.mu.unlock(self.config.io);
-
-        // Opportunistic TTL cleanup outside the lock.
-        _ = self.evictExpired();
+        ttl_batch.freeAll(self.allocator);
     }
 
     const EvictResult = enum {

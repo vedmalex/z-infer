@@ -8,6 +8,7 @@ pub const CONTEXT_SIZE: usize = 64;
 pub const STFT_N_FFT: usize = 256;
 pub const STFT_HOP: usize = 128;
 pub const STFT_BINS: usize = 129; // 258 / 2
+const STFT_BINS_PAD: usize = 136; // 129 rounded up to multiple of 8
 pub const LSTM_HIDDEN: usize = 128;
 pub const GGML_MAGIC: u32 = 0x67676d6c; // "lmgg"
 
@@ -49,21 +50,55 @@ inline fn sigmoid(x: f32) f32 {
     return 1.0 / (1.0 + @exp(-x));
 }
 
-inline fn dotF32(a: []const f32, b: []const f32) f32 {
-    std.debug.assert(a.len == b.len);
-    const V = @Vector(8, f32);
-    var acc: V = @splat(0.0);
-    var i: usize = 0;
-    while (i + 8 <= a.len) : (i += 8) {
-        const va: V = a[i..][0..8].*;
-        const vb: V = b[i..][0..8].*;
-        acc += va * vb;
+inline fn sigmoidV4(x: @Vector(4, f32)) @Vector(4, f32) {
+    const V4 = @Vector(4, f32);
+    const one: V4 = @splat(1.0);
+    return one / (one + @exp(-x));
+}
+
+inline fn tanhV4(x: @Vector(4, f32)) @Vector(4, f32) {
+    const V4 = @Vector(4, f32);
+    const one: V4 = @splat(1.0);
+    const neg_two: V4 = @splat(-2.0);
+    const zero: V4 = @splat(0.0);
+    const e = @exp(neg_two * @abs(x));
+    const mag = (one - e) / (one + e);
+    return @select(f32, x < zero, -mag, mag);
+}
+
+fn repackConv1dK3(
+    allocator: Allocator,
+    raw: []const f32,
+    comptime out_ch: usize,
+    comptime in_ch: usize,
+    comptime in_ch_pad: usize,
+) Allocator.Error![]f32 {
+    const repacked = try allocator.alloc(f32, out_ch * 3 * in_ch_pad);
+    @memset(repacked, 0.0);
+    for (0..out_ch) |oc| {
+        for (0..in_ch) |ic| {
+            const src_base = (oc * in_ch + ic) * 3;
+            inline for (0..3) |k| {
+                repacked[(oc * 3 + k) * in_ch_pad + ic] = raw[src_base + k];
+            }
+        }
     }
-    var sum: f32 = @reduce(.Add, acc);
-    while (i < a.len) : (i += 1) {
-        sum += a[i] * b[i];
+    return repacked;
+}
+
+fn repackConv1dK1Center(
+    allocator: Allocator,
+    raw: []const f32,
+    comptime out_ch: usize,
+    comptime in_ch: usize,
+) Allocator.Error![]f32 {
+    const repacked = try allocator.alloc(f32, out_ch * in_ch);
+    for (0..out_ch) |oc| {
+        for (0..in_ch) |ic| {
+            repacked[oc * in_ch + ic] = raw[(oc * in_ch + ic) * 3 + 1];
+        }
     }
-    return sum;
+    return repacked;
 }
 
 const Reader = struct {
@@ -117,20 +152,18 @@ const Reader = struct {
 pub const SileroVad = struct {
     allocator: Allocator,
 
-    // Weights (all converted to f32 on load; ~1.1 MB total)
+    // Weights (all converted to f32 and repacked on load; ~1.1 MB total)
     stft_basis: []f32, // [258, 256]
-    enc0_w: []f32, // [128, 129, 3]
+    enc0_w: []f32, // [128, 3, 136]
     enc0_b: []f32, // [128]
-    enc1_w: []f32, // [64, 128, 3]
+    enc1_w: []f32, // [64, 3, 128]
     enc1_b: []f32, // [64]
-    enc2_w: []f32, // [64, 64, 3]
+    enc2_w: []f32, // [64, 3, 64]
     enc2_b: []f32, // [64]
-    enc3_w: []f32, // [128, 64, 3]
+    enc3_w: []f32, // [128, 64] (k=1 only; in_t=1, out_t=1)
     enc3_b: []f32, // [128]
-    lstm_w_ih: []f32, // [512, 128]
-    lstm_w_hh: []f32, // [512, 128]
-    lstm_b_ih: []f32, // [512]
-    lstm_b_hh: []f32, // [512]
+    lstm_w: []f32, // [512, 256] (row-wise concat of w_ih[512,128] and w_hh[512,128])
+    lstm_b: []f32, // [512] (pre-fused b_ih + b_hh)
     final_w: []f32, // [128]
     final_b: f32,
 
@@ -146,13 +179,17 @@ pub const SileroVad = struct {
         const stat = try file.stat(io);
         if (stat.size == 0 or stat.size > 64 * 1024 * 1024) return Error.InvalidHeader;
 
-        const buf = try allocator.alloc(u8, @intCast(stat.size));
-        defer allocator.free(buf);
+        const mapped = try std.posix.mmap(
+            null,
+            @intCast(stat.size),
+            .{ .READ = true },
+            .{ .TYPE = .PRIVATE },
+            file.handle,
+            0,
+        );
+        defer std.posix.munmap(mapped);
 
-        const n_read = try file.readPositionalAll(io, buf, 0);
-        if (n_read != buf.len) return Error.UnexpectedEof;
-
-        return initFromBytes(allocator, buf);
+        return initFromBytes(allocator, mapped);
     }
 
     pub fn initFromBytes(allocator: Allocator, bytes: []const u8) !SileroVad {
@@ -362,23 +399,76 @@ pub const SileroVad = struct {
             }
         }
 
+        const raw_enc0_w = enc0_w orelse return Error.MissingTensor;
+        const raw_enc1_w = enc1_w orelse return Error.MissingTensor;
+        const raw_enc2_w = enc2_w orelse return Error.MissingTensor;
+        const raw_enc3_w = enc3_w orelse return Error.MissingTensor;
+        const raw_lstm_w_ih = lstm_w_ih orelse return Error.MissingTensor;
+        const raw_lstm_w_hh = lstm_w_hh orelse return Error.MissingTensor;
+        const raw_lstm_b_ih = lstm_b_ih orelse return Error.MissingTensor;
+        const raw_lstm_b_hh = lstm_b_hh orelse return Error.MissingTensor;
+
+        const final_stft_basis = stft_basis orelse return Error.MissingTensor;
+        const final_enc0_b = enc0_b orelse return Error.MissingTensor;
+        const final_enc1_b = enc1_b orelse return Error.MissingTensor;
+        const final_enc2_b = enc2_b orelse return Error.MissingTensor;
+        const final_enc3_b = enc3_b orelse return Error.MissingTensor;
+        const final_final_w = final_w orelse return Error.MissingTensor;
+        const final_final_b = final_b orelse return Error.MissingTensor;
+
+        // Repack Conv1d weights to [out_ch][3][in_ch_pad] (and [128][64] for enc3 k=1)
+        const repacked_enc0_w = try repackConv1dK3(allocator, raw_enc0_w, 128, STFT_BINS, STFT_BINS_PAD);
+        errdefer allocator.free(repacked_enc0_w);
+
+        const repacked_enc1_w = try repackConv1dK3(allocator, raw_enc1_w, 64, 128, 128);
+        errdefer allocator.free(repacked_enc1_w);
+
+        const repacked_enc2_w = try repackConv1dK3(allocator, raw_enc2_w, 64, 64, 64);
+        errdefer allocator.free(repacked_enc2_w);
+
+        const repacked_enc3_w = try repackConv1dK1Center(allocator, raw_enc3_w, 128, 64);
+        errdefer allocator.free(repacked_enc3_w);
+
+        // Concatenate LSTM w_ih + w_hh row-wise into [512][256] and pre-fuse b_ih + b_hh
+        const fused_lstm_w = try allocator.alloc(f32, 4 * LSTM_HIDDEN * 2 * LSTM_HIDDEN);
+        errdefer allocator.free(fused_lstm_w);
+        for (0..4 * LSTM_HIDDEN) |g| {
+            const dst = fused_lstm_w[g * 2 * LSTM_HIDDEN ..][0 .. 2 * LSTM_HIDDEN];
+            @memcpy(dst[0..LSTM_HIDDEN], raw_lstm_w_ih[g * LSTM_HIDDEN ..][0..LSTM_HIDDEN]);
+            @memcpy(dst[LSTM_HIDDEN..][0..LSTM_HIDDEN], raw_lstm_w_hh[g * LSTM_HIDDEN ..][0..LSTM_HIDDEN]);
+        }
+
+        const fused_lstm_b = try allocator.alloc(f32, 4 * LSTM_HIDDEN);
+        errdefer allocator.free(fused_lstm_b);
+        for (0..4 * LSTM_HIDDEN) |g| {
+            fused_lstm_b[g] = raw_lstm_b_ih[g] + raw_lstm_b_hh[g];
+        }
+
+        // All fallible allocations succeeded; free raw tensors that were repacked/fused
+        allocator.free(raw_enc0_w);
+        allocator.free(raw_enc1_w);
+        allocator.free(raw_enc2_w);
+        allocator.free(raw_enc3_w);
+        allocator.free(raw_lstm_w_ih);
+        allocator.free(raw_lstm_w_hh);
+        allocator.free(raw_lstm_b_ih);
+        allocator.free(raw_lstm_b_hh);
+
         return .{
             .allocator = allocator,
-            .stft_basis = stft_basis orelse return Error.MissingTensor,
-            .enc0_w = enc0_w orelse return Error.MissingTensor,
-            .enc0_b = enc0_b orelse return Error.MissingTensor,
-            .enc1_w = enc1_w orelse return Error.MissingTensor,
-            .enc1_b = enc1_b orelse return Error.MissingTensor,
-            .enc2_w = enc2_w orelse return Error.MissingTensor,
-            .enc2_b = enc2_b orelse return Error.MissingTensor,
-            .enc3_w = enc3_w orelse return Error.MissingTensor,
-            .enc3_b = enc3_b orelse return Error.MissingTensor,
-            .lstm_w_ih = lstm_w_ih orelse return Error.MissingTensor,
-            .lstm_w_hh = lstm_w_hh orelse return Error.MissingTensor,
-            .lstm_b_ih = lstm_b_ih orelse return Error.MissingTensor,
-            .lstm_b_hh = lstm_b_hh orelse return Error.MissingTensor,
-            .final_w = final_w orelse return Error.MissingTensor,
-            .final_b = final_b orelse return Error.MissingTensor,
+            .stft_basis = final_stft_basis,
+            .enc0_w = repacked_enc0_w,
+            .enc0_b = final_enc0_b,
+            .enc1_w = repacked_enc1_w,
+            .enc1_b = final_enc1_b,
+            .enc2_w = repacked_enc2_w,
+            .enc2_b = final_enc2_b,
+            .enc3_w = repacked_enc3_w,
+            .enc3_b = final_enc3_b,
+            .lstm_w = fused_lstm_w,
+            .lstm_b = fused_lstm_b,
+            .final_w = final_final_w,
+            .final_b = final_final_b,
         };
     }
 
@@ -392,10 +482,8 @@ pub const SileroVad = struct {
         self.allocator.free(self.enc2_b);
         self.allocator.free(self.enc3_w);
         self.allocator.free(self.enc3_b);
-        self.allocator.free(self.lstm_w_ih);
-        self.allocator.free(self.lstm_w_hh);
-        self.allocator.free(self.lstm_b_ih);
-        self.allocator.free(self.lstm_b_hh);
+        self.allocator.free(self.lstm_w);
+        self.allocator.free(self.lstm_b);
         self.allocator.free(self.final_w);
         self.* = undefined;
     }
@@ -407,42 +495,107 @@ pub const SileroVad = struct {
     }
 
     /// Run Conv1d with kernel_size=3, padding=1, stride=S, followed by bias + ReLU.
-    /// Input layout: [in_ch, in_t], Output layout: [out_ch, out_t].
-    /// Weight layout: [out_ch, in_ch, 3].
+    /// Input layout: time-major padded [in_t][in_ch_pad], Output layout: [out_t][out_ch].
+    /// Weight layout: [out_ch][3][in_ch_pad].
     fn conv1dK3Pad1Relu(
-        comptime in_ch: usize,
+        comptime in_ch_pad: usize,
         comptime out_ch: usize,
         comptime in_t: usize,
         comptime stride: usize,
-        input: *const [in_ch * in_t]f32,
+        input: *const [in_t][in_ch_pad]f32,
         weight: []const f32,
         bias: []const f32,
-        output: *[out_ch * ((in_t + 2 - 3) / stride + 1)]f32,
+        output: *[((in_t + 2 - 3) / stride + 1)][out_ch]f32,
     ) void {
+        comptime {
+            std.debug.assert(in_ch_pad % 8 == 0);
+            std.debug.assert(out_ch % 4 == 0);
+        }
+        const V8 = @Vector(8, f32);
         const out_t = (in_t + 2 - 3) / stride + 1;
-        for (0..out_ch) |oc| {
-            const b = bias[oc];
-            const w_oc = weight[oc * in_ch * 3 ..][0 .. in_ch * 3];
-            for (0..out_t) |ot| {
-                const center: isize = @as(isize, @intCast(ot * stride));
-                var acc: f32 = b;
-                for (0..in_ch) |ic| {
-                    const in_row = input[ic * in_t ..][0..in_t];
-                    const w_k = w_oc[ic * 3 ..][0..3];
-                    inline for (0..3) |k| {
-                        const it = center + @as(isize, @intCast(k)) - 1;
-                        if (it >= 0 and it < @as(isize, @intCast(in_t))) {
-                            acc += in_row[@intCast(it)] * w_k[k];
+        inline for (0..out_t) |ot| {
+            var oc: usize = 0;
+            while (oc < out_ch) : (oc += 4) {
+                var acc0: V8 = @splat(0.0);
+                var acc1: V8 = @splat(0.0);
+                var acc2: V8 = @splat(0.0);
+                var acc3: V8 = @splat(0.0);
+
+                inline for (0..3) |k| {
+                    const it: isize = @as(isize, @intCast(ot * stride)) + @as(isize, @intCast(k)) - 1;
+                    if (comptime it >= 0 and it < @as(isize, @intCast(in_t))) {
+                        const in_row = &input[@intCast(it)];
+                        const w0 = weight[((oc + 0) * 3 + k) * in_ch_pad ..][0..in_ch_pad];
+                        const w1 = weight[((oc + 1) * 3 + k) * in_ch_pad ..][0..in_ch_pad];
+                        const w2 = weight[((oc + 2) * 3 + k) * in_ch_pad ..][0..in_ch_pad];
+                        const w3 = weight[((oc + 3) * 3 + k) * in_ch_pad ..][0..in_ch_pad];
+
+                        var ic: usize = 0;
+                        while (ic < in_ch_pad) : (ic += 8) {
+                            const vx: V8 = in_row[ic..][0..8].*;
+                            acc0 += vx * @as(V8, w0[ic..][0..8].*);
+                            acc1 += vx * @as(V8, w1[ic..][0..8].*);
+                            acc2 += vx * @as(V8, w2[ic..][0..8].*);
+                            acc3 += vx * @as(V8, w3[ic..][0..8].*);
                         }
                     }
                 }
-                output[oc * out_t + ot] = @max(0.0, acc);
+
+                output[ot][oc + 0] = @max(0.0, bias[oc + 0] + @reduce(.Add, acc0));
+                output[ot][oc + 1] = @max(0.0, bias[oc + 1] + @reduce(.Add, acc1));
+                output[ot][oc + 2] = @max(0.0, bias[oc + 2] + @reduce(.Add, acc2));
+                output[ot][oc + 3] = @max(0.0, bias[oc + 3] + @reduce(.Add, acc3));
             }
+        }
+    }
+
+    /// Specialized Conv1d for enc3 (in_t=1, out_t=1, k=1 only) with bias + ReLU.
+    fn conv1dK1Relu(
+        comptime in_ch: usize,
+        comptime out_ch: usize,
+        input: *const [in_ch]f32,
+        weight: []const f32,
+        bias: []const f32,
+        output: *[out_ch]f32,
+    ) void {
+        comptime {
+            std.debug.assert(in_ch % 8 == 0);
+            std.debug.assert(out_ch % 4 == 0);
+        }
+        const V8 = @Vector(8, f32);
+        var oc: usize = 0;
+        while (oc < out_ch) : (oc += 4) {
+            var acc0: V8 = @splat(0.0);
+            var acc1: V8 = @splat(0.0);
+            var acc2: V8 = @splat(0.0);
+            var acc3: V8 = @splat(0.0);
+
+            const w0 = weight[(oc + 0) * in_ch ..][0..in_ch];
+            const w1 = weight[(oc + 1) * in_ch ..][0..in_ch];
+            const w2 = weight[(oc + 2) * in_ch ..][0..in_ch];
+            const w3 = weight[(oc + 3) * in_ch ..][0..in_ch];
+
+            var ic: usize = 0;
+            while (ic < in_ch) : (ic += 8) {
+                const vx: V8 = input[ic..][0..8].*;
+                acc0 += vx * @as(V8, w0[ic..][0..8].*);
+                acc1 += vx * @as(V8, w1[ic..][0..8].*);
+                acc2 += vx * @as(V8, w2[ic..][0..8].*);
+                acc3 += vx * @as(V8, w3[ic..][0..8].*);
+            }
+
+            output[oc + 0] = @max(0.0, bias[oc + 0] + @reduce(.Add, acc0));
+            output[oc + 1] = @max(0.0, bias[oc + 1] + @reduce(.Add, acc1));
+            output[oc + 2] = @max(0.0, bias[oc + 2] + @reduce(.Add, acc2));
+            output[oc + 3] = @max(0.0, bias[oc + 3] + @reduce(.Add, acc3));
         }
     }
 
     /// Process a single 512-sample (32 ms @ 16 kHz) PCM chunk and return speech probability in [0, 1].
     pub fn processChunk(self: *SileroVad, pcm_512: *const [WINDOW_SIZE]f32) f32 {
+        const V8 = @Vector(8, f32);
+        const V4 = @Vector(4, f32);
+
         // 1. Context (64) + chunk (512) + right reflection pad (64) = 640 samples
         var padded: [CONTEXT_SIZE + WINDOW_SIZE + CONTEXT_SIZE]f32 = undefined;
         @memcpy(padded[0..CONTEXT_SIZE], &self.context);
@@ -455,58 +608,133 @@ pub const SileroVad = struct {
         // Save last 64 samples of current chunk as next context
         @memcpy(&self.context, pcm_512[WINDOW_SIZE - CONTEXT_SIZE .. WINDOW_SIZE]);
 
-        // 2. STFT via forward_basis_buffer [258, 256], stride 128 -> 4 frames, magnitude [129, 4]
-        var mag: [STFT_BINS * 4]f32 = undefined;
+        // 2. Fused 4-frame STFT via forward_basis_buffer [258, 256], stride 128 -> time-major padded [4][136]
+        var mag: [4][STFT_BINS_PAD]f32 = undefined;
+        inline for (0..4) |t| {
+            @memset(mag[t][STFT_BINS..STFT_BINS_PAD], 0.0);
+        }
+        const f0_slice = padded[0 * STFT_HOP ..][0..STFT_N_FFT];
+        const f1_slice = padded[1 * STFT_HOP ..][0..STFT_N_FFT];
+        const f2_slice = padded[2 * STFT_HOP ..][0..STFT_N_FFT];
+        const f3_slice = padded[3 * STFT_HOP ..][0..STFT_N_FFT];
+
         for (0..STFT_BINS) |bin| {
             const basis_re = self.stft_basis[bin * STFT_N_FFT ..][0..STFT_N_FFT];
             const basis_im = self.stft_basis[(STFT_BINS + bin) * STFT_N_FFT ..][0..STFT_N_FFT];
-            for (0..4) |t| {
-                const frame = padded[t * STFT_HOP ..][0..STFT_N_FFT];
-                const re = dotF32(basis_re, frame);
-                const im = dotF32(basis_im, frame);
-                mag[bin * 4 + t] = @sqrt(re * re + im * im);
+
+            var re0: V8 = @splat(0.0);
+            var re1: V8 = @splat(0.0);
+            var re2: V8 = @splat(0.0);
+            var re3: V8 = @splat(0.0);
+            var im0: V8 = @splat(0.0);
+            var im1: V8 = @splat(0.0);
+            var im2: V8 = @splat(0.0);
+            var im3: V8 = @splat(0.0);
+
+            var i: usize = 0;
+            while (i < STFT_N_FFT) : (i += 8) {
+                const br: V8 = basis_re[i..][0..8].*;
+                const bi: V8 = basis_im[i..][0..8].*;
+                const x0: V8 = f0_slice[i..][0..8].*;
+                const x1: V8 = f1_slice[i..][0..8].*;
+                const x2: V8 = f2_slice[i..][0..8].*;
+                const x3: V8 = f3_slice[i..][0..8].*;
+
+                re0 += br * x0;
+                im0 += bi * x0;
+                re1 += br * x1;
+                im1 += bi * x1;
+                re2 += br * x2;
+                im2 += bi * x2;
+                re3 += br * x3;
+                im3 += bi * x3;
             }
+
+            const sr0 = @reduce(.Add, re0);
+            const si0 = @reduce(.Add, im0);
+            mag[0][bin] = @sqrt(sr0 * sr0 + si0 * si0);
+
+            const sr1 = @reduce(.Add, re1);
+            const si1 = @reduce(.Add, im1);
+            mag[1][bin] = @sqrt(sr1 * sr1 + si1 * si1);
+
+            const sr2 = @reduce(.Add, re2);
+            const si2 = @reduce(.Add, im2);
+            mag[2][bin] = @sqrt(sr2 * sr2 + si2 * si2);
+
+            const sr3 = @reduce(.Add, re3);
+            const si3 = @reduce(.Add, im3);
+            mag[3][bin] = @sqrt(sr3 * sr3 + si3 * si3);
         }
 
-        // 3. 4 Encoder Conv1d blocks
-        var enc0: [128 * 4]f32 = undefined;
-        conv1dK3Pad1Relu(129, 128, 4, 1, &mag, self.enc0_w, self.enc0_b, &enc0);
+        // 3. 4 Encoder Conv1d blocks (time-major padded [T][C_pad])
+        var enc0: [4][128]f32 = undefined;
+        conv1dK3Pad1Relu(STFT_BINS_PAD, 128, 4, 1, &mag, self.enc0_w, self.enc0_b, &enc0);
 
-        var enc1: [64 * 2]f32 = undefined;
+        var enc1: [2][64]f32 = undefined;
         conv1dK3Pad1Relu(128, 64, 4, 2, &enc0, self.enc1_w, self.enc1_b, &enc1);
 
-        var enc2: [64 * 1]f32 = undefined;
+        var enc2: [1][64]f32 = undefined;
         conv1dK3Pad1Relu(64, 64, 2, 2, &enc1, self.enc2_w, self.enc2_b, &enc2);
 
-        var enc3: [128 * 1]f32 = undefined;
-        conv1dK3Pad1Relu(64, 128, 1, 1, &enc2, self.enc3_w, self.enc3_b, &enc3);
+        var enc3: [128]f32 = undefined;
+        conv1dK1Relu(64, 128, &enc2[0], self.enc3_w, self.enc3_b, &enc3);
 
         // 4. Stateful LSTM(128) with PyTorch gate order (i, f, g, o)
+        var xh: [2 * LSTM_HIDDEN]f32 = undefined;
+        @memcpy(xh[0..LSTM_HIDDEN], &enc3);
+        @memcpy(xh[LSTM_HIDDEN..][0..LSTM_HIDDEN], &self.h);
+
         var gates: [4 * LSTM_HIDDEN]f32 = undefined;
-        for (0..4 * LSTM_HIDDEN) |g| {
-            const w_ih_row = self.lstm_w_ih[g * LSTM_HIDDEN ..][0..LSTM_HIDDEN];
-            const w_hh_row = self.lstm_w_hh[g * LSTM_HIDDEN ..][0..LSTM_HIDDEN];
-            gates[g] = self.lstm_b_ih[g] + self.lstm_b_hh[g] +
-                dotF32(w_ih_row, &enc3) + dotF32(w_hh_row, &self.h);
+        var g: usize = 0;
+        while (g < 4 * LSTM_HIDDEN) : (g += 4) {
+            var acc0: V8 = @splat(0.0);
+            var acc1: V8 = @splat(0.0);
+            var acc2: V8 = @splat(0.0);
+            var acc3: V8 = @splat(0.0);
+
+            const w0 = self.lstm_w[(g + 0) * (2 * LSTM_HIDDEN) ..][0 .. 2 * LSTM_HIDDEN];
+            const w1 = self.lstm_w[(g + 1) * (2 * LSTM_HIDDEN) ..][0 .. 2 * LSTM_HIDDEN];
+            const w2 = self.lstm_w[(g + 2) * (2 * LSTM_HIDDEN) ..][0 .. 2 * LSTM_HIDDEN];
+            const w3 = self.lstm_w[(g + 3) * (2 * LSTM_HIDDEN) ..][0 .. 2 * LSTM_HIDDEN];
+
+            var k: usize = 0;
+            while (k < 2 * LSTM_HIDDEN) : (k += 8) {
+                const vx: V8 = xh[k..][0..8].*;
+                acc0 += vx * @as(V8, w0[k..][0..8].*);
+                acc1 += vx * @as(V8, w1[k..][0..8].*);
+                acc2 += vx * @as(V8, w2[k..][0..8].*);
+                acc3 += vx * @as(V8, w3[k..][0..8].*);
+            }
+
+            gates[g + 0] = self.lstm_b[g + 0] + @reduce(.Add, acc0);
+            gates[g + 1] = self.lstm_b[g + 1] + @reduce(.Add, acc1);
+            gates[g + 2] = self.lstm_b[g + 2] + @reduce(.Add, acc2);
+            gates[g + 3] = self.lstm_b[g + 3] + @reduce(.Add, acc3);
         }
 
-        for (0..LSTM_HIDDEN) |j| {
-            const i_t = sigmoid(gates[j]);
-            const f_t = sigmoid(gates[LSTM_HIDDEN + j]);
-            const g_t = std.math.tanh(gates[2 * LSTM_HIDDEN + j]);
-            const o_t = sigmoid(gates[3 * LSTM_HIDDEN + j]);
-            const c_new = f_t * self.c[j] + i_t * g_t;
-            self.c[j] = c_new;
-            self.h[j] = o_t * std.math.tanh(c_new);
+        var j: usize = 0;
+        while (j < LSTM_HIDDEN) : (j += 4) {
+            const i_t = sigmoidV4(gates[j..][0..4].*);
+            const f_t = sigmoidV4(gates[LSTM_HIDDEN + j ..][0..4].*);
+            const g_t = tanhV4(gates[2 * LSTM_HIDDEN + j ..][0..4].*);
+            const o_t = sigmoidV4(gates[3 * LSTM_HIDDEN + j ..][0..4].*);
+            const c_prev: V4 = self.c[j..][0..4].*;
+            const c_new = f_t * c_prev + i_t * g_t;
+            self.c[j..][0..4].* = c_new;
+            self.h[j..][0..4].* = o_t * tanhV4(c_new);
         }
 
         // 5. Final Conv (ReLU -> 1x1 conv 128->1 -> sigmoid)
-        var acc: f32 = self.final_b;
-        for (0..LSTM_HIDDEN) |j| {
-            const act = @max(0.0, self.h[j]);
-            acc += self.final_w[j] * act;
+        var acc_v: V8 = @splat(0.0);
+        const zero_v: V8 = @splat(0.0);
+        var f_i: usize = 0;
+        while (f_i < LSTM_HIDDEN) : (f_i += 8) {
+            const vh: V8 = self.h[f_i..][0..8].*;
+            const vw: V8 = self.final_w[f_i..][0..8].*;
+            acc_v += vw * @max(zero_v, vh);
         }
-        return sigmoid(acc);
+        return sigmoid(self.final_b + @reduce(.Add, acc_v));
     }
 
     /// Detect speech segments in a 16 kHz mono f32 PCM buffer.
@@ -523,18 +751,20 @@ pub const SileroVad = struct {
         errdefer out.deinit(allocator);
 
         var offset: usize = 0;
-        var chunk: [WINDOW_SIZE]f32 = undefined;
-        while (offset < pcm_16k.len) {
-            const avail = @min(WINDOW_SIZE, pcm_16k.len - offset);
-            @memcpy(chunk[0..avail], pcm_16k[offset .. offset + avail]);
-            if (avail < WINDOW_SIZE) {
-                @memset(chunk[avail..WINDOW_SIZE], 0.0);
+        while (offset + WINDOW_SIZE <= pcm_16k.len) : (offset += WINDOW_SIZE) {
+            const p = self.processChunk(pcm_16k[offset..][0..WINDOW_SIZE]);
+            if (seg.pushProb(p, WINDOW_SIZE)) |s| {
+                try out.append(allocator, clampSegment(s, pcm_16k.len));
             }
-            const p = self.processChunk(&chunk);
+        }
+        if (offset < pcm_16k.len) {
+            const avail = pcm_16k.len - offset;
+            var tail: [WINDOW_SIZE]f32 = @splat(0.0);
+            @memcpy(tail[0..avail], pcm_16k[offset..]);
+            const p = self.processChunk(&tail);
             if (seg.pushProb(p, avail)) |s| {
                 try out.append(allocator, clampSegment(s, pcm_16k.len));
             }
-            offset += avail;
         }
 
         if (seg.flush()) |s| {
@@ -753,7 +983,18 @@ test "SileroVad real-weights v6.2.0: silence vs voiced speech + state reset dete
 
     const segs = try vad.detectSegments(std.testing.allocator, pcm, .{});
     defer std.testing.allocator.free(segs);
-    try std.testing.expect(segs.len >= 1);
+    const expected_segs = [_][2]u64{
+        .{ 322, 2270 },
+        .{ 3266, 3870 },
+        .{ 3938, 4446 },
+        .{ 5378, 7678 },
+        .{ 8162, 10622 },
+    };
+    try std.testing.expectEqual(expected_segs.len, segs.len);
+    for (expected_segs, segs) |exp, got| {
+        try std.testing.expectEqual(exp[0], got.start_ms);
+        try std.testing.expectEqual(exp[1], got.end_ms);
+    }
 
     // 3. State reset determinism: identical input after resetState() yields bit-exact probability
     vad.resetState();

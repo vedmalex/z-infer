@@ -60,7 +60,9 @@
   - Для опций сборки всегда `const build_options = @import("build_options");` (никогда `@hasDecl(root, "build_options")`).
   - Не использовать анонимный `const S = struct { var cache ... }` внутри `comptime`-функций, если `S` не ссылается на `comptime`-параметр.
   - `allocator.allocSentinel(u8, len, 0)` вместо `dupeZ`; `@splat(...)` для инициализации массивов; `std.Io.Dir.cwd().openFile` + `std.posix.mmap` для zero-copy чтения весов и индексов.
-- **Parity-first и оптимизации:** строго по `skills/performance-optimization-util/SKILL.md` + `ZIG_CHECKLIST.md` — сначала parity-тест против референсной модели (`cos >= 0.999`), затем обязательная проверка/профилирование на `vedmalex / gemini-4-neon (thought_level: high)`, затем оптимизация.
+- **Parity-first и оптимизации (Optimization-by-Design):** строго по `skills/performance-optimization-util/SKILL.md` + `ZIG_CHECKLIST.md`:
+  - Условия оптимизации закладываются **сразу в разработку** каждой волны: 0 runtime `@sin`/`@cos` в горячих циклах (`comptime` twiddle/FIR таблицы), SIMD-дружественный layout (`[T, C_pad]` + `@Vector(4/8, f32)` с несколькими независимыми аккумуляторами), sparse-прогон для разреженных фильтров (Mel), stack scratch-буферы без per-frame аллокаций, `O(1)` lock-path в `ModelManager`.
+  - Сначала parity-тест против референсной модели (`cos >= 0.999`), затем обязательный Perf Audit на `vedmalex / gemini-4-neon (thought_level: high)` с замером в `ReleaseFast`.
 - **Ресурсы (Rule 7):** все временные каталоги сборок/бенчмарков — только в `$TMPDIR/z_infer_target/<track>` с очисткой; **не запускать** `zig build test` и `zig build release` одновременно (беречь swap на macOS).
 - **Quality Gates:**
   - `zig build test` (поддерживает `-Dtest-filter=<substr>`) — 0 fail.

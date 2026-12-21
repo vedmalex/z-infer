@@ -129,34 +129,58 @@ pub fn decodeWav(allocator: std.mem.Allocator, bytes: []const u8) (WavError || s
     const samples = try allocator.alloc(f32, num_frames);
     errdefer allocator.free(samples);
 
-    const inv_ch: f32 = 1.0 / @as(f32, @floatFromInt(num_channels));
-    var offset: usize = 0;
-    for (0..num_frames) |f| {
-        var sum: f32 = 0.0;
-        for (0..num_channels) |_| {
-            const val: f32 = switch (encoding) {
-                .pcm16 => blk: {
-                    const s = std.mem.readInt(i16, raw[offset..][0..2], .little);
-                    break :blk @as(f32, @floatFromInt(s)) / 32768.0;
-                },
-                .pcm24 => blk: {
-                    const b0: u32 = raw[offset];
-                    const b1: u32 = raw[offset + 1];
-                    const b2: u32 = raw[offset + 2];
-                    const packed_u24: u32 = b0 | (b1 << 8) | (b2 << 16);
-                    const signed: i32 = @as(i32, @bitCast(packed_u24 << 8)) >> 8;
-                    break :blk @as(f32, @floatFromInt(signed)) / 8388608.0;
-                },
-                .float32 => blk: {
-                    const bits = std.mem.readInt(u32, raw[offset..][0..4], .little);
-                    const v: f32 = @bitCast(bits);
-                    break :blk std.math.clamp(v, -1.0, 1.0);
-                },
+    if (encoding == .pcm16 and num_channels == 1) {
+        const scale: @Vector(8, f32) = @splat(1.0 / 32768.0);
+        var f: usize = 0;
+        while (f + 8 <= num_frames) : (f += 8) {
+            const base = f * 2;
+            const v_i16: @Vector(8, i16) = .{
+                std.mem.readInt(i16, raw[base + 0 ..][0..2], .little),
+                std.mem.readInt(i16, raw[base + 2 ..][0..2], .little),
+                std.mem.readInt(i16, raw[base + 4 ..][0..2], .little),
+                std.mem.readInt(i16, raw[base + 6 ..][0..2], .little),
+                std.mem.readInt(i16, raw[base + 8 ..][0..2], .little),
+                std.mem.readInt(i16, raw[base + 10 ..][0..2], .little),
+                std.mem.readInt(i16, raw[base + 12 ..][0..2], .little),
+                std.mem.readInt(i16, raw[base + 14 ..][0..2], .little),
             };
-            sum += val;
-            offset += bytes_per_sample;
+            const v_f32: @Vector(8, f32) = @floatFromInt(v_i16);
+            samples[f..][0..8].* = v_f32 * scale;
         }
-        samples[f] = sum * inv_ch;
+        while (f < num_frames) : (f += 1) {
+            const s = std.mem.readInt(i16, raw[f * 2 ..][0..2], .little);
+            samples[f] = @as(f32, @floatFromInt(s)) * (1.0 / 32768.0);
+        }
+    } else {
+        const inv_ch: f32 = 1.0 / @as(f32, @floatFromInt(num_channels));
+        var offset: usize = 0;
+        for (0..num_frames) |f| {
+            var sum: f32 = 0.0;
+            for (0..num_channels) |_| {
+                const val: f32 = switch (encoding) {
+                    .pcm16 => blk: {
+                        const s = std.mem.readInt(i16, raw[offset..][0..2], .little);
+                        break :blk @as(f32, @floatFromInt(s)) / 32768.0;
+                    },
+                    .pcm24 => blk: {
+                        const b0: u32 = raw[offset];
+                        const b1: u32 = raw[offset + 1];
+                        const b2: u32 = raw[offset + 2];
+                        const packed_u24: u32 = b0 | (b1 << 8) | (b2 << 16);
+                        const signed: i32 = @as(i32, @bitCast(packed_u24 << 8)) >> 8;
+                        break :blk @as(f32, @floatFromInt(signed)) / 8388608.0;
+                    },
+                    .float32 => blk: {
+                        const bits = std.mem.readInt(u32, raw[offset..][0..4], .little);
+                        const v: f32 = @bitCast(bits);
+                        break :blk std.math.clamp(v, -1.0, 1.0);
+                    },
+                };
+                sum += val;
+                offset += bytes_per_sample;
+            }
+            samples[f] = sum * inv_ch;
+        }
     }
 
     return .{
@@ -209,38 +233,95 @@ pub fn resampleTo16k(allocator: std.mem.Allocator, samples: []const f32, src_rat
     errdefer allocator.free(out);
 
     if (src_rate > 16000) {
-        // Downsampling: Hann-windowed sinc FIR low-pass + fractional evaluation
+        // Downsampling: precomputed polyphase Hann-windowed sinc FIR table (0 runtime trig in sample loop)
         const cutoff: f64 = 0.45 / ratio;
-        const radius_i: isize = @intCast(@min(@as(usize, 24), @as(usize, @intFromFloat(@ceil(3.0 * ratio)))));
+        const radius_u: usize = @min(@as(usize, 24), @as(usize, @intFromFloat(@ceil(3.0 * ratio))));
+        const radius_i: isize = @intCast(radius_u);
         const radius_f: f64 = @floatFromInt(radius_i);
+        const taps: usize = 2 * radius_u + 1;
         const n_in: isize = @intCast(samples.len);
 
-        for (0..out_len) |i| {
-            const center: f64 = @as(f64, @floatFromInt(i)) * ratio;
-            const center_idx: isize = @intFromFloat(@floor(center));
+        const g = std.math.gcd(src_rate, @as(u32, 16000));
+        const exact_phases: usize = 16000 / g;
+        const is_exact = exact_phases <= 256;
+        const num_phases: usize = if (is_exact) exact_phases else 64;
+        const table_phases: usize = if (is_exact) num_phases else num_phases + 1;
+        const step_num: usize = src_rate / g;
 
-            var acc: f64 = 0.0;
+        const raw_table = try allocator.alloc(f32, table_phases * taps);
+        defer allocator.free(raw_table);
+        const norm_table = try allocator.alloc(f32, table_phases * taps);
+        defer allocator.free(norm_table);
+
+        for (0..table_phases) |p| {
+            const frac: f64 = @as(f64, @floatFromInt(p)) / @as(f64, @floatFromInt(num_phases));
+            const row_raw = raw_table[p * taps .. (p + 1) * taps];
+            const row_norm = norm_table[p * taps .. (p + 1) * taps];
             var w_sum: f64 = 0.0;
-
-            var k: isize = -radius_i;
-            while (k <= radius_i) : (k += 1) {
-                const idx = center_idx + k;
-                if (idx < 0 or idx >= n_in) continue;
-
-                const d = @as(f64, @floatFromInt(idx)) - center;
-                if (@abs(d) > radius_f) continue;
-
-                // Hann window over [-radius_f, radius_f]
-                const win = 0.5 * (1.0 + @cos(std.math.pi * d / radius_f));
-                const x = 2.0 * std.math.pi * cutoff * d;
-                const sinc = if (@abs(x) < 1e-12) 1.0 else @sin(x) / x;
-                const w = win * sinc;
-
-                acc += w * @as(f64, samples[@intCast(idx)]);
+            for (0..taps) |t_idx| {
+                const k: isize = @as(isize, @intCast(t_idx)) - radius_i;
+                const d = @as(f64, @floatFromInt(k)) - frac;
+                var w: f64 = 0.0;
+                if (@abs(d) <= radius_f) {
+                    const win = 0.5 * (1.0 + @cos(std.math.pi * d / radius_f));
+                    const x = 2.0 * std.math.pi * cutoff * d;
+                    const sinc = if (@abs(x) < 1e-12) 1.0 else @sin(x) / x;
+                    w = win * sinc;
+                }
+                row_raw[t_idx] = @floatCast(w);
                 w_sum += w;
             }
+            const inv_sum: f32 = if (w_sum > 0.0) @floatCast(1.0 / w_sum) else 0.0;
+            for (0..taps) |t_idx| {
+                row_norm[t_idx] = row_raw[t_idx] * inv_sum;
+            }
+        }
 
-            out[i] = if (w_sum > 0.0) @floatCast(acc / w_sum) else 0.0;
+        const num_phases_f: f64 = @floatFromInt(num_phases);
+        for (0..out_len) |i| {
+            var center_idx: isize = undefined;
+            var phase_idx: usize = undefined;
+            if (is_exact) {
+                const num = i * step_num;
+                center_idx = @intCast(num / exact_phases);
+                phase_idx = num % exact_phases;
+            } else {
+                const center: f64 = @as(f64, @floatFromInt(i)) * ratio;
+                const c_floor = @floor(center);
+                center_idx = @intFromFloat(c_floor);
+                phase_idx = @intFromFloat(@round((center - c_floor) * num_phases_f));
+            }
+
+            if (center_idx >= radius_i and center_idx + radius_i < n_in) {
+                const base: usize = @intCast(center_idx - radius_i);
+                const w_row = norm_table[phase_idx * taps .. (phase_idx + 1) * taps];
+                const s_slice = samples[base .. base + taps];
+
+                var acc_v: @Vector(4, f32) = @splat(0.0);
+                var t_idx: usize = 0;
+                while (t_idx + 4 <= taps) : (t_idx += 4) {
+                    const sv: @Vector(4, f32) = s_slice[t_idx..][0..4].*;
+                    const wv: @Vector(4, f32) = w_row[t_idx..][0..4].*;
+                    acc_v += sv * wv;
+                }
+                var acc: f32 = @reduce(.Add, acc_v);
+                while (t_idx < taps) : (t_idx += 1) {
+                    acc += s_slice[t_idx] * w_row[t_idx];
+                }
+                out[i] = acc;
+            } else {
+                const w_row = raw_table[phase_idx * taps .. (phase_idx + 1) * taps];
+                var acc: f32 = 0.0;
+                var w_sum: f32 = 0.0;
+                for (0..taps) |t_idx| {
+                    const idx = center_idx + @as(isize, @intCast(t_idx)) - radius_i;
+                    if (idx < 0 or idx >= n_in) continue;
+                    const w = w_row[t_idx];
+                    acc += w * samples[@intCast(idx)];
+                    w_sum += w;
+                }
+                out[i] = if (w_sum > 0.0) acc / w_sum else 0.0;
+            }
         }
     } else {
         // Upsampling: linear interpolation
@@ -285,10 +366,66 @@ pub const Complex = struct {
     }
 };
 
-/// In-place radix-2 Cooley-Tukey FFT on a complex slice whose length is a power of two.
-fn fftRadix2InPlace(buf: []Complex) void {
-    const n = buf.len;
-    std.debug.assert(n > 0 and (n & (n - 1)) == 0);
+/// Contiguous per-stage comptime twiddle table for all radix-2 FFTs up to N = 1024.
+/// Stage `len` (with `half = len >> 1`) reads `re[half .. len]` and `im[half .. len]`.
+const RADIX2_TWIDDLE_MAX_N: usize = 1024;
+
+const Radix2Twiddles = struct {
+    re: [RADIX2_TWIDDLE_MAX_N]f32,
+    im: [RADIX2_TWIDDLE_MAX_N]f32,
+};
+
+const RADIX2_TWIDDLES: Radix2Twiddles = blk: {
+    @setEvalBranchQuota(100000);
+    var tw: Radix2Twiddles = undefined;
+    tw.re[0] = 1.0;
+    tw.im[0] = 0.0;
+    var len: usize = 2;
+    while (len <= RADIX2_TWIDDLE_MAX_N) : (len <<= 1) {
+        const half = len >> 1;
+        const step: f64 = -2.0 * std.math.pi / @as(f64, @floatFromInt(len));
+        for (0..half) |k| {
+            const angle = step * @as(f64, @floatFromInt(k));
+            tw.re[half + k] = @floatCast(@cos(angle));
+            tw.im[half + k] = @floatCast(@sin(angle));
+        }
+    }
+    break :blk tw;
+};
+
+/// Comptime twiddle tables for exact 400-point RFFT (16 x 25) in SoA layout.
+const Rfft400Twiddles = struct {
+    tw16x25_re: [16][25]f32,
+    tw16x25_im: [16][25]f32,
+    tw25_re: [13][25]f32,
+    tw25_im: [13][25]f32,
+};
+
+const RFFT400_TWIDDLES: Rfft400Twiddles = blk: {
+    @setEvalBranchQuota(100000);
+    var tw: Rfft400Twiddles = undefined;
+    for (0..16) |k1| {
+        for (0..25) |n2| {
+            const angle: f64 = -2.0 * std.math.pi * @as(f64, @floatFromInt(k1 * n2)) / 400.0;
+            tw.tw16x25_re[k1][n2] = @floatCast(@cos(angle));
+            tw.tw16x25_im[k1][n2] = @floatCast(@sin(angle));
+        }
+    }
+    for (0..13) |k2| {
+        for (0..25) |n2| {
+            const angle: f64 = -2.0 * std.math.pi * @as(f64, @floatFromInt(k2 * n2)) / 25.0;
+            tw.tw25_re[k2][n2] = @floatCast(@cos(angle));
+            tw.tw25_im[k2][n2] = @floatCast(@sin(angle));
+        }
+    }
+    break :blk tw;
+};
+
+/// In-place radix-2 Cooley-Tukey FFT on SoA `(re, im)` slices whose length is a power of two.
+/// Uses comptime twiddle tables for `n <= 1024` and `@Vector(4, f32)` butterflies when `half >= 4`.
+fn fftRadix2SoA(re: []f32, im: []f32) void {
+    const n = re.len;
+    std.debug.assert(n > 0 and (n & (n - 1)) == 0 and im.len == n);
 
     // Bit-reversal permutation
     var j: usize = 0;
@@ -300,9 +437,12 @@ fn fftRadix2InPlace(buf: []Complex) void {
         }
         j ^= bit;
         if (i < j) {
-            const tmp = buf[i];
-            buf[i] = buf[j];
-            buf[j] = tmp;
+            const tmp_r = re[i];
+            re[i] = re[j];
+            re[j] = tmp_r;
+            const tmp_i = im[i];
+            im[i] = im[j];
+            im[j] = tmp_i;
         }
     }
 
@@ -310,81 +450,138 @@ fn fftRadix2InPlace(buf: []Complex) void {
     var len: usize = 2;
     while (len <= n) : (len <<= 1) {
         const half = len >> 1;
-        const angle_step: f64 = -2.0 * std.math.pi / @as(f64, @floatFromInt(len));
-        const wr_step: f64 = @cos(angle_step);
-        const wi_step: f64 = @sin(angle_step);
+        if (len <= RADIX2_TWIDDLE_MAX_N) {
+            const tw_re = RADIX2_TWIDDLES.re[half..len];
+            const tw_im = RADIX2_TWIDDLES.im[half..len];
 
-        var start: usize = 0;
-        while (start < n) : (start += len) {
-            var wr: f64 = 1.0;
-            var wi: f64 = 0.0;
-            for (0..half) |k| {
-                const w = Complex{
-                    .re = @floatCast(wr),
-                    .im = @floatCast(wi),
-                };
-                const u = buf[start + k];
-                const v = buf[start + k + half].mul(w);
-                buf[start + k] = u.add(v);
-                buf[start + k + half] = u.sub(v);
+            var start: usize = 0;
+            while (start < n) : (start += len) {
+                if (half >= 4) {
+                    var k: usize = 0;
+                    while (k < half) : (k += 4) {
+                        const wr: @Vector(4, f32) = tw_re[k..][0..4].*;
+                        const wi: @Vector(4, f32) = tw_im[k..][0..4].*;
+                        const ur: @Vector(4, f32) = re[start + k ..][0..4].*;
+                        const ui: @Vector(4, f32) = im[start + k ..][0..4].*;
+                        const vr: @Vector(4, f32) = re[start + k + half ..][0..4].*;
+                        const vi: @Vector(4, f32) = im[start + k + half ..][0..4].*;
 
-                const next_wr = wr * wr_step - wi * wi_step;
-                const next_wi = wr * wi_step + wi * wr_step;
-                wr = next_wr;
-                wi = next_wi;
+                        const tr = vr * wr - vi * wi;
+                        const ti = vr * wi + vi * wr;
+
+                        re[start + k ..][0..4].* = ur + tr;
+                        im[start + k ..][0..4].* = ui + ti;
+                        re[start + k + half ..][0..4].* = ur - tr;
+                        im[start + k + half ..][0..4].* = ui - ti;
+                    }
+                } else {
+                    for (0..half) |k| {
+                        const wr = tw_re[k];
+                        const wi = tw_im[k];
+                        const ur = re[start + k];
+                        const ui = im[start + k];
+                        const vr = re[start + k + half];
+                        const vi = im[start + k + half];
+
+                        const tr = vr * wr - vi * wi;
+                        const ti = vr * wi + vi * wr;
+
+                        re[start + k] = ur + tr;
+                        im[start + k] = ui + ti;
+                        re[start + k + half] = ur - tr;
+                        im[start + k + half] = ui - ti;
+                    }
+                }
+            }
+        } else {
+            const angle_step: f64 = -2.0 * std.math.pi / @as(f64, @floatFromInt(len));
+            const wr_step: f64 = @cos(angle_step);
+            const wi_step: f64 = @sin(angle_step);
+
+            var start: usize = 0;
+            while (start < n) : (start += len) {
+                var wr: f64 = 1.0;
+                var wi: f64 = 0.0;
+                for (0..half) |k| {
+                    const wr_f: f32 = @floatCast(wr);
+                    const wi_f: f32 = @floatCast(wi);
+                    const ur = re[start + k];
+                    const ui = im[start + k];
+                    const vr = re[start + k + half];
+                    const vi = im[start + k + half];
+
+                    const tr = vr * wr_f - vi * wi_f;
+                    const ti = vr * wi_f + vi * wr_f;
+
+                    re[start + k] = ur + tr;
+                    im[start + k] = ui + ti;
+                    re[start + k + half] = ur - tr;
+                    im[start + k + half] = ui - ti;
+
+                    const next_wr = wr * wr_step - wi * wi_step;
+                    const next_wi = wr * wi_step + wi * wr_step;
+                    wr = next_wr;
+                    wi = next_wi;
+                }
             }
         }
     }
 }
 
 /// Exact 400-point RFFT using mixed-radix Cooley-Tukey decomposition 400 = 16 x 25.
-/// Produces exact `out[0..201]` without zero-padding to 512.
+/// Uses comptime SoA twiddle tables and SIMD `@Vector(4, f32)` with 0 runtime `@cos`/`@sin`.
 fn rfft400(input: *const [400]f32, out: []Complex) void {
     const N1: usize = 16;
     const N2: usize = 25;
 
     // Step 1: 25 radix-2 FFTs of length 16 along stride-25 columns
-    // t[k1][n2]
-    var t: [N1][N2]Complex = undefined;
-    var col: [N1]Complex = undefined;
+    var t_re: [N1][N2]f32 = undefined;
+    var t_im: [N1][N2]f32 = undefined;
+    var col_re: [N1]f32 = undefined;
+    var col_im: [N1]f32 = undefined;
 
     for (0..N2) |n2| {
         for (0..N1) |n1| {
-            col[n1] = .{ .re = input[n1 * N2 + n2], .im = 0.0 };
+            col_re[n1] = input[n1 * N2 + n2];
+            col_im[n1] = 0.0;
         }
-        fftRadix2InPlace(&col);
+        fftRadix2SoA(&col_re, &col_im);
         for (0..N1) |k1| {
-            // Step 2: Multiply by twiddle factor exp(-2*pi*i * k1 * n2 / 400)
-            const angle: f64 = -2.0 * std.math.pi * @as(f64, @floatFromInt(k1 * n2)) / 400.0;
-            const tw = Complex{
-                .re = @floatCast(@cos(angle)),
-                .im = @floatCast(@sin(angle)),
-            };
-            t[k1][n2] = col[k1].mul(tw);
+            // Step 2: Multiply by comptime twiddle factor exp(-2*pi*i * k1 * n2 / 400)
+            const wr = RFFT400_TWIDDLES.tw16x25_re[k1][n2];
+            const wi = RFFT400_TWIDDLES.tw16x25_im[k1][n2];
+            const cr = col_re[k1];
+            const ci = col_im[k1];
+            t_re[k1][n2] = cr * wr - ci * wi;
+            t_im[k1][n2] = cr * wi + ci * wr;
         }
     }
 
-    // Step 3: 16 DFTs of length 25 along n2 -> X[k1 + 16 * k2]
-    // Only compute bins k = k1 + 16 * k2 <= 200.
+    // Step 3: 16 DFTs of length 25 along n2 -> X[k1 + 16 * k2] for k <= 200.
     for (0..N1) |k1| {
-        for (0..N2) |k2| {
+        for (0..13) |k2| {
             const k = k1 + N1 * k2;
             if (k > 200) break;
 
-            var acc_re: f64 = 0.0;
-            var acc_im: f64 = 0.0;
-            const base_angle: f64 = -2.0 * std.math.pi * @as(f64, @floatFromInt(k2)) / 25.0;
-            for (0..N2) |n2| {
-                const a = base_angle * @as(f64, @floatFromInt(n2));
-                const c = @cos(a);
-                const s = @sin(a);
-                const v = t[k1][n2];
-                acc_re += @as(f64, v.re) * c - @as(f64, v.im) * s;
-                acc_im += @as(f64, v.re) * s + @as(f64, v.im) * c;
+            var acc_re_v: @Vector(4, f32) = @splat(0.0);
+            var acc_im_v: @Vector(4, f32) = @splat(0.0);
+            var n2: usize = 0;
+            while (n2 < 24) : (n2 += 4) {
+                const vr: @Vector(4, f32) = t_re[k1][n2..][0..4].*;
+                const vi: @Vector(4, f32) = t_im[k1][n2..][0..4].*;
+                const cr: @Vector(4, f32) = RFFT400_TWIDDLES.tw25_re[k2][n2..][0..4].*;
+                const ci: @Vector(4, f32) = RFFT400_TWIDDLES.tw25_im[k2][n2..][0..4].*;
+                acc_re_v += vr * cr - vi * ci;
+                acc_im_v += vr * ci + vi * cr;
             }
+            const vr24 = t_re[k1][24];
+            const vi24 = t_im[k1][24];
+            const cr24 = RFFT400_TWIDDLES.tw25_re[k2][24];
+            const ci24 = RFFT400_TWIDDLES.tw25_im[k2][24];
+
             out[k] = .{
-                .re = @floatCast(acc_re),
-                .im = @floatCast(acc_im),
+                .re = @reduce(.Add, acc_re_v) + (vr24 * cr24 - vi24 * ci24),
+                .im = @reduce(.Add, acc_im_v) + (vr24 * ci24 + vi24 * cr24),
             };
         }
     }
@@ -403,12 +600,14 @@ pub fn rfft(input: []const f32, out: []Complex) !void {
     }
 
     if ((n & (n - 1)) == 0 and n <= 4096) {
-        var buf: [4096]Complex = undefined;
-        for (0..n) |i| {
-            buf[i] = .{ .re = input[i], .im = 0.0 };
+        var re_buf: [4096]f32 = undefined;
+        var im_buf: [4096]f32 = undefined;
+        @memcpy(re_buf[0..n], input);
+        @memset(im_buf[0..n], 0.0);
+        fftRadix2SoA(re_buf[0..n], im_buf[0..n]);
+        for (0 .. n / 2 + 1) |k| {
+            out[k] = .{ .re = re_buf[k], .im = im_buf[k] };
         }
-        fftRadix2InPlace(buf[0..n]);
-        @memcpy(out, buf[0 .. n / 2 + 1]);
         return;
     }
 
@@ -670,11 +869,69 @@ pub fn computeLogMel(
 
     const n_frames = 1 + (padded_len - cfg.n_fft) / cfg.hop_len;
 
-    // Periodic Hann window of length win_len, centered into n_fft
-    const win_fft = try allocator.alloc(f32, cfg.n_fft);
-    defer allocator.free(win_fft);
-    @memset(win_fft, 0.0);
+    // Precompute per-mel non-zero bin span [start, end) for sparse filterbank matmul
+    const MelSpan = struct { start: u16, end: u16 };
+    var stack_spans: [256]MelSpan = undefined;
+    var heap_spans: ?[]MelSpan = null;
+    defer if (heap_spans) |s| allocator.free(s);
+    const spans: []MelSpan = if (cfg.n_mels <= stack_spans.len)
+        stack_spans[0..cfg.n_mels]
+    else blk: {
+        heap_spans = try allocator.alloc(MelSpan, cfg.n_mels);
+        break :blk heap_spans.?;
+    };
 
+    for (0..cfg.n_mels) |m| {
+        const fb_row = fb[m * n_bins .. (m + 1) * n_bins];
+        var s: usize = 0;
+        while (s < n_bins and fb_row[s] == 0.0) : (s += 1) {}
+        var e: usize = n_bins;
+        while (e > s and fb_row[e - 1] == 0.0) : (e -= 1) {}
+        spans[m] = .{ .start = @intCast(s), .end = @intCast(e) };
+    }
+
+    // Stack scratch buffers when n_fft <= 1024 (no per-call heap churn)
+    var stack_win: [1024]f32 = undefined;
+    var stack_frame: [1024]f32 = undefined;
+    var stack_spec: [513]Complex = undefined;
+    var stack_mag: [513]f32 = undefined;
+
+    var heap_win: ?[]f32 = null;
+    defer if (heap_win) |b| allocator.free(b);
+    var heap_frame: ?[]f32 = null;
+    defer if (heap_frame) |b| allocator.free(b);
+    var heap_spec: ?[]Complex = null;
+    defer if (heap_spec) |b| allocator.free(b);
+    var heap_mag: ?[]f32 = null;
+    defer if (heap_mag) |b| allocator.free(b);
+
+    const win_fft: []f32 = if (cfg.n_fft <= 1024)
+        stack_win[0..cfg.n_fft]
+    else blk: {
+        heap_win = try allocator.alloc(f32, cfg.n_fft);
+        break :blk heap_win.?;
+    };
+    const frame_buf: []f32 = if (cfg.n_fft <= 1024)
+        stack_frame[0..cfg.n_fft]
+    else blk: {
+        heap_frame = try allocator.alloc(f32, cfg.n_fft);
+        break :blk heap_frame.?;
+    };
+    const spec_buf: []Complex = if (cfg.n_fft <= 1024)
+        stack_spec[0..n_bins]
+    else blk: {
+        heap_spec = try allocator.alloc(Complex, n_bins);
+        break :blk heap_spec.?;
+    };
+    const mag_buf: []f32 = if (cfg.n_fft <= 1024)
+        stack_mag[0..n_bins]
+    else blk: {
+        heap_mag = try allocator.alloc(f32, n_bins);
+        break :blk heap_mag.?;
+    };
+
+    // Periodic Hann window of length win_len, centered into n_fft
+    @memset(win_fft, 0.0);
     const left = (cfg.n_fft - cfg.win_len) / 2;
     const win_len_f: f64 = @floatFromInt(cfg.win_len);
     for (0..cfg.win_len) |i| {
@@ -682,38 +939,65 @@ pub fn computeLogMel(
         win_fft[left + i] = @floatCast(w);
     }
 
-    // Scratch buffers
-    const frame_buf = try allocator.alloc(f32, cfg.n_fft);
-    defer allocator.free(frame_buf);
-    const spec_buf = try allocator.alloc(Complex, n_bins);
-    defer allocator.free(spec_buf);
-    const mag_buf = try allocator.alloc(f32, n_bins);
-    defer allocator.free(mag_buf);
-
     const out = try allocator.alloc(f32, n_frames * cfg.n_mels);
     errdefer allocator.free(out);
 
     for (0..n_frames) |t| {
         const start = t * cfg.hop_len;
-        for (0..cfg.n_fft) |i| {
+        // Vectorized windowing (@Vector(8, f32))
+        var i: usize = 0;
+        while (i + 8 <= cfg.n_fft) : (i += 8) {
+            const xv: @Vector(8, f32) = x_pad[start + i ..][0..8].*;
+            const wv: @Vector(8, f32) = win_fft[i..][0..8].*;
+            frame_buf[i..][0..8].* = xv * wv;
+        }
+        while (i < cfg.n_fft) : (i += 1) {
             frame_buf[i] = x_pad[start + i] * win_fft[i];
         }
 
         try rfft(frame_buf, spec_buf);
 
-        for (0..n_bins) |k| {
-            const p = spec_buf[k].magSq();
-            mag_buf[k] = switch (cfg.spectrum) {
+        // Vectorized power/magnitude spectrum (@Vector(8, f32))
+        var k_spec: usize = 0;
+        while (k_spec + 8 <= n_bins) : (k_spec += 8) {
+            const re_v: @Vector(8, f32) = .{
+                spec_buf[k_spec + 0].re, spec_buf[k_spec + 1].re, spec_buf[k_spec + 2].re, spec_buf[k_spec + 3].re,
+                spec_buf[k_spec + 4].re, spec_buf[k_spec + 5].re, spec_buf[k_spec + 6].re, spec_buf[k_spec + 7].re,
+            };
+            const im_v: @Vector(8, f32) = .{
+                spec_buf[k_spec + 0].im, spec_buf[k_spec + 1].im, spec_buf[k_spec + 2].im, spec_buf[k_spec + 3].im,
+                spec_buf[k_spec + 4].im, spec_buf[k_spec + 5].im, spec_buf[k_spec + 6].im, spec_buf[k_spec + 7].im,
+            };
+            const p_v: @Vector(8, f32) = re_v * re_v + im_v * im_v;
+            const mag_v: @Vector(8, f32) = switch (cfg.spectrum) {
+                .power => p_v,
+                .magnitude => @sqrt(p_v),
+            };
+            mag_buf[k_spec..][0..8].* = mag_v;
+        }
+        while (k_spec < n_bins) : (k_spec += 1) {
+            const p = spec_buf[k_spec].magSq();
+            mag_buf[k_spec] = switch (cfg.spectrum) {
                 .power => p,
                 .magnitude => @sqrt(p),
             };
         }
 
+        // Sparse Mel filterbank accumulation with @Vector(4, f32) + scalar tail
         const out_row = out[t * cfg.n_mels .. (t + 1) * cfg.n_mels];
         for (0..cfg.n_mels) |m| {
+            const sp = spans[m];
             const fb_row = fb[m * n_bins .. (m + 1) * n_bins];
-            var acc: f32 = 0.0;
-            for (0..n_bins) |k| {
+            var acc_v: @Vector(4, f32) = @splat(0.0);
+            var k: usize = sp.start;
+            const end: usize = sp.end;
+            while (k + 4 <= end) : (k += 4) {
+                const mv: @Vector(4, f32) = mag_buf[k..][0..4].*;
+                const fv: @Vector(4, f32) = fb_row[k..][0..4].*;
+                acc_v += mv * fv;
+            }
+            var acc: f32 = @reduce(.Add, acc_v);
+            while (k < end) : (k += 1) {
                 acc += mag_buf[k] * fb_row[k];
             }
             out_row[m] = @log(acc + cfg.log_guard);
