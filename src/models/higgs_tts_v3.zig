@@ -923,7 +923,7 @@ pub const HiggsTtsV3 = struct {
     ) !SynthesizeResult {
         const prompt = try std.fmt.allocPrint(
             allocator,
-            "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\n<|tts|>{s}<|im_end|>\n<|im_start|>assistant\n<|audio|>",
+            "<|tts|><|text|>{s}<|audio|>",
             .{text},
         );
         defer allocator.free(prompt);
@@ -971,10 +971,22 @@ pub const HiggsTtsV3 = struct {
 
             var c: [NUM_CODEBOOKS]u32 = undefined;
             for (0..NUM_CODEBOOKS) |cb| {
-                if (step < cb) {
+                if (eos_seen) {
+                    const lock_until = NUM_CODEBOOKS - tail_steps_left;
+                    if (cb < lock_until) {
+                        c[cb] = EOC_ID;
+                    } else {
+                        const cb_logits = scratch.logits[cb * AUDIO_VOCAB_SIZE ..][0..AUDIO_VOCAB_SIZE];
+                        cb_logits[BOC_ID] = -std.math.inf(f32);
+                        cb_logits[EOC_ID] = -std.math.inf(f32);
+                        c[cb] = sampleCodebook(cb_logits, opts.temperature, opts.top_k, rng);
+                    }
+                } else if (step < cb) {
                     c[cb] = BOC_ID;
                 } else {
                     const cb_logits = scratch.logits[cb * AUDIO_VOCAB_SIZE ..][0..AUDIO_VOCAB_SIZE];
+                    cb_logits[BOC_ID] = -std.math.inf(f32);
+                    if (cb > 0) cb_logits[EOC_ID] = -std.math.inf(f32);
                     c[cb] = sampleCodebook(cb_logits, opts.temperature, opts.top_k, rng);
                 }
             }

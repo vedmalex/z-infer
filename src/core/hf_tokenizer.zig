@@ -703,4 +703,14 @@ test "HfTokenizer real higgs-tts-3-4b-8bit tokenizer.json" {
     for (ids) |id| {
         try std.testing.expect(id < 151936);
     }
+
+    const ru_prompt = "<|tts|><|text|><|prosody:pause|> Эта глава закладывает фундамент всего «Шримад-Бхагаватам».<|audio|>";
+    const ru_ids = try tok.encode(allocator, ru_prompt);
+    defer allocator.free(ru_ids);
+    const expected_ru = [_]u32{
+        151667, 151672, 151722, 80429, 43513, 143003, 1478, 58213, 79130, 127563,
+        17574, 34197, 6949, 23763, 18673, 129291, 12486, 127131, 2184, 16104,
+        22833, 12, 60332, 10474, 33393, 17753, 7972, 23763, 74508, 151670,
+    };
+    try std.testing.expectEqualSlices(u32, &expected_ru, ru_ids);
 }
