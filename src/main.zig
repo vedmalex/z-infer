@@ -12,7 +12,8 @@ const usage =
     \\  z-infer stt     --model <ggml.bin|gguf> --audio <wav> [--lang <code>] [--threads <n>]
     \\  z-infer turn    --model <gguf> --audio <wav> [--threads <n>]
     \\  z-infer langid  --model <gguf> --audio <wav> [--top-k <n>] [--threads <n>]
-    \\  z-infer tts     --model <gguf> --text <text> --out <wav> [--threads <n>]
+    \\  z-infer tts      --model <gguf|dir> --text <text> --out <wav> [--ref-codes <npy>] [--ref-text <txt>] [--voice-cache <vcache>] [--threads <n>]
+    \\  z-infer quantize --src <model_dir> --dst <out_dir> [--bits 2]
     \\  z-infer --help
     \\
 ;
@@ -53,6 +54,8 @@ pub fn main(init: std.process.Init) !void {
         try cmdLangId(gpa, io, args[2..], stdout, stderr);
     } else if (std.mem.eql(u8, cmd, "tts")) {
         try cmdTts(gpa, io, args[2..], stdout, stderr);
+    } else if (std.mem.eql(u8, cmd, "quantize")) {
+        try cmdQuantize(gpa, io, args[2..], stdout, stderr);
     } else {
         try stderr.print("Unknown command: {s}\n\n{s}", .{ cmd, usage });
         try stderr.flush();
@@ -778,5 +781,53 @@ fn cmdTts(
         try stderr.flush();
         std.process.exit(2);
     }
+    try stdout.flush();
+}
+
+fn cmdQuantize(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    args: []const []const u8,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+) !void {
+    var src_dir: ?[]const u8 = null;
+    var dst_dir: ?[]const u8 = null;
+    var bits: u8 = 2;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--src") and i + 1 < args.len) {
+            i += 1;
+            src_dir = args[i];
+        } else if (std.mem.eql(u8, args[i], "--dst") and i + 1 < args.len) {
+            i += 1;
+            dst_dir = args[i];
+        } else if (std.mem.eql(u8, args[i], "--bits") and i + 1 < args.len) {
+            i += 1;
+            bits = try std.fmt.parseInt(u8, args[i], 10);
+        } else {
+            try stderr.print("Unknown or incomplete flag: {s}\n", .{args[i]});
+            try stderr.flush();
+            std.process.exit(2);
+        }
+    }
+
+    if (src_dir == null or dst_dir == null) {
+        try stderr.writeAll("quantize requires --src <model_dir> and --dst <out_dir>\n");
+        try stderr.flush();
+        std.process.exit(2);
+    }
+    if (bits != 2) {
+        try stderr.print("Unsupported target --bits {d} (currently supported: 2)\n", .{bits});
+        try stderr.flush();
+        std.process.exit(2);
+    }
+
+    const stats = try z_infer.quantize_safetensors.quantizeDirTo2Bit(allocator, io, src_dir.?, dst_dir.?);
+    try stdout.print(
+        "{{\"src\":\"{s}\",\"dst\":\"{s}\",\"bits\":2,\"total_tensors\":{d},\"quantized_tensors\":{d},\"src_bytes\":{d},\"dst_bytes\":{d}}}\n",
+        .{ src_dir.?, dst_dir.?, stats.total_tensors, stats.quantized_tensors, stats.src_bytes, stats.dst_bytes },
+    );
     try stdout.flush();
 }
