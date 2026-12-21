@@ -16,6 +16,8 @@ pub const PREFILL_CHUNK: usize = 16;
 /// Per-group (64-element) symmetric int8 quantized activation block for `sdot.4s` SIMD.
 pub const QuantizedGroup64 = struct {
     qs: [64]i8,
+    qs_even: [32]i8, // qs[0], qs[2], ..., qs[62] for zero-shuffle 4-bit sdot
+    qs_odd: [32]i8, // qs[1], qs[3], ..., qs[63] for zero-shuffle 4-bit sdot
     scale: f32,
     sum: f32,
 };
@@ -61,6 +63,24 @@ pub fn quantizeXGroup64(x: []const f32, out_groups: []QuantizedGroup64) void {
         out_groups[g].qs[40..48].* = @as(V8i8, @intFromFloat(@round(v5 * idv)));
         out_groups[g].qs[48..56].* = @as(V8i8, @intFromFloat(@round(v6 * idv)));
         out_groups[g].qs[56..64].* = @as(V8i8, @intFromFloat(@round(v7 * idv)));
+
+        // Pre-split even/odd indices once per group so 4-bit sdot needs 0 shuffles in the inner loop.
+        const q_lo: @Vector(32, i8) = out_groups[g].qs[0..32].*;
+        const q_hi: @Vector(32, i8) = out_groups[g].qs[32..64].*;
+        const even_mask = [32]i32{
+            0,             2,             4,             6,             8,             10,            12,            14,
+            16,            18,            20,            22,            24,            26,            28,            30,
+            ~@as(i32, 0),  ~@as(i32, 2),  ~@as(i32, 4),  ~@as(i32, 6),  ~@as(i32, 8),  ~@as(i32, 10), ~@as(i32, 12), ~@as(i32, 14),
+            ~@as(i32, 16), ~@as(i32, 18), ~@as(i32, 20), ~@as(i32, 22), ~@as(i32, 24), ~@as(i32, 26), ~@as(i32, 28), ~@as(i32, 30),
+        };
+        const odd_mask = [32]i32{
+            1,             3,             5,             7,             9,             11,            13,            15,
+            17,            19,            21,            23,            25,            27,            29,            31,
+            ~@as(i32, 1),  ~@as(i32, 3),  ~@as(i32, 5),  ~@as(i32, 7),  ~@as(i32, 9),  ~@as(i32, 11), ~@as(i32, 13), ~@as(i32, 15),
+            ~@as(i32, 17), ~@as(i32, 19), ~@as(i32, 21), ~@as(i32, 23), ~@as(i32, 25), ~@as(i32, 27), ~@as(i32, 29), ~@as(i32, 31),
+        };
+        out_groups[g].qs_even = @shuffle(i8, q_lo, q_hi, even_mask);
+        out_groups[g].qs_odd = @shuffle(i8, q_lo, q_hi, odd_mask);
     }
 }
 
@@ -462,12 +482,13 @@ pub const MlxAffineLinear = struct {
                 const xg = &x_q[g];
                 const wb = w_bytes + g * 32;
 
-                const w_lo = unpack32x4ToI8(wb);
-                const w_hi = unpack32x4ToI8(wb + 16);
-                const x_lo: @Vector(32, i8) = xg.qs[0..32].*;
-                const x_hi: @Vector(32, i8) = xg.qs[32..64].*;
+                const raw32: @Vector(32, u8) = wb[0..32].*;
+                const w_even: @Vector(32, i8) = @bitCast(raw32 & @as(@Vector(32, u8), @splat(0x0F)));
+                const w_odd: @Vector(32, i8) = @bitCast(raw32 >> @as(@Vector(32, u8), @splat(4)));
+                const x_even: @Vector(32, i8) = xg.qs_even;
+                const x_odd: @Vector(32, i8) = xg.qs_odd;
 
-                const dot_i32 = kernels.dot32i8(w_lo, x_lo) + kernels.dot32i8(w_hi, x_hi);
+                const dot_i32 = kernels.dot32i8(w_even, x_even) + kernels.dot32i8(w_odd, x_odd);
                 acc += @as(f32, @floatFromInt(dot_i32)) * (sw * xg.scale) + bw * xg.sum;
             }
         } else {
@@ -520,16 +541,23 @@ pub const MlxAffineLinear = struct {
 
             for (0..n_groups) |g| {
                 const xg = &x_q[g];
-                const x_lo: @Vector(32, i8) = xg.qs[0..32].*;
-                const x_hi: @Vector(32, i8) = xg.qs[32..64].*;
+                const x_even: @Vector(32, i8) = xg.qs_even;
+                const x_odd: @Vector(32, i8) = xg.qs_odd;
                 const xs = xg.scale;
                 const xsum = xg.sum;
                 const off = g * 32;
+                const mask4: @Vector(32, u8) = @splat(0x0F);
+                const shift4: @Vector(32, u8) = @splat(4);
 
-                const d0 = kernels.dot32i8(unpack32x4ToI8(w0 + off), x_lo) + kernels.dot32i8(unpack32x4ToI8(w0 + off + 16), x_hi);
-                const d1 = kernels.dot32i8(unpack32x4ToI8(w1 + off), x_lo) + kernels.dot32i8(unpack32x4ToI8(w1 + off + 16), x_hi);
-                const d2 = kernels.dot32i8(unpack32x4ToI8(w2 + off), x_lo) + kernels.dot32i8(unpack32x4ToI8(w2 + off + 16), x_hi);
-                const d3 = kernels.dot32i8(unpack32x4ToI8(w3 + off), x_lo) + kernels.dot32i8(unpack32x4ToI8(w3 + off + 16), x_hi);
+                const r0: @Vector(32, u8) = (w0 + off)[0..32].*;
+                const r1: @Vector(32, u8) = (w1 + off)[0..32].*;
+                const r2: @Vector(32, u8) = (w2 + off)[0..32].*;
+                const r3: @Vector(32, u8) = (w3 + off)[0..32].*;
+
+                const d0 = kernels.dot32i8(@bitCast(r0 & mask4), x_even) + kernels.dot32i8(@bitCast(r0 >> shift4), x_odd);
+                const d1 = kernels.dot32i8(@bitCast(r1 & mask4), x_even) + kernels.dot32i8(@bitCast(r1 >> shift4), x_odd);
+                const d2 = kernels.dot32i8(@bitCast(r2 & mask4), x_even) + kernels.dot32i8(@bitCast(r2 >> shift4), x_odd);
+                const d3 = kernels.dot32i8(@bitCast(r3 & mask4), x_even) + kernels.dot32i8(@bitCast(r3 >> shift4), x_odd);
 
                 acc0 += @as(f32, @floatFromInt(d0)) * (safetensors.bf16ToF32(s0[g]) * xs) + safetensors.bf16ToF32(b0[g]) * xsum;
                 acc1 += @as(f32, @floatFromInt(d1)) * (safetensors.bf16ToF32(s1[g]) * xs) + safetensors.bf16ToF32(b1[g]) * xsum;
@@ -582,42 +610,47 @@ pub const MlxAffineLinear = struct {
         next_row: std.atomic.Value(usize),
     };
 
-    const TILE_ROWS: usize = 32;
+    const TILE_ROWS: usize = 64;
     const MAX_STACK_GROUPS: usize = 256; // Covers cols <= 16384
 
-    fn matVecWorker(ctx_ptr: *const anyopaque, _: usize, _: usize) void {
-        const ctx: *MatVecCtx = @constCast(@ptrCast(@alignCast(ctx_ptr)));
-        const rows = ctx.linear.rows;
-        if (ctx.x_q) |x_q| {
-            while (true) {
-                const start = ctx.next_row.fetchAdd(TILE_ROWS, .monotonic);
-                if (start >= rows) break;
-                const end = @min(start + TILE_ROWS, rows);
-                var r = start;
-                while (r + 4 <= end) : (r += 4) {
-                    ctx.linear.dot4RowsQuantized(r, x_q, ctx.out[r..][0..4]);
-                }
-                while (r < end) : (r += 1) {
-                    ctx.out[r] = ctx.linear.dotRowQuantized(r, x_q);
-                }
+    inline fn computeRowRange(
+        linear: *const MlxAffineLinear,
+        start: usize,
+        end: usize,
+        x: []const f32,
+        x_q_opt: ?[]const QuantizedGroup64,
+        out: []f32,
+    ) void {
+        var r = start;
+        if (x_q_opt) |x_q| {
+            while (r + 4 <= end) : (r += 4) {
+                linear.dot4RowsQuantized(r, x_q, out[r..][0..4]);
+            }
+            while (r < end) : (r += 1) {
+                out[r] = linear.dotRowQuantized(r, x_q);
             }
         } else {
-            while (true) {
-                const start = ctx.next_row.fetchAdd(TILE_ROWS, .monotonic);
-                if (start >= rows) break;
-                const end = @min(start + TILE_ROWS, rows);
-                var r = start;
-                while (r + 4 <= end) : (r += 4) {
-                    ctx.linear.dot4Rows(r, ctx.x, ctx.out[r..][0..4]);
-                }
-                while (r < end) : (r += 1) {
-                    ctx.out[r] = ctx.linear.dotRow(r, ctx.x);
-                }
+            while (r + 4 <= end) : (r += 4) {
+                linear.dot4Rows(r, x, out[r..][0..4]);
+            }
+            while (r < end) : (r += 1) {
+                out[r] = linear.dotRow(r, x);
             }
         }
     }
 
-    /// Parallel matrix-vector multiply with dynamic 32-row tile stealing.
+    fn matVecWorker(ctx_ptr: *const anyopaque, _: usize, _: usize) void {
+        const ctx: *MatVecCtx = @constCast(@ptrCast(@alignCast(ctx_ptr)));
+        const rows = ctx.linear.rows;
+        while (true) {
+            const start = ctx.next_row.fetchAdd(TILE_ROWS, .monotonic);
+            if (start >= rows) break;
+            const end = @min(start + TILE_ROWS, rows);
+            computeRowRange(ctx.linear, start, end, ctx.x, ctx.x_q, ctx.out);
+        }
+    }
+
+    /// Parallel matrix-vector multiply with dynamic 16-row tile stealing.
     /// Uses integer `sdot.4s` SIMD when `group_size == 64` and `cols <= 16384`.
     pub fn matVecParallel(
         self: *const MlxAffineLinear,
@@ -643,6 +676,138 @@ pub const MlxAffineLinear = struct {
             .next_row = .init(0),
         };
         pool.dispatch(matVecWorker, &ctx);
+    }
+
+    const MatVec2Ctx = struct {
+        w0: *const MlxAffineLinear,
+        w1: *const MlxAffineLinear,
+        x: []const f32,
+        x_q: ?[]const QuantizedGroup64,
+        out0: []f32,
+        out1: []f32,
+        next_row: std.atomic.Value(usize),
+    };
+
+    fn matVec2Worker(ctx_ptr: *const anyopaque, _: usize, _: usize) void {
+        const ctx: *MatVec2Ctx = @constCast(@ptrCast(@alignCast(ctx_ptr)));
+        const r0 = ctx.w0.rows;
+        const total = r0 + ctx.w1.rows;
+        while (true) {
+            const start = ctx.next_row.fetchAdd(TILE_ROWS, .monotonic);
+            if (start >= total) break;
+            const end = @min(start + TILE_ROWS, total);
+            if (start < r0) {
+                computeRowRange(ctx.w0, start, @min(end, r0), ctx.x, ctx.x_q, ctx.out0);
+            }
+            if (end > r0) {
+                const s1 = if (start > r0) start - r0 else 0;
+                computeRowRange(ctx.w1, s1, end - r0, ctx.x, ctx.x_q, ctx.out1);
+            }
+        }
+    }
+
+    /// Fused 2-matrix parallel matvec sharing one `x` quantization and one ThreadPool dispatch.
+    pub fn matVec2Parallel(
+        pool: *kernels.ThreadPool,
+        w0: *const MlxAffineLinear,
+        w1: *const MlxAffineLinear,
+        x: []const f32,
+        out0: []f32,
+        out1: []f32,
+    ) void {
+        std.debug.assert(w0.cols == w1.cols and w0.group_size == w1.group_size);
+        std.debug.assert(x.len >= w0.cols);
+        std.debug.assert(out0.len >= w0.rows and out1.len >= w1.rows);
+
+        var x_q_stack: [MAX_STACK_GROUPS]QuantizedGroup64 = undefined;
+        const n_groups = w0.cols / 64;
+        const x_q_slice: ?[]const QuantizedGroup64 = if (w0.group_size == 64 and n_groups <= MAX_STACK_GROUPS) blk: {
+            quantizeXGroup64(x[0..w0.cols], x_q_stack[0..n_groups]);
+            break :blk x_q_stack[0..n_groups];
+        } else null;
+
+        var ctx = MatVec2Ctx{
+            .w0 = w0,
+            .w1 = w1,
+            .x = x,
+            .x_q = x_q_slice,
+            .out0 = out0,
+            .out1 = out1,
+            .next_row = .init(0),
+        };
+        pool.dispatch(matVec2Worker, &ctx);
+    }
+
+    const MatVec3Ctx = struct {
+        w0: *const MlxAffineLinear,
+        w1: *const MlxAffineLinear,
+        w2: *const MlxAffineLinear,
+        x: []const f32,
+        x_q: ?[]const QuantizedGroup64,
+        out0: []f32,
+        out1: []f32,
+        out2: []f32,
+        next_row: std.atomic.Value(usize),
+    };
+
+    fn matVec3Worker(ctx_ptr: *const anyopaque, _: usize, _: usize) void {
+        const ctx: *MatVec3Ctx = @constCast(@ptrCast(@alignCast(ctx_ptr)));
+        const r0 = ctx.w0.rows;
+        const r01 = r0 + ctx.w1.rows;
+        const total = r01 + ctx.w2.rows;
+        while (true) {
+            const start = ctx.next_row.fetchAdd(TILE_ROWS, .monotonic);
+            if (start >= total) break;
+            const end = @min(start + TILE_ROWS, total);
+            if (start < r0) {
+                computeRowRange(ctx.w0, start, @min(end, r0), ctx.x, ctx.x_q, ctx.out0);
+            }
+            if (start < r01 and end > r0) {
+                const s1 = if (start > r0) start - r0 else 0;
+                computeRowRange(ctx.w1, s1, @min(end, r01) - r0, ctx.x, ctx.x_q, ctx.out1);
+            }
+            if (end > r01) {
+                const s2 = if (start > r01) start - r01 else 0;
+                computeRowRange(ctx.w2, s2, end - r01, ctx.x, ctx.x_q, ctx.out2);
+            }
+        }
+    }
+
+    /// Fused 3-matrix parallel matvec sharing one `x` quantization and one ThreadPool dispatch.
+    pub fn matVec3Parallel(
+        pool: *kernels.ThreadPool,
+        w0: *const MlxAffineLinear,
+        w1: *const MlxAffineLinear,
+        w2: *const MlxAffineLinear,
+        x: []const f32,
+        out0: []f32,
+        out1: []f32,
+        out2: []f32,
+    ) void {
+        std.debug.assert(w0.cols == w1.cols and w0.cols == w2.cols);
+        std.debug.assert(w0.group_size == w1.group_size and w0.group_size == w2.group_size);
+        std.debug.assert(x.len >= w0.cols);
+        std.debug.assert(out0.len >= w0.rows and out1.len >= w1.rows and out2.len >= w2.rows);
+
+        var x_q_stack: [MAX_STACK_GROUPS]QuantizedGroup64 = undefined;
+        const n_groups = w0.cols / 64;
+        const x_q_slice: ?[]const QuantizedGroup64 = if (w0.group_size == 64 and n_groups <= MAX_STACK_GROUPS) blk: {
+            quantizeXGroup64(x[0..w0.cols], x_q_stack[0..n_groups]);
+            break :blk x_q_stack[0..n_groups];
+        } else null;
+
+        var ctx = MatVec3Ctx{
+            .w0 = w0,
+            .w1 = w1,
+            .w2 = w2,
+            .x = x,
+            .x_q = x_q_slice,
+            .out0 = out0,
+            .out1 = out1,
+            .out2 = out2,
+            .next_row = .init(0),
+        };
+        pool.dispatch(matVec3Worker, &ctx);
     }
 
     const MatMulBatchCtx = struct {
@@ -679,14 +844,15 @@ pub const MlxAffineLinear = struct {
                         const sw = safetensors.bf16ToF32(s_row[g]);
                         const bw = safetensors.bf16ToF32(b_row[g]);
                         const wb = w_bytes + g * 32;
-                        const w_lo = unpack32x4ToI8(wb);
-                        const w_hi = unpack32x4ToI8(wb + 16);
+                        const raw32: @Vector(32, u8) = wb[0..32].*;
+                        const w_even: @Vector(32, i8) = @bitCast(raw32 & @as(@Vector(32, u8), @splat(0x0F)));
+                        const w_odd: @Vector(32, i8) = @bitCast(raw32 >> @as(@Vector(32, u8), @splat(4)));
 
                         for (0..B) |b| {
                             const xg = &ctx.x_q[b * n_groups + g];
-                            const x_lo: @Vector(32, i8) = xg.qs[0..32].*;
-                            const x_hi: @Vector(32, i8) = xg.qs[32..64].*;
-                            const dot_i32 = kernels.dot32i8(w_lo, x_lo) + kernels.dot32i8(w_hi, x_hi);
+                            const x_even: @Vector(32, i8) = xg.qs_even;
+                            const x_odd: @Vector(32, i8) = xg.qs_odd;
+                            const dot_i32 = kernels.dot32i8(w_even, x_even) + kernels.dot32i8(w_odd, x_odd);
                             acc[b] += @as(f32, @floatFromInt(dot_i32)) * (sw * xg.scale) + bw * xg.sum;
                         }
                     }
@@ -1210,10 +1376,8 @@ pub const HiggsTtsV3 = struct {
             // 1. Input RMSNorm
             kernels.rmsNorm(s.hidden, s.norm_buf, layer.input_layernorm.ptr, cfg.rms_norm_eps);
 
-            // 2. Q, K, V projections
-            layer.q_proj.matVecParallel(self.pool, s.norm_buf, s.q_buf);
-            layer.k_proj.matVecParallel(self.pool, s.norm_buf, s.k_buf);
-            layer.v_proj.matVecParallel(self.pool, s.norm_buf, s.v_buf);
+            // 2. Q, K, V projections (fused single dispatch + single x quantization)
+            MlxAffineLinear.matVec3Parallel(self.pool, &layer.q_proj, &layer.k_proj, &layer.v_proj, s.norm_buf, s.q_buf, s.k_buf, s.v_buf);
 
             // 3. Per-head Q/K RMSNorm + NEOX RoPE
             for (0..n_heads) |h| {
@@ -1288,8 +1452,7 @@ pub const HiggsTtsV3 = struct {
 
             // 6. Post-attention RMSNorm + SwiGLU MLP + residual
             kernels.rmsNorm(s.hidden, s.norm_buf, layer.post_attention_layernorm.ptr, cfg.rms_norm_eps);
-            layer.gate_proj.matVecParallel(self.pool, s.norm_buf, s.gate_buf);
-            layer.up_proj.matVecParallel(self.pool, s.norm_buf, s.up_buf);
+            MlxAffineLinear.matVec2Parallel(self.pool, &layer.gate_proj, &layer.up_proj, s.norm_buf, s.gate_buf, s.up_buf);
 
             kernels.siluInPlace(s.gate_buf);
             mulInPlace(s.gate_buf, s.up_buf);
