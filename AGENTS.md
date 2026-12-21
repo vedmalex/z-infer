@@ -48,6 +48,7 @@
 | **Планировщик / Архитектор** | `workflow-author`, `adversarial-critic-util` | Разработка | `vedmalex` / `gemini-4-neon` | `docs/WAVE<N>_PLAN.md`, декомпозиция, зависимости, критерии приёмки. |
 | **Исследователь** | `research` | Разработка | `vedmalex` / `gemini-4-neon` | Read-only контекст и **Context Pack** с якорями `file:line-range`. |
 | **Реализатор (Tracks)** | по области | Разработка | `vedmalex` / `gemini-4-neon` | Треки `W<N>-A/B` по RED → GREEN + parity/DST в рамках локов. |
+| **Оптимизатор (Perf Audit)** | `performance-optimization-util` (`ZIG_CHECKLIST.md`) | Оптимизация | `vedmalex` / `gemini-4-neon` (`thought_level: high`) | Профилирование и аудит горячих путей (SIMD `@Vector`, аллокации, кэш-локальность, отсутствие регрессий) после parity-тестов. |
 | **DA/LV (Critic & Verifier)** | `adversarial-critic-util`, `adversarial-verify-util`, `logic-verification` | Независимый инстанс | `pi` / `openrouter/~deepseek/deepseek-flash-latest` (`thinking: high`) | Независимый аудит планов (`Critic R1`) и кода против `HEAD` (`DA_VERIFY`), контрпримеры, инварианты, «зубастость» тестов (`PASS`/`CONCERNS`/`FAIL`). |
 
 ## 4. Инженерные принципы, Zig 0.17.1 и Quality Gates
@@ -59,7 +60,7 @@
   - Для опций сборки всегда `const build_options = @import("build_options");` (никогда `@hasDecl(root, "build_options")`).
   - Не использовать анонимный `const S = struct { var cache ... }` внутри `comptime`-функций, если `S` не ссылается на `comptime`-параметр.
   - `allocator.allocSentinel(u8, len, 0)` вместо `dupeZ`; `@splat(...)` для инициализации массивов; `std.Io.Dir.cwd().openFile` + `std.posix.mmap` для zero-copy чтения весов и индексов.
-- **Parity-first и оптимизации:** строго по `skills/performance-optimization-util/SKILL.md` + `ZIG_CHECKLIST.md` — сначала parity-тест против референсной модели (`cos >= 0.999`), затем профилирование, затем оптимизация.
+- **Parity-first и оптимизации:** строго по `skills/performance-optimization-util/SKILL.md` + `ZIG_CHECKLIST.md` — сначала parity-тест против референсной модели (`cos >= 0.999`), затем обязательная проверка/профилирование на `vedmalex / gemini-4-neon (thought_level: high)`, затем оптимизация.
 - **Ресурсы (Rule 7):** все временные каталоги сборок/бенчмарков — только в `$TMPDIR/z_infer_target/<track>` с очисткой; **не запускать** `zig build test` и `zig build release` одновременно (беречь swap на macOS).
 - **Quality Gates:**
   - `zig build test` (поддерживает `-Dtest-filter=<substr>`) — 0 fail.
