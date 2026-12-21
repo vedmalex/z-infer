@@ -4,10 +4,10 @@
 workflow_state:
   workflow: wave-coding
   wave: W2
-  phase: IMPLEMENTATION
+  phase: CLOSED
   plan_gate: APPROVED
   critic_r1: ADDRESSED (FAIL -> Rev 2 fixes H1-H7, M1-M8, L1-L5)
-  da_verify: PENDING
+  da_verify: CLOSED_R2 (c22cf98 — all R1 items M1-M4/L1-L2 verified resolved, 0 regressions)
   dev_model: vedmalex/gemini-4-neon
   critic_model: pi/openrouter/~deepseek/deepseek-flash-latest (thinking=high)
 ```

@@ -23,11 +23,10 @@
 - [x] Тесты и сборка (`zig build test`, `zig build release`, `ReleaseFast`)
 
 ## Wave 2 (P1) — Model Manager + Audio + VAD + Diarization
-- [ ] `src/core/model_manager.zig` — реестр моделей, `load` / `unload` / `mmap`, LRU/TTL-выгрузка и контроль бюджета памяти
-- [ ] `src/core/audio.zig` — WAV/PCM декодер + STFT + Mel filterbank
-- [ ] `src/models/silero_vad.zig` — Silero VAD (pure-Zig, parity-тест)
-- [ ] `src/models/nemotron_diarization.zig` — Nemotron-3-Diarization Q8_0 GGUF (parity-тест)
-- [ ] CLI: `z-infer vad`, `z-infer diarize`
+- [x] `src/core/model_manager.zig` + `src/dst/model_manager_sim.zig` — реестр моделей, `load` / `unload` / `mmap`, LRU/TTL-выгрузка, single-flight и DST
+- [x] `src/core/audio.zig` — WAV/PCM декодер + ресемплер 16 kHz + RFFT-512/400 + NeMo 128-mel / Whisper Mel filterbank
+- [x] `src/models/silero_vad.zig` + CLI `z-infer vad` — Silero VAD v6.2.0 (pure-Zig legacy GGML, тест на реальных весах)
+- [ ] **Wave 2b:** `src/models/nemotron_diarization.zig` + CLI `z-infer diarize` — Nemotron-3-Diarization Q8_0 GGUF (parity-тест)
 
 ## Wave 3 (P1) — Q5_0 + Whisper
 - [ ] `Q5_0` SIMD-ядро в `src/core/kernels.zig`
