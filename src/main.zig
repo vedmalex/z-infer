@@ -7,6 +7,7 @@ const usage =
     \\Usage:
     \\  z-infer embed  --model <gguf> --text <text> [--dims <256|768>] [--threads <n>]
     \\  z-infer search --model <gguf> --index <npy> --query <text> [--ids <jsonl>] [--top-k <n>] [--threads <n>]
+    \\  z-infer vad    --model <ggml.bin> --audio <wav> [--threshold <f>] [--min-speech-ms <n>] [--min-silence-ms <n>]
     \\  z-infer --help
     \\
 ;
@@ -35,6 +36,8 @@ pub fn main(init: std.process.Init) !void {
         try cmdEmbed(gpa, io, args[2..], stdout, stderr);
     } else if (std.mem.eql(u8, cmd, "search")) {
         try cmdSearch(gpa, io, args[2..], stdout, stderr);
+    } else if (std.mem.eql(u8, cmd, "vad")) {
+        try cmdVad(gpa, io, args[2..], stdout, stderr);
     } else {
         try stderr.print("Unknown command: {s}\n\n{s}", .{ cmd, usage });
         try stderr.flush();
@@ -166,6 +169,72 @@ fn cmdSearch(
         for (hits) |h| {
             try stdout.print("{d}\t{d:.6}\n", .{ h.row, h.score });
         }
+    }
+    try stdout.flush();
+}
+
+fn cmdVad(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    args: []const []const u8,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+) !void {
+    var model_path: ?[]const u8 = null;
+    var audio_path: ?[]const u8 = null;
+    var opts: z_infer.silero_vad.VadOptions = .{};
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--model") and i + 1 < args.len) {
+            i += 1;
+            model_path = args[i];
+        } else if (std.mem.eql(u8, args[i], "--audio") and i + 1 < args.len) {
+            i += 1;
+            audio_path = args[i];
+        } else if (std.mem.eql(u8, args[i], "--threshold") and i + 1 < args.len) {
+            i += 1;
+            opts.threshold = try std.fmt.parseFloat(f32, args[i]);
+            opts.neg_threshold = @max(0.05, opts.threshold - 0.15);
+        } else if (std.mem.eql(u8, args[i], "--min-speech-ms") and i + 1 < args.len) {
+            i += 1;
+            opts.min_speech_ms = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--min-silence-ms") and i + 1 < args.len) {
+            i += 1;
+            opts.min_silence_ms = try std.fmt.parseInt(u32, args[i], 10);
+        } else {
+            try stderr.print("Unknown or incomplete flag: {s}\n", .{args[i]});
+            try stderr.flush();
+            std.process.exit(2);
+        }
+    }
+
+    if (model_path == null or audio_path == null) {
+        try stderr.writeAll("vad requires --model <ggml.bin> and --audio <wav>\n");
+        try stderr.flush();
+        std.process.exit(2);
+    }
+
+    var wav = try z_infer.audio.readWavFile(allocator, io, audio_path.?);
+    defer wav.deinit(allocator);
+
+    const pcm_16k = if (wav.sample_rate == 16000)
+        wav.samples
+    else
+        try z_infer.audio.resampleTo16k(allocator, wav.samples, wav.sample_rate);
+    defer if (wav.sample_rate != 16000) allocator.free(pcm_16k);
+
+    var vad = try z_infer.silero_vad.SileroVad.initFromGgml(allocator, io, model_path.?);
+    defer vad.deinit();
+
+    const segments = try vad.detectSegments(allocator, pcm_16k, opts);
+    defer allocator.free(segments);
+
+    for (segments) |seg| {
+        try stdout.print(
+            "{{\"start_ms\":{d},\"end_ms\":{d},\"start_sample\":{d},\"end_sample\":{d}}}\n",
+            .{ seg.start_ms, seg.end_ms, seg.start_sample, seg.end_sample },
+        );
     }
     try stdout.flush();
 }

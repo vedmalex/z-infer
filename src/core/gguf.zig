@@ -37,13 +37,16 @@ pub const TensorView = struct {
         return n;
     }
 
-    pub fn byteSize(self: TensorView) usize {
+    pub fn byteSize(self: TensorView) error{ UnsupportedDtype, InvalidTensorShape }!usize {
         const ne = self.numElements();
         return switch (self.dtype) {
             .f32 => ne * 4,
             .f16 => ne * 2,
-            .q8_0 => (ne / 32) * @sizeOf(BlockQ8_0),
-            else => 0,
+            .q8_0 => blk: {
+                if (ne % 32 != 0) return error.InvalidTensorShape;
+                break :blk (ne / 32) * @sizeOf(BlockQ8_0);
+            },
+            else => error.UnsupportedDtype,
         };
     }
 
@@ -300,7 +303,7 @@ pub const GgufFile = struct {
                 .dtype = rt.dtype,
                 .data = &.{},
             };
-            const nbytes = tv.byteSize();
+            const nbytes = try tv.byteSize();
             if (abs_off + nbytes > mapped.len) return error.TruncatedTensorData;
             tv.data = mapped[abs_off .. abs_off + nbytes];
 

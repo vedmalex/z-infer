@@ -7,10 +7,13 @@ pub const core = struct {
     pub const tokenizer = @import("core/tokenizer.zig");
     pub const kernels = @import("core/kernels.zig");
     pub const vector_index = @import("core/vector_index.zig");
+    pub const model_manager = @import("core/model_manager.zig");
+    pub const audio = @import("core/audio.zig");
 };
 
 pub const models = struct {
     pub const embeddinggemma = @import("models/embeddinggemma.zig");
+    pub const silero_vad = @import("models/silero_vad.zig");
 };
 
 // Convenience top-level re-exports
@@ -18,12 +21,18 @@ pub const gguf = core.gguf;
 pub const tokenizer = core.tokenizer;
 pub const kernels = core.kernels;
 pub const vector_index = core.vector_index;
+pub const model_manager = core.model_manager;
+pub const audio = core.audio;
 pub const embeddinggemma = models.embeddinggemma;
+pub const silero_vad = models.silero_vad;
 
 test {
     std.testing.refAllDecls(core.gguf);
     std.testing.refAllDecls(core.tokenizer);
     std.testing.refAllDecls(core.kernels);
     std.testing.refAllDecls(core.vector_index);
+    std.testing.refAllDecls(core.model_manager);
+    std.testing.refAllDecls(core.audio);
     std.testing.refAllDecls(models.embeddinggemma);
+    std.testing.refAllDecls(models.silero_vad);
 }

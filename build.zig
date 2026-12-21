@@ -47,9 +47,38 @@ pub fn build(b: *std.Build) void {
     });
     const run_exe_tests = b.addRunArtifact(exe_tests);
 
+    // DST module & smoke test
+    const model_manager_mod = b.createModule(.{
+        .root_source_file = b.path("src/core/model_manager.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const dst_mod = b.createModule(.{
+        .root_source_file = b.path("src/dst/model_manager_sim.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "model_manager", .module = model_manager_mod },
+        },
+    });
+    const dst_tests = b.addTest(.{
+        .root_module = dst_mod,
+        .filters = if (test_filter) |f| &.{f} else &.{},
+    });
+    const run_dst_tests = b.addRunArtifact(dst_tests);
+
+    const dst_exe = b.addExecutable(.{
+        .name = "z-infer-dst",
+        .root_module = dst_mod,
+    });
+    const run_dst = b.addRunArtifact(dst_exe);
+    const dst_step = b.step("dst", "Run multi-seed DST simulation suite");
+    dst_step.dependOn(&run_dst.step);
+
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_lib_tests.step);
     test_step.dependOn(&run_exe_tests.step);
+    test_step.dependOn(&run_dst_tests.step);
 
     // Release build: fixed ReleaseSafe + strip + check for build-machine path leaks
     const release_mod = b.createModule(.{
