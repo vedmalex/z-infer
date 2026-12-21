@@ -894,10 +894,10 @@ pub fn layerNorm(out: []f32, x: []const f32, gamma: []const f32, beta: []const f
 }
 
 /// Exact erf-based GELU in-place: 0.5 * x * (1 + erf(x / sqrt(2)))
-/// Uses Abramowitz & Stegun 7.1.26 rational approximation in @Vector(8, f32)
-/// (max abs error < 1.5e-7 over all f32, matching PyTorch/MAX ops.gelu).
+/// Uses Abramowitz & Stegun 7.1.26 rational approximation + `fastExp4`
+/// (4-wide `@Vector(4, f32)` + scalar tail via `fastExp4`, 0 libm `expf` calls).
 pub fn geluExactInPlace(x: []f32) void {
-    const V8 = @Vector(8, f32);
+    const V4 = @Vector(4, f32);
     const inv_sqrt2: f32 = 0.7071067811865475;
     const p_s: f32 = 0.3275911;
     const a1_s: f32 = 0.254829592;
@@ -906,30 +906,30 @@ pub fn geluExactInPlace(x: []f32) void {
     const a4_s: f32 = -1.453152027;
     const a5_s: f32 = 1.061405429;
 
-    const inv_sqrt2_v: V8 = @splat(inv_sqrt2);
-    const p_v: V8 = @splat(p_s);
-    const a1_v: V8 = @splat(a1_s);
-    const a2_v: V8 = @splat(a2_s);
-    const a3_v: V8 = @splat(a3_s);
-    const a4_v: V8 = @splat(a4_s);
-    const a5_v: V8 = @splat(a5_s);
-    const one_v: V8 = @splat(1.0);
-    const half_v: V8 = @splat(0.5);
-    const zero_v: V8 = @splat(0.0);
+    const inv_sqrt2_v: V4 = @splat(inv_sqrt2);
+    const p_v: V4 = @splat(p_s);
+    const a1_v: V4 = @splat(a1_s);
+    const a2_v: V4 = @splat(a2_s);
+    const a3_v: V4 = @splat(a3_s);
+    const a4_v: V4 = @splat(a4_s);
+    const a5_v: V4 = @splat(a5_s);
+    const one_v: V4 = @splat(1.0);
+    const half_v: V4 = @splat(0.5);
+    const zero_v: V4 = @splat(0.0);
 
     var i: usize = 0;
-    while (i + 7 < x.len) : (i += 8) {
-        const v: V8 = x[i..][0..8].*;
+    while (i + 3 < x.len) : (i += 4) {
+        const v: V4 = x[i..][0..4].*;
         const z = @abs(v) * inv_sqrt2_v;
-        const t = one_v / @mulAdd(V8, p_v, z, one_v);
-        var poly = @mulAdd(V8, a5_v, t, a4_v);
-        poly = @mulAdd(V8, poly, t, a3_v);
-        poly = @mulAdd(V8, poly, t, a2_v);
-        poly = @mulAdd(V8, poly, t, a1_v);
+        const t = one_v / @mulAdd(V4, p_v, z, one_v);
+        var poly = @mulAdd(V4, a5_v, t, a4_v);
+        poly = @mulAdd(V4, poly, t, a3_v);
+        poly = @mulAdd(V4, poly, t, a2_v);
+        poly = @mulAdd(V4, poly, t, a1_v);
         poly *= t;
-        const erf_abs = one_v - poly * @exp(-(z * z));
+        const erf_abs = one_v - poly * fastExp4(-(z * z));
         const erf_val = @select(f32, v >= zero_v, erf_abs, -erf_abs);
-        x[i..][0..8].* = half_v * v * (one_v + erf_val);
+        x[i..][0..4].* = half_v * v * (one_v + erf_val);
     }
     while (i < x.len) : (i += 1) {
         const v = x[i];
@@ -940,18 +940,20 @@ pub fn geluExactInPlace(x: []f32) void {
         poly = @mulAdd(f32, poly, t, a2_s);
         poly = @mulAdd(f32, poly, t, a1_s);
         poly *= t;
-        const erf_abs = 1.0 - poly * @exp(-(z * z));
+        const e4: [4]f32 = fastExp4(.{ -(z * z), 0.0, 0.0, 0.0 });
+        const erf_abs = 1.0 - poly * e4[0];
         const erf_val = if (v >= 0.0) erf_abs else -erf_abs;
         x[i] = 0.5 * v * (1.0 + erf_val);
     }
 }
 
-/// Numerically stable in-place softmax using @Vector(8, f32) + scalar tail.
+/// Numerically stable in-place softmax using `fastExp4` (0 libm `expf` calls).
 pub fn softmaxInPlace(x: []f32) void {
     const n = x.len;
     if (n == 0) return;
 
     const V8 = @Vector(8, f32);
+    const V4 = @Vector(4, f32);
 
     // Pass 1: max reduction
     var max_v: V8 = @splat(-std.math.inf(f32));
@@ -965,19 +967,20 @@ pub fn softmaxInPlace(x: []f32) void {
         if (x[i] > max_val) max_val = x[i];
     }
 
-    // Pass 2: exp(x - max) and sum
-    const mv: V8 = @splat(max_val);
-    var sum_v: V8 = @splat(0.0);
+    // Pass 2: exp(x - max) and sum via fastExp4
+    const mv: V4 = @splat(max_val);
+    var sum_v: V4 = @splat(0.0);
     i = 0;
-    while (i + 7 < n) : (i += 8) {
-        const v: V8 = x[i..][0..8].*;
-        const e = @exp(v - mv);
-        x[i..][0..8].* = e;
+    while (i + 3 < n) : (i += 4) {
+        const v: V4 = x[i..][0..4].*;
+        const e = fastExp4(v - mv);
+        x[i..][0..4].* = e;
         sum_v += e;
     }
     var sum = @reduce(.Add, sum_v);
     while (i < n) : (i += 1) {
-        const e = @exp(x[i] - max_val);
+        const e4: [4]f32 = fastExp4(.{ x[i] - max_val, 0.0, 0.0, 0.0 });
+        const e = e4[0];
         x[i] = e;
         sum += e;
     }
@@ -995,17 +998,18 @@ pub fn softmaxInPlace(x: []f32) void {
     }
 }
 
-/// Vectorized in-place sigmoid: x[i] = 1 / (1 + exp(-x[i]))
+/// Vectorized in-place sigmoid: x[i] = 1 / (1 + exp(-x[i])) using `fastExp4` (0 libm `expf` calls).
 pub fn sigmoidInPlace(x: []f32) void {
-    const V8 = @Vector(8, f32);
-    const one_v: V8 = @splat(1.0);
+    const V4 = @Vector(4, f32);
+    const one_v: V4 = @splat(1.0);
     var i: usize = 0;
-    while (i + 7 < x.len) : (i += 8) {
-        const v: V8 = x[i..][0..8].*;
-        x[i..][0..8].* = one_v / (one_v + @exp(-v));
+    while (i + 3 < x.len) : (i += 4) {
+        const v: V4 = x[i..][0..4].*;
+        x[i..][0..4].* = one_v / (one_v + fastExp4(-v));
     }
     while (i < x.len) : (i += 1) {
-        x[i] = 1.0 / (1.0 + @exp(-x[i]));
+        const e4: [4]f32 = fastExp4(.{ -x[i], 0.0, 0.0, 0.0 });
+        x[i] = 1.0 / (1.0 + e4[0]);
     }
 }
 
@@ -1902,6 +1906,122 @@ pub fn conv2dF32(
     pad_w: usize,
     apply_gelu: bool,
 ) void {
+    conv2dF32Range(out, in, weight, bias, in_c, in_h, in_w, k_h, k_w, stride_h, stride_w, pad_h, pad_w, apply_gelu, 0, out_c);
+}
+
+/// Multi-threaded 2D convolution over `out_c` tiles (16 output channels per tile,
+/// dynamic atomic stealing across `pool`). Falls back to single-threaded `conv2dF32`
+/// when `pool == null`, `n_workers == 0`, or `out_c <= 16`.
+pub fn conv2dF32Parallel(
+    pool: ?*ThreadPool,
+    out: []f32,
+    in: []const f32,
+    weight: []const f32,
+    bias: ?[]const f32,
+    in_c: usize,
+    in_h: usize,
+    in_w: usize,
+    out_c: usize,
+    k_h: usize,
+    k_w: usize,
+    stride_h: usize,
+    stride_w: usize,
+    pad_h: usize,
+    pad_w: usize,
+    apply_gelu: bool,
+) void {
+    const tile: usize = 16;
+    if (pool) |p| {
+        if (p.n_workers > 0 and out_c > tile) {
+            const Ctx = struct {
+                out: []f32,
+                in: []const f32,
+                weight: []const f32,
+                bias: ?[]const f32,
+                in_c: usize,
+                in_h: usize,
+                in_w: usize,
+                out_c: usize,
+                k_h: usize,
+                k_w: usize,
+                stride_h: usize,
+                stride_w: usize,
+                pad_h: usize,
+                pad_w: usize,
+                apply_gelu: bool,
+                next_oc: std.atomic.Value(usize),
+            };
+            var ctx = Ctx{
+                .out = out,
+                .in = in,
+                .weight = weight,
+                .bias = bias,
+                .in_c = in_c,
+                .in_h = in_h,
+                .in_w = in_w,
+                .out_c = out_c,
+                .k_h = k_h,
+                .k_w = k_w,
+                .stride_h = stride_h,
+                .stride_w = stride_w,
+                .pad_h = pad_h,
+                .pad_w = pad_w,
+                .apply_gelu = apply_gelu,
+                .next_oc = std.atomic.Value(usize).init(0),
+            };
+            const worker = struct {
+                fn run(raw: *const anyopaque, _: usize, _: usize) void {
+                    const c: *Ctx = @ptrCast(@alignCast(@constCast(raw)));
+                    while (true) {
+                        const oc_start = c.next_oc.fetchAdd(tile, .monotonic);
+                        if (oc_start >= c.out_c) break;
+                        const oc_end = @min(oc_start + tile, c.out_c);
+                        conv2dF32Range(
+                            c.out,
+                            c.in,
+                            c.weight,
+                            c.bias,
+                            c.in_c,
+                            c.in_h,
+                            c.in_w,
+                            c.k_h,
+                            c.k_w,
+                            c.stride_h,
+                            c.stride_w,
+                            c.pad_h,
+                            c.pad_w,
+                            c.apply_gelu,
+                            oc_start,
+                            oc_end,
+                        );
+                    }
+                }
+            }.run;
+            p.dispatch(worker, &ctx);
+            return;
+        }
+    }
+    conv2dF32Range(out, in, weight, bias, in_c, in_h, in_w, k_h, k_w, stride_h, stride_w, pad_h, pad_w, apply_gelu, 0, out_c);
+}
+
+fn conv2dF32Range(
+    out: []f32,
+    in: []const f32,
+    weight: []const f32,
+    bias: ?[]const f32,
+    in_c: usize,
+    in_h: usize,
+    in_w: usize,
+    k_h: usize,
+    k_w: usize,
+    stride_h: usize,
+    stride_w: usize,
+    pad_h: usize,
+    pad_w: usize,
+    apply_gelu: bool,
+    oc_start: usize,
+    oc_end: usize,
+) void {
     std.debug.assert(stride_h > 0 and stride_w > 0);
     std.debug.assert(in_h + 2 * pad_h >= k_h);
     std.debug.assert(in_w + 2 * pad_w >= k_w);
@@ -1913,7 +2033,7 @@ pub fn conv2dF32(
     const V8 = @Vector(8, f32);
     const V4 = @Vector(4, f32);
 
-    for (0..out_c) |oc| {
+    for (oc_start..oc_end) |oc| {
         const out_plane = out[oc * out_plane_size .. (oc + 1) * out_plane_size];
         const b_val: f32 = if (bias) |b| b[oc] else 0.0;
         @memset(out_plane, b_val);

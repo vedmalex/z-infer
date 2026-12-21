@@ -462,19 +462,19 @@ pub const Qwen3AsrModel = struct {
         const w1 = (t0 + 1) / 2;
         const c1_out = try allocator.alloc(f32, ds_hidden * h1 * w1);
         defer allocator.free(c1_out);
-        kernels.conv2dF32(c1_out, mel_in, self.enc.conv1_w, self.enc.conv1_b, 1, n_mels, t0, ds_hidden, 3, 3, 2, 2, 1, 1, true);
+        kernels.conv2dF32Parallel(self.pool, c1_out, mel_in, self.enc.conv1_w, self.enc.conv1_b, 1, n_mels, t0, ds_hidden, 3, 3, 2, 2, 1, 1, true);
 
         const h2 = (h1 + 1) / 2;
         const w2 = (w1 + 1) / 2;
         const c2_out = try allocator.alloc(f32, ds_hidden * h2 * w2);
         defer allocator.free(c2_out);
-        kernels.conv2dF32(c2_out, c1_out, self.enc.conv2_w, self.enc.conv2_b, ds_hidden, h1, w1, ds_hidden, 3, 3, 2, 2, 1, 1, true);
+        kernels.conv2dF32Parallel(self.pool, c2_out, c1_out, self.enc.conv2_w, self.enc.conv2_b, ds_hidden, h1, w1, ds_hidden, 3, 3, 2, 2, 1, 1, true);
 
         const h3 = (h2 + 1) / 2;
         const w3 = (w2 + 1) / 2;
         const c3_out = try allocator.alloc(f32, ds_hidden * h3 * w3);
         defer allocator.free(c3_out);
-        kernels.conv2dF32(c3_out, c2_out, self.enc.conv3_w, self.enc.conv3_b, ds_hidden, h2, w2, ds_hidden, 3, 3, 2, 2, 1, 1, true);
+        kernels.conv2dF32Parallel(self.pool, c3_out, c2_out, self.enc.conv3_w, self.enc.conv3_b, ds_hidden, h2, w2, ds_hidden, 3, 3, 2, 2, 1, 1, true);
 
         const t_ds = w3;
         const flat_dim = ds_hidden * h3;

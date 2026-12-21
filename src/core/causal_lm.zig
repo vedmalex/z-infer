@@ -152,6 +152,7 @@ pub const CausalLmScratch = struct {
     last_norm: []f32, // [hidden_dim]
     logits: []f32, // [vocab_size]
     packed_act: []PackedAct4, // [((max_seq_len + 3) / 4) * (max_in_dim / 32)]
+    q8_act: []gguf.BlockQ8_0, // [max_in_dim / 32] for single-token Q8_0 matVec
 
     pub fn init(allocator: std.mem.Allocator, cfg: CausalLmConfig) !CausalLmScratch {
         const t_h = try std.math.mul(usize, cfg.max_seq_len, cfg.hidden_dim);
@@ -162,6 +163,7 @@ pub const CausalLmScratch = struct {
         const max_in_dim = @max(cfg.hidden_dim, @max(cfg.qDim(), cfg.intermediate_dim));
         const n_chunks = (cfg.max_seq_len + 3) / 4;
         const n_packed = try std.math.mul(usize, n_chunks, max_in_dim / 32);
+        const n_q8 = max_in_dim / 32;
 
         const x_buf = try allocator.alloc(f32, t_h);
         errdefer allocator.free(x_buf);
@@ -187,6 +189,8 @@ pub const CausalLmScratch = struct {
         errdefer allocator.free(logits);
         const packed_act: []PackedAct4 = if (n_packed > 0) try allocator.alloc(PackedAct4, n_packed) else &.{};
         errdefer if (packed_act.len > 0) allocator.free(packed_act);
+        const q8_act: []gguf.BlockQ8_0 = if (n_q8 > 0) try allocator.alloc(gguf.BlockQ8_0, n_q8) else &.{};
+        errdefer if (q8_act.len > 0) allocator.free(q8_act);
 
         return .{
             .x_buf = x_buf,
@@ -201,6 +205,7 @@ pub const CausalLmScratch = struct {
             .last_norm = last_norm,
             .logits = logits,
             .packed_act = packed_act,
+            .q8_act = q8_act,
         };
     }
 
@@ -217,6 +222,7 @@ pub const CausalLmScratch = struct {
         allocator.free(self.last_norm);
         allocator.free(self.logits);
         if (self.packed_act.len > 0) allocator.free(self.packed_act);
+        if (self.q8_act.len > 0) allocator.free(self.q8_act);
     }
 };
 
@@ -378,16 +384,25 @@ pub const CausalLm = struct {
             }
 
             // 2. Q / K / V projections
+            const qkv_q8 = maybeQuantizeQ8Row(
+                &self.scratch,
+                norm,
+                n_tokens,
+                hidden_dim,
+                layer.q_proj.data == .q8_0 or layer.k_proj.data == .q8_0 or layer.v_proj.data == .q8_0,
+            );
             const qkv_packed = maybePack(
                 &self.scratch,
                 norm,
                 n_tokens,
                 hidden_dim,
-                layer.q_proj.needsPacked() or layer.k_proj.needsPacked() or layer.v_proj.needsPacked(),
+                needsPackedForTokens(layer.q_proj, n_tokens) or
+                    needsPackedForTokens(layer.k_proj, n_tokens) or
+                    needsPackedForTokens(layer.v_proj, n_tokens),
             );
-            layer.q_proj.matMul(self.pool, q_buf, norm, qkv_packed, n_tokens, null);
-            layer.k_proj.matMul(self.pool, k_buf, norm, qkv_packed, n_tokens, null);
-            layer.v_proj.matMul(self.pool, v_buf, norm, qkv_packed, n_tokens, null);
+            matMulProj(self.pool, layer.q_proj, q_buf, norm, qkv_packed, qkv_q8, n_tokens);
+            matMulProj(self.pool, layer.k_proj, k_buf, norm, qkv_packed, qkv_q8, n_tokens);
+            matMulProj(self.pool, layer.v_proj, v_buf, norm, qkv_packed, qkv_q8, n_tokens);
 
             // 3. Optional per-head QK-RMSNorm + NEOX RoPE + write K/V into KvCache
             for (0..n_tokens) |t| {
@@ -421,8 +436,9 @@ pub const CausalLm = struct {
             self.causalGqaAttention(layer_idx, start_pos, n_tokens, q_buf, attn_out);
 
             // 5. Output projection + residual
-            const o_packed = maybePack(&self.scratch, attn_out, n_tokens, q_dim, layer.o_proj.needsPacked());
-            layer.o_proj.matMul(self.pool, proj_out, attn_out, o_packed, n_tokens, null);
+            const o_q8 = maybeQuantizeQ8Row(&self.scratch, attn_out, n_tokens, q_dim, layer.o_proj.data == .q8_0);
+            const o_packed = maybePack(&self.scratch, attn_out, n_tokens, q_dim, needsPackedForTokens(layer.o_proj, n_tokens));
+            matMulProj(self.pool, layer.o_proj, proj_out, attn_out, o_packed, o_q8, n_tokens);
             addInPlace(x, proj_out);
 
             // 6. Post-attention RMSNorm
@@ -436,20 +452,28 @@ pub const CausalLm = struct {
             }
 
             // 7. SwiGLU MLP: down(silu(gate(norm)) * up(norm)) + residual
+            const mlp_q8 = maybeQuantizeQ8Row(
+                &self.scratch,
+                norm,
+                n_tokens,
+                hidden_dim,
+                layer.gate_proj.data == .q8_0 or layer.up_proj.data == .q8_0,
+            );
             const mlp_packed = maybePack(
                 &self.scratch,
                 norm,
                 n_tokens,
                 hidden_dim,
-                layer.gate_proj.needsPacked() or layer.up_proj.needsPacked(),
+                needsPackedForTokens(layer.gate_proj, n_tokens) or needsPackedForTokens(layer.up_proj, n_tokens),
             );
-            layer.gate_proj.matMul(self.pool, gate_buf, norm, mlp_packed, n_tokens, null);
-            layer.up_proj.matMul(self.pool, up_buf, norm, mlp_packed, n_tokens, null);
+            matMulProj(self.pool, layer.gate_proj, gate_buf, norm, mlp_packed, mlp_q8, n_tokens);
+            matMulProj(self.pool, layer.up_proj, up_buf, norm, mlp_packed, mlp_q8, n_tokens);
             kernels.siluInPlace(gate_buf);
             mulInPlace(gate_buf, up_buf);
 
-            const down_packed = maybePack(&self.scratch, gate_buf, n_tokens, inter_dim, layer.down_proj.needsPacked());
-            layer.down_proj.matMul(self.pool, proj_out, gate_buf, down_packed, n_tokens, null);
+            const down_q8 = maybeQuantizeQ8Row(&self.scratch, gate_buf, n_tokens, inter_dim, layer.down_proj.data == .q8_0);
+            const down_packed = maybePack(&self.scratch, gate_buf, n_tokens, inter_dim, needsPackedForTokens(layer.down_proj, n_tokens));
+            matMulProj(self.pool, layer.down_proj, proj_out, gate_buf, down_packed, down_q8, n_tokens);
             addInPlace(x, proj_out);
         }
 
@@ -459,8 +483,9 @@ pub const CausalLm = struct {
         const last_x = x[(n_tokens - 1) * hidden_dim ..][0..hidden_dim];
         kernels.rmsNorm(last_x, self.scratch.last_norm, self.final_norm.ptr, self.cfg.rms_norm_eps);
 
-        const lm_packed = maybePack(&self.scratch, self.scratch.last_norm, 1, hidden_dim, self.lm_head.needsPacked());
-        self.lm_head.matMul(self.pool, self.scratch.logits, self.scratch.last_norm, lm_packed, 1, null);
+        const lm_q8 = maybeQuantizeQ8Row(&self.scratch, self.scratch.last_norm, 1, hidden_dim, self.lm_head.data == .q8_0);
+        const lm_packed = maybePack(&self.scratch, self.scratch.last_norm, 1, hidden_dim, needsPackedForTokens(self.lm_head, 1));
+        matMulProj(self.pool, self.lm_head, self.scratch.logits, self.scratch.last_norm, lm_packed, lm_q8, 1);
 
         return self.scratch.logits;
     }
@@ -628,6 +653,80 @@ pub fn argmax(logits: []const f32) u32 {
 inline fn fastExpScalar(x: f32) f32 {
     const v: [4]f32 = kernels.fastExp4(.{ x, 0.0, 0.0, 0.0 });
     return v[0];
+}
+
+fn needsPackedForTokens(w: WeightMatrix, n_tokens: usize) bool {
+    if (n_tokens == 1 and w.data == .q8_0) return false;
+    return w.needsPacked();
+}
+
+fn maybeQuantizeQ8Row(
+    scratch: *CausalLmScratch,
+    x: []const f32,
+    n_tokens: usize,
+    in_dim: usize,
+    needed: bool,
+) ?[]const gguf.BlockQ8_0 {
+    if (n_tokens != 1 or !needed or in_dim % 32 != 0 or scratch.q8_act.len == 0) return null;
+    const n_blocks = in_dim / 32;
+    kernels.quantizeRowQ8_0(x[0..in_dim], scratch.q8_act.ptr);
+    return scratch.q8_act[0..n_blocks];
+}
+
+fn matMulProj(
+    pool: ?*kernels.ThreadPool,
+    w: WeightMatrix,
+    out: []f32,
+    x: []const f32,
+    packed_act: ?[]const PackedAct4,
+    q8_act: ?[]const gguf.BlockQ8_0,
+    n_tokens: usize,
+) void {
+    if (n_tokens == 1) {
+        if (q8_act) |q8| {
+            if (w.data == .q8_0) {
+                const w_ptr = w.data.q8_0;
+                const n_blocks = w.in_dim / 32;
+                const tile: usize = 64;
+                if (pool) |p| {
+                    if (p.n_workers > 0 and w.out_dim > tile) {
+                        const Ctx = struct {
+                            w_ptr: [*]align(1) const gguf.BlockQ8_0,
+                            q8_ptr: [*]const gguf.BlockQ8_0,
+                            out_ptr: [*]f32,
+                            n_blocks: usize,
+                            out_dim: usize,
+                            next_row: std.atomic.Value(usize),
+                        };
+                        var ctx = Ctx{
+                            .w_ptr = w_ptr,
+                            .q8_ptr = q8.ptr,
+                            .out_ptr = out.ptr,
+                            .n_blocks = n_blocks,
+                            .out_dim = w.out_dim,
+                            .next_row = std.atomic.Value(usize).init(0),
+                        };
+                        const worker = struct {
+                            fn run(raw: *const anyopaque, _: usize, _: usize) void {
+                                const c: *Ctx = @ptrCast(@alignCast(@constCast(raw)));
+                                while (true) {
+                                    const r_start = c.next_row.fetchAdd(tile, .monotonic);
+                                    if (r_start >= c.out_dim) break;
+                                    const r_end = @min(r_start + tile, c.out_dim);
+                                    kernels.matVecQ8_0Range(c.w_ptr, c.q8_ptr, c.out_ptr, c.n_blocks, r_start, r_end);
+                                }
+                            }
+                        }.run;
+                        p.dispatch(worker, &ctx);
+                        return;
+                    }
+                }
+                kernels.matVecQ8_0Range(w_ptr, q8.ptr, out.ptr, n_blocks, 0, w.out_dim);
+                return;
+            }
+        }
+    }
+    w.matMul(pool, out, x, packed_act, n_tokens, null);
 }
 
 fn maybePack(

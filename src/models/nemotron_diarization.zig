@@ -502,12 +502,12 @@ const ScratchBuf = struct {
     q: []f32, // [n_heads * max_t * head_dim]
     k: []f32, // [n_heads * max_t * head_dim]
     v: []f32, // [n_heads * max_t * head_dim]
-    attn_scores: []f32, // [max_t]
     ctx: []f32, // [max_t * d_model]
     ff: []f32, // [max_t * d_ff]
     h192: []f32, // [max_t * head_hidden]
     up: []f32, // [max_t * upsample_factor * head_hidden]
     head_tmp: []f32, // [max_t * upsample_factor * head_hidden]
+    x_packed: []kernels.PackedAct4, // reusable packed Q8_0 activations for matMulPacked4Range
 
     fn init(allocator: std.mem.Allocator, cfg: Config, max_t: usize) !ScratchBuf {
         const d = cfg.d_model;
@@ -524,8 +524,6 @@ const ScratchBuf = struct {
         errdefer allocator.free(k);
         const v = try allocator.alloc(f32, max_t * d);
         errdefer allocator.free(v);
-        const attn_scores = try allocator.alloc(f32, max_t);
-        errdefer allocator.free(attn_scores);
         const ctx = try allocator.alloc(f32, max_t * d);
         errdefer allocator.free(ctx);
         const ff = try allocator.alloc(f32, max_t * cfg.d_ff);
@@ -537,6 +535,13 @@ const ScratchBuf = struct {
         const head_tmp = try allocator.alloc(f32, max_t * up_dim);
         errdefer allocator.free(head_tmp);
 
+        const max_in_blocks = @max(cfg.d_model, @max(cfg.d_ff, cfg.n_mels * cfg.subsampling_factor)) / 32;
+        const max_packed_coarse = ((max_t + 3) / 4) * max_in_blocks;
+        const max_packed_hires = ((max_t * cfg.upsample_factor + 3) / 4) * (cfg.head_hidden / 32);
+        const x_packed_len = @max(max_packed_coarse, max_packed_hires);
+        const x_packed = try allocator.alloc(kernels.PackedAct4, x_packed_len);
+        errdefer allocator.free(x_packed);
+
         return .{
             .max_t = max_t,
             .x = x,
@@ -545,12 +550,12 @@ const ScratchBuf = struct {
             .q = q,
             .k = k,
             .v = v,
-            .attn_scores = attn_scores,
             .ctx = ctx,
             .ff = ff,
             .h192 = h192,
             .up = up,
             .head_tmp = head_tmp,
+            .x_packed = x_packed,
         };
     }
 
@@ -561,12 +566,12 @@ const ScratchBuf = struct {
         allocator.free(self.q);
         allocator.free(self.k);
         allocator.free(self.v);
-        allocator.free(self.attn_scores);
         allocator.free(self.ctx);
         allocator.free(self.ff);
         allocator.free(self.h192);
         allocator.free(self.up);
         allocator.free(self.head_tmp);
+        allocator.free(self.x_packed);
     }
 };
 
@@ -625,6 +630,7 @@ fn matMulF32Range(
 
 fn linearForward(
     pool: ?*kernels.ThreadPool,
+    x_packed_buf: ?[]kernels.PackedAct4,
     w: WeightMatrix,
     bias: ?[]const f32,
     x: []const f32,
@@ -634,37 +640,80 @@ fn linearForward(
     switch (w) {
         .q8_0 => |q| {
             const n_blocks = q.cols / 32;
-            const Ctx = struct {
-                w_base: [*]align(1) const BlockQ8_0,
-                x_ptr: [*]const f32,
-                y_ptr: [*]f32,
-                n_tokens: usize,
-                n_blocks: usize,
-                rows: usize,
-            };
-            const ctx = Ctx{
-                .w_base = q.ptr,
-                .x_ptr = x.ptr,
-                .y_ptr = y.ptr,
-                .n_tokens = n_tokens,
-                .n_blocks = n_blocks,
-                .rows = q.rows,
-            };
-            const job = struct {
-                fn run(raw: *const anyopaque, wid: usize, nw: usize) void {
-                    const c: *const Ctx = @ptrCast(@alignCast(raw));
-                    const chunk = (c.rows + nw - 1) / nw;
-                    const r0 = @min(wid * chunk, c.rows);
-                    const r1 = @min(r0 + chunk, c.rows);
-                    if (r0 < r1) {
-                        kernels.matMulQ8_0F32Range(c.w_base, c.x_ptr, c.y_ptr, c.n_tokens, c.n_blocks, c.rows, r0, r1);
+            const n_chunks = (n_tokens + 3) / 4;
+            const needed_packed = n_chunks * n_blocks;
+            if (n_tokens >= 4 and x_packed_buf != null and x_packed_buf.?.len >= needed_packed) {
+                const x_packed = x_packed_buf.?[0..needed_packed];
+                kernels.quantizeMatrixPacked4(x.ptr, x_packed.ptr, n_tokens, q.cols);
+                var next_row = std.atomic.Value(usize).init(0);
+                const Ctx = struct {
+                    w_base: [*]align(1) const BlockQ8_0,
+                    x_packed: [*]const kernels.PackedAct4,
+                    y_ptr: [*]f32,
+                    n_tokens: usize,
+                    n_blocks: usize,
+                    rows: usize,
+                    next_row: *std.atomic.Value(usize),
+                };
+                const ctx = Ctx{
+                    .w_base = q.ptr,
+                    .x_packed = x_packed.ptr,
+                    .y_ptr = y.ptr,
+                    .n_tokens = n_tokens,
+                    .n_blocks = n_blocks,
+                    .rows = q.rows,
+                    .next_row = &next_row,
+                };
+                const job = struct {
+                    fn run(raw: *const anyopaque, _: usize, _: usize) void {
+                        const c: *const Ctx = @ptrCast(@alignCast(raw));
+                        const tile: usize = 16;
+                        while (true) {
+                            const r0 = c.next_row.fetchAdd(tile, .monotonic);
+                            if (r0 >= c.rows) break;
+                            const r1 = @min(r0 + tile, c.rows);
+                            kernels.matMulPacked4Range(c.w_base, c.x_packed, c.y_ptr, c.n_tokens, c.n_blocks, c.rows, r0, r1);
+                        }
                     }
+                }.run;
+                if (pool) |p| {
+                    p.dispatch(job, &ctx);
+                } else {
+                    kernels.matMulPacked4Range(q.ptr, x_packed.ptr, y.ptr, n_tokens, n_blocks, q.rows, 0, q.rows);
                 }
-            }.run;
-            if (pool) |p| {
-                p.dispatch(job, &ctx);
             } else {
-                kernels.matMulQ8_0F32Range(q.ptr, x.ptr, y.ptr, n_tokens, n_blocks, q.rows, 0, q.rows);
+                const Ctx = struct {
+                    w_base: [*]align(1) const BlockQ8_0,
+                    x_ptr: [*]const f32,
+                    y_ptr: [*]f32,
+                    n_tokens: usize,
+                    n_blocks: usize,
+                    rows: usize,
+                };
+                const ctx = Ctx{
+                    .w_base = q.ptr,
+                    .x_ptr = x.ptr,
+                    .y_ptr = y.ptr,
+                    .n_tokens = n_tokens,
+                    .n_blocks = n_blocks,
+                    .rows = q.rows,
+                };
+                const job = struct {
+                    fn run(raw: *const anyopaque, wid: usize, nw: usize) void {
+                        const c: *const Ctx = @ptrCast(@alignCast(raw));
+                        const chunk = (c.rows + nw - 1) / nw;
+                        const r0 = @min(wid * chunk, c.rows);
+                        const r1 = @min(r0 + chunk, c.rows);
+                        if (r0 < r1) {
+                            kernels.matMulQ8_0F32Range(c.w_base, c.x_ptr, c.y_ptr, c.n_tokens, c.n_blocks, c.rows, r0, r1);
+                        }
+                    }
+                }.run;
+                if (pool) |p| {
+                    p.dispatch(job, &ctx);
+                } else {
+                    kernels.matMulQ8_0F32Range(q.ptr, x.ptr, y.ptr, n_tokens, n_blocks, q.rows, 0, q.rows);
+                }
             }
             if (bias) |b| {
                 for (0..n_tokens) |t| {
@@ -1025,8 +1074,18 @@ pub const NemotronDiarizer = struct {
         errdefer encoder_proj.deinit(allocator);
 
         const up_out = cfg.upsample_factor * cfg.head_hidden;
-        const subpixel_w = try loadF32TensorAny(allocator, g, &.{ "diar.upsample.conv.weight", "subpixel_upsample.weight" }, up_out * cfg.head_hidden * 3);
+        const subpixel_w_raw = try loadF32TensorAny(allocator, g, &.{ "diar.upsample.conv.weight", "subpixel_upsample.weight" }, up_out * cfg.head_hidden * 3);
+        defer allocator.free(subpixel_w_raw);
+        // Repack [out_ch, in_ch, 3] -> [out_ch, 3, in_ch] so inner dot product over in_ch is contiguous for SIMD
+        const subpixel_w = try allocator.alloc(f32, up_out * 3 * cfg.head_hidden);
         errdefer allocator.free(subpixel_w);
+        for (0..up_out) |co| {
+            for (0..cfg.head_hidden) |ci| {
+                inline for (0..3) |ki| {
+                    subpixel_w[(co * 3 + ki) * cfg.head_hidden + ci] = subpixel_w_raw[(co * cfg.head_hidden + ci) * 3 + ki];
+                }
+            }
+        }
         const subpixel_b = try loadF32TensorAny(allocator, g, &.{ "diar.upsample.conv.bias", "subpixel_upsample.bias" }, up_out);
         errdefer allocator.free(subpixel_b);
 
@@ -1168,9 +1227,9 @@ pub const NemotronDiarizer = struct {
         const q_buf = self.scratch.q[0 .. t_len * d];
         const k_buf = self.scratch.k[0 .. t_len * d];
         const v_buf = self.scratch.v[0 .. t_len * d];
-        const scores = self.scratch.attn_scores[0..t_len];
         const ctx = self.scratch.ctx[0 .. t_len * d];
         const ff = self.scratch.ff[0 .. t_len * cfg.d_ff];
+        const x_packed = self.scratch.x_packed;
 
         @memcpy(x, embs[0 .. t_len * d]);
 
@@ -1184,7 +1243,7 @@ pub const NemotronDiarizer = struct {
             }
 
             // 2. QKV projection (no bias)
-            linearForward(self.pool, layer.w_qkv, null, h, qkv, t_len);
+            linearForward(self.pool, x_packed, layer.w_qkv, null, h, qkv, t_len);
 
             // Split & transpose to [n_heads, t_len, head_dim] + apply NEOX RoPE
             for (0..t_len) |t| {
@@ -1204,48 +1263,182 @@ pub const NemotronDiarizer = struct {
                 }
             }
 
-            // 3. Multi-head self-attention
-            @memset(ctx, 0.0);
-            for (0..n_heads) |hi| {
-                const head_base = hi * t_len * hd;
-                for (0..t_len) |tq| {
-                    const q_vec = q_buf[head_base + tq * hd ..][0..hd];
-                    for (0..t_len) |tk| {
-                        const k_vec = k_buf[head_base + tk * hd ..][0..hd];
-                        scores[tk] = dotF32Simd(q_vec.ptr, k_vec.ptr, hd) * scale;
-                    }
-                    kernels.softmaxInPlace(scores);
-
-                    const ctx_dst = ctx[tq * d + hi * hd ..][0..hd];
-                    for (0..t_len) |tk| {
-                        const w_attn = scores[tk];
-                        const v_vec = v_buf[head_base + tk * hd ..][0..hd];
-                        var j: usize = 0;
+            // 3. Parallel multi-head self-attention with stack-local online softmax (`fastExp4`)
+            {
+                var next_task = std.atomic.Value(usize).init(0);
+                const total_tasks = n_heads * t_len;
+                const AttnCtx = struct {
+                    q_ptr: [*]const f32,
+                    k_ptr: [*]const f32,
+                    v_ptr: [*]const f32,
+                    ctx_ptr: [*]f32,
+                    t_len: usize,
+                    d: usize,
+                    hd: usize,
+                    scale: f32,
+                    total_tasks: usize,
+                    next_task: *std.atomic.Value(usize),
+                };
+                const attn_ctx = AttnCtx{
+                    .q_ptr = q_buf.ptr,
+                    .k_ptr = k_buf.ptr,
+                    .v_ptr = v_buf.ptr,
+                    .ctx_ptr = ctx.ptr,
+                    .t_len = t_len,
+                    .d = d,
+                    .hd = hd,
+                    .scale = scale,
+                    .total_tasks = total_tasks,
+                    .next_task = &next_task,
+                };
+                const attn_job = struct {
+                    fn run(raw: *const anyopaque, _: usize, _: usize) void {
+                        const c: *const AttnCtx = @ptrCast(@alignCast(raw));
+                        const V4 = @Vector(4, f32);
                         const V8 = @Vector(8, f32);
-                        const wv: V8 = @splat(w_attn);
-                        while (j + 8 <= hd) : (j += 8) {
-                            const cv: V8 = ctx_dst[j..][0..8].*;
-                            const vv: V8 = v_vec[j..][0..8].*;
-                            ctx_dst[j..][0..8].* = @mulAdd(V8, wv, vv, cv);
-                        }
-                        while (j < hd) : (j += 1) {
-                            ctx_dst[j] = @mulAdd(f32, w_attn, v_vec[j], ctx_dst[j]);
+                        const tile: usize = 8;
+                        var stack_acc: [256]f32 = undefined;
+
+                        while (true) {
+                            const task0 = c.next_task.fetchAdd(tile, .monotonic);
+                            if (task0 >= c.total_tasks) break;
+                            const task1 = @min(task0 + tile, c.total_tasks);
+                            var task = task0;
+                            while (task < task1) : (task += 1) {
+                                const hi = task / c.t_len;
+                                const tq = task % c.t_len;
+                                const head_base = hi * c.t_len * c.hd;
+                                const q_vec = c.q_ptr + head_base + tq * c.hd;
+                                const k_head = c.k_ptr + head_base;
+                                const v_head = c.v_ptr + head_base;
+                                const ctx_dst = c.ctx_ptr + tq * c.d + hi * c.hd;
+
+                                const use_stack = c.hd <= stack_acc.len;
+                                const acc: [*]f32 = if (use_stack) &stack_acc else ctx_dst;
+                                @memset(acc[0..c.hd], 0.0);
+
+                                var m: f32 = -std.math.inf(f32);
+                                var l: f32 = 0.0;
+                                var tk: usize = 0;
+
+                                while (tk + 4 <= c.t_len) : (tk += 4) {
+                                    const s0 = dotF32Simd(q_vec, k_head + tk * c.hd, c.hd) * c.scale;
+                                    const s1 = dotF32Simd(q_vec, k_head + (tk + 1) * c.hd, c.hd) * c.scale;
+                                    const s2 = dotF32Simd(q_vec, k_head + (tk + 2) * c.hd, c.hd) * c.scale;
+                                    const s3 = dotF32Simd(q_vec, k_head + (tk + 3) * c.hd, c.hd) * c.scale;
+                                    const sv: V4 = .{ s0, s1, s2, s3 };
+                                    const block_max = @reduce(.Max, sv);
+                                    const m_new = @max(m, block_max);
+                                    if (m_new > m) {
+                                        if (l > 0.0) {
+                                            const corr_arr: [4]f32 = kernels.fastExp4(@splat(m - m_new));
+                                            const corr = corr_arr[0];
+                                            l *= corr;
+                                            const cv: V8 = @splat(corr);
+                                            var j: usize = 0;
+                                            while (j + 8 <= c.hd) : (j += 8) {
+                                                const av: V8 = acc[j..][0..8].*;
+                                                acc[j..][0..8].* = av * cv;
+                                            }
+                                            while (j < c.hd) : (j += 1) acc[j] *= corr;
+                                        }
+                                        m = m_new;
+                                    }
+                                    const ev: [4]f32 = kernels.fastExp4(sv - @as(V4, @splat(m)));
+                                    l += (ev[0] + ev[1]) + (ev[2] + ev[3]);
+
+                                    const v0 = v_head + tk * c.hd;
+                                    const v1 = v_head + (tk + 1) * c.hd;
+                                    const v2 = v_head + (tk + 2) * c.hd;
+                                    const v3 = v_head + (tk + 3) * c.hd;
+                                    const w0: V8 = @splat(ev[0]);
+                                    const w1: V8 = @splat(ev[1]);
+                                    const w2: V8 = @splat(ev[2]);
+                                    const w3: V8 = @splat(ev[3]);
+                                    var j: usize = 0;
+                                    while (j + 8 <= c.hd) : (j += 8) {
+                                        var av: V8 = acc[j..][0..8].*;
+                                        av = @mulAdd(V8, w0, v0[j..][0..8].*, av);
+                                        av = @mulAdd(V8, w1, v1[j..][0..8].*, av);
+                                        av = @mulAdd(V8, w2, v2[j..][0..8].*, av);
+                                        av = @mulAdd(V8, w3, v3[j..][0..8].*, av);
+                                        acc[j..][0..8].* = av;
+                                    }
+                                    while (j < c.hd) : (j += 1) {
+                                        var a = acc[j];
+                                        a = @mulAdd(f32, ev[0], v0[j], a);
+                                        a = @mulAdd(f32, ev[1], v1[j], a);
+                                        a = @mulAdd(f32, ev[2], v2[j], a);
+                                        a = @mulAdd(f32, ev[3], v3[j], a);
+                                        acc[j] = a;
+                                    }
+                                }
+
+                                while (tk < c.t_len) : (tk += 1) {
+                                    const s = dotF32Simd(q_vec, k_head + tk * c.hd, c.hd) * c.scale;
+                                    const m_new = @max(m, s);
+                                    if (m_new > m) {
+                                        if (l > 0.0) {
+                                            const corr_arr: [4]f32 = kernels.fastExp4(@splat(m - m_new));
+                                            const corr = corr_arr[0];
+                                            l *= corr;
+                                            const cv: V8 = @splat(corr);
+                                            var j: usize = 0;
+                                            while (j + 8 <= c.hd) : (j += 8) {
+                                                const av: V8 = acc[j..][0..8].*;
+                                                acc[j..][0..8].* = av * cv;
+                                            }
+                                            while (j < c.hd) : (j += 1) acc[j] *= corr;
+                                        }
+                                        m = m_new;
+                                    }
+                                    const w_arr: [4]f32 = kernels.fastExp4(@splat(s - m));
+                                    const w_attn = w_arr[0];
+                                    l += w_attn;
+                                    const v_vec = v_head + tk * c.hd;
+                                    const wv: V8 = @splat(w_attn);
+                                    var j: usize = 0;
+                                    while (j + 8 <= c.hd) : (j += 8) {
+                                        const av: V8 = acc[j..][0..8].*;
+                                        acc[j..][0..8].* = @mulAdd(V8, wv, v_vec[j..][0..8].*, av);
+                                    }
+                                    while (j < c.hd) : (j += 1) {
+                                        acc[j] = @mulAdd(f32, w_attn, v_vec[j], acc[j]);
+                                    }
+                                }
+
+                                const inv_l: f32 = if (l > 0.0) 1.0 / l else 0.0;
+                                const inv_lv: V8 = @splat(inv_l);
+                                var j: usize = 0;
+                                while (j + 8 <= c.hd) : (j += 8) {
+                                    const av: V8 = acc[j..][0..8].*;
+                                    ctx_dst[j..][0..8].* = av * inv_lv;
+                                }
+                                while (j < c.hd) : (j += 1) {
+                                    ctx_dst[j] = acc[j] * inv_l;
+                                }
+                            }
                         }
                     }
+                }.run;
+                if (self.pool) |p| {
+                    p.dispatch(attn_job, &attn_ctx);
+                } else {
+                    attn_job(&attn_ctx, 0, 1);
                 }
             }
 
             // 4. Out projection + residual
-            linearForward(self.pool, layer.out_proj.weight, layer.out_proj.bias, ctx, h, t_len);
+            linearForward(self.pool, x_packed, layer.out_proj.weight, layer.out_proj.bias, ctx, h, t_len);
             kernels.addBiasInPlace(x, h);
 
             // 5. FFN: LayerNorm -> Linear(d_ff) -> GELU -> Linear(d_model) + residual
             for (0..t_len) |t| {
                 kernels.layerNorm(h[t * d ..][0..d], x[t * d ..][0..d], layer.norm2_w, layer.norm2_b, eps);
             }
-            linearForward(self.pool, layer.ffn_0.weight, layer.ffn_0.bias, h, ff, t_len);
+            linearForward(self.pool, x_packed, layer.ffn_0.weight, layer.ffn_0.bias, h, ff, t_len);
             kernels.geluExactInPlace(ff);
-            linearForward(self.pool, layer.ffn_3.weight, layer.ffn_3.bias, ff, h, t_len);
+            linearForward(self.pool, x_packed, layer.ffn_3.weight, layer.ffn_3.bias, ff, h, t_len);
             kernels.addBiasInPlace(x, h);
         }
 
@@ -1257,27 +1450,67 @@ pub const NemotronDiarizer = struct {
         // encoder_proj: [t_len, d_model] -> [t_len, head_hidden]
         const hh = cfg.head_hidden;
         const h192 = self.scratch.h192[0 .. t_len * hh];
-        linearForward(self.pool, self.encoder_proj.weight, self.encoder_proj.bias, h, h192, t_len);
+        linearForward(self.pool, x_packed, self.encoder_proj.weight, self.encoder_proj.bias, h, h192, t_len);
 
-        // subpixel_upsample Conv1d(in=hh, out=upsample_factor*hh, k=3, pad=1)
+        // Parallel subpixel_upsample Conv1d(in=hh, out=upsample_factor*hh, k=3, pad=1)
+        // Weights are repacked to [out_ch, 3, in_ch] so dotF32Simd (@Vector(8, f32) x 4 accs) is contiguous!
         const up_out = cfg.upsample_factor * hh;
         const up = self.scratch.up[0 .. t_len * up_out];
-        for (0..t_len) |t| {
-            const out_row = up[t * up_out ..][0..up_out];
-            for (0..up_out) |co| {
-                var acc: f32 = self.subpixel_b[co];
-                const w_co = self.subpixel_w[co * hh * 3 ..];
-                inline for (0..3) |ki| {
-                    const ti_signed: isize = @as(isize, @intCast(t)) + @as(isize, @intCast(ki)) - 1;
-                    if (ti_signed >= 0 and ti_signed < @as(isize, @intCast(t_len))) {
-                        const ti: usize = @intCast(ti_signed);
-                        const in_row = h192[ti * hh ..][0..hh];
-                        for (0..hh) |ci| {
-                            acc = @mulAdd(f32, in_row[ci], w_co[ci * 3 + ki], acc);
+        {
+            var next_co = std.atomic.Value(usize).init(0);
+            const ConvCtx = struct {
+                in_ptr: [*]const f32,
+                w_ptr: [*]const f32,
+                b_ptr: [*]const f32,
+                out_ptr: [*]f32,
+                t_len: usize,
+                hh: usize,
+                up_out: usize,
+                next_co: *std.atomic.Value(usize),
+            };
+            const conv_ctx = ConvCtx{
+                .in_ptr = h192.ptr,
+                .w_ptr = self.subpixel_w.ptr,
+                .b_ptr = self.subpixel_b.ptr,
+                .out_ptr = up.ptr,
+                .t_len = t_len,
+                .hh = hh,
+                .up_out = up_out,
+                .next_co = &next_co,
+            };
+            const conv_job = struct {
+                fn run(raw: *const anyopaque, _: usize, _: usize) void {
+                    const c: *const ConvCtx = @ptrCast(@alignCast(raw));
+                    const tile: usize = 16;
+                    while (true) {
+                        const c0 = c.next_co.fetchAdd(tile, .monotonic);
+                        if (c0 >= c.up_out) break;
+                        const c1 = @min(c0 + tile, c.up_out);
+                        var co = c0;
+                        while (co < c1) : (co += 1) {
+                            const bias_co = c.b_ptr[co];
+                            const w_k0 = c.w_ptr + (co * 3 + 0) * c.hh;
+                            const w_k1 = c.w_ptr + (co * 3 + 1) * c.hh;
+                            const w_k2 = c.w_ptr + (co * 3 + 2) * c.hh;
+                            for (0..c.t_len) |t| {
+                                var acc: f32 = bias_co;
+                                if (t > 0) {
+                                    acc += dotF32Simd(w_k0, c.in_ptr + (t - 1) * c.hh, c.hh);
+                                }
+                                acc += dotF32Simd(w_k1, c.in_ptr + t * c.hh, c.hh);
+                                if (t + 1 < c.t_len) {
+                                    acc += dotF32Simd(w_k2, c.in_ptr + (t + 1) * c.hh, c.hh);
+                                }
+                                c.out_ptr[t * c.up_out + co] = acc;
+                            }
                         }
                     }
                 }
-                out_row[co] = acc;
+            }.run;
+            if (self.pool) |p| {
+                p.dispatch(conv_job, &conv_ctx);
+            } else {
+                conv_job(&conv_ctx, 0, 1);
             }
         }
 
@@ -1285,9 +1518,9 @@ pub const NemotronDiarizer = struct {
         const t_hires = t_len * cfg.upsample_factor;
         const head_tmp = self.scratch.head_tmp[0 .. t_hires * hh];
         reluInPlace(up);
-        linearForward(self.pool, self.head_fc1.weight, self.head_fc1.bias, up, head_tmp, t_hires);
+        linearForward(self.pool, x_packed, self.head_fc1.weight, self.head_fc1.bias, up, head_tmp, t_hires);
         reluInPlace(head_tmp);
-        linearForward(self.pool, self.head_fc2.weight, self.head_fc2.bias, head_tmp, probs_hires[0 .. t_hires * cfg.num_speakers], t_hires);
+        linearForward(self.pool, x_packed, self.head_fc2.weight, self.head_fc2.bias, head_tmp, probs_hires[0 .. t_hires * cfg.num_speakers], t_hires);
         kernels.sigmoidInPlace(probs_hires[0 .. t_hires * cfg.num_speakers]);
 
         // Coarse probs: mean over upsample_factor subframes
@@ -1340,7 +1573,7 @@ pub const NemotronDiarizer = struct {
         const embs = try allocator.alloc(f32, n_sub * cfg.d_model);
         errdefer allocator.free(embs);
 
-        linearForward(self.pool, self.pre_encode_proj.weight, self.pre_encode_proj.bias, stacked, embs, n_sub);
+        linearForward(self.pool, self.scratch.x_packed, self.pre_encode_proj.weight, self.pre_encode_proj.bias, stacked, embs, n_sub);
         for (0..n_sub) |t| {
             const row = embs[t * cfg.d_model ..][0..cfg.d_model];
             kernels.layerNorm(row, row, self.embed_norm_w, self.embed_norm_b, 1e-5);

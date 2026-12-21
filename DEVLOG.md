@@ -166,3 +166,15 @@
     `And so my fellow Americans ask not what your country can do for you ask what you can do for your country.`
   - **`sava-Q8_0.gguf` (27.1 MiB, 86 тензоров, Mamba-2 SSM + SWA + XSA):** **`2.86 s`** (0 аллокаций в `step()`), валидный JSON `{"speech_prob":0.191141,"lookahead_prob":0.182217,"turn_prob":0.554293,"is_complete":false}`.
 - **Проверки:** `zig build test --summary all` (**72/72 pass, 0 fail**), `zig build dst` (**0 violations**), `zig build release` / `ReleaseFast` (**exit 0**).
+
+## 2026-12-21 — Wave 5 Perf Pass (`ECAPA-TDNN` 7.7×, `Nemotron-3-Diarization` 11.2×, `Qwen3-ASR-0.6B` 1.73×)
+
+- **Что оптимизировано (по `Wave 5 Perf Audit` на `vedmalex / gemini-4-neon`, `thought_level=high`):**
+  - `src/models/ecapa_langid.zig` (`P5-1`): подключён `ThreadPool` + zero-copy `conformer.WeightMatrix` (`PackedAct4` `sdot.4s` без eager 80 MiB F32 деквантизации) + векторизованный ASP time-softmax с `fastExp4`.
+  - `src/models/nemotron_diarization.zig` (`P5-2`): `PackedAct4` `sdot.4s` + dynamic tile stealing в `linearForward`, параллельный SIMD `subpixel_upsample` (repacked `[out, 3, in]`), параллельный 8-head MHSA с `fastExp4` online softmax.
+  - `src/core/kernels.zig`, `src/core/causal_lm.zig`, `src/models/qwen3_asr.zig` (`P5-3`): `fastExp4` в `geluExact`/`softmax`/`sigmoid`, `conv2dF32Parallel` (16-channel dynamic tiles) для 3×Conv2d Audio Tower, `T=1` `matVecQ8_0Range` + `beginBurst/endBurst` в `CausalLm`.
+- **Замеры на `jfk.wav` (11.0 с, Apple M1 CPU `ReleaseFast`, `--threads 8`, включая холодный старт):**
+  - **`Nemotron-3-Diarization-Q8_0.gguf`:** **`4.37 s` → `0.39 s`** (**11.2×**, ~28× realtime!), побитово те же 3 сегмента `[0.061–2.359]`, `[3.051–4.639]`, `[5.141–11.000]`.
+  - **`lang-id-voxlingua107-ecapa-Q8_0.gguf`:** **`6.52 s` → `0.85 s`** (**7.67×**, ~13× realtime!), top-1 `en` (`0.9857`).
+  - **`Qwen3-ASR-0.6B-Q8_0.gguf`:** **`10.97 s` → `6.35 s`** (**1.73×**, ~1.73× realtime!), 100% посимвольный паритет.
+- **Проверки:** `zig build test --summary all` (**72/72 pass, 0 fail**), `zig build dst` (**0 violations**), `zig build release` / `ReleaseFast` (**exit 0**).
