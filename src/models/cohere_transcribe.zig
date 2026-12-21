@@ -28,34 +28,38 @@ pub const CohereV2HParams = struct {
     // Encoder
     enc_n_layers: u32 = 24,
     enc_d_model: u32 = 768,
-    enc_n_heads: u32 = 12,
-    enc_head_dim: u32 = 64,
-    enc_d_ff: u32 = 3072,
+    enc_n_heads: u32 = 8,
+    enc_head_dim: u32 = 96,
+    enc_d_ff: u32 = 2304,
     enc_ffn_scale: f32 = 0.5,
     enc_rms_eps: f32 = 1e-5,
     enc_rope_theta: f32 = 10000.0,
     enc_conv_kernel: u32 = 9,
+    enc_conv_bn_eps: f32 = 1e-5,
     sub_channels: u32 = 256,
     sub_kernel: u32 = 3,
     sub_stride: u32 = 2,
     sub_n_stages: u32 = 3,
+    sub_act_silu: bool = true,
     n_mels: u32 = 128,
 
     // Decoder
-    dec_n_layers: u32 = 8,
-    dec_d_model: u32 = 768,
-    dec_n_heads: u32 = 12,
+    dec_n_layers: u32 = 4,
+    dec_d_model: u32 = 1024,
+    dec_n_heads: u32 = 8,
     dec_n_kv_heads: u32 = 4,
-    dec_head_dim: u32 = 64,
+    dec_cross_n_heads: u32 = 8,
+    dec_head_dim: u32 = 128,
     dec_d_ff: u32 = 3072,
     dec_rms_eps: f32 = 1e-5,
     dec_rope_theta: f32 = 10000.0,
-    dec_max_pos: u32 = 1024,
+    dec_max_pos: u32 = 4096,
     vocab_size: u32 = 16384,
-    decoder_start_token_id: u32 = 1,
-    gen_max_length: u32 = 448,
-    eos_id: u32 = 2,
-    chunk_max_audio_clip_s: f32 = 30.0,
+    decoder_start_token_id: u32 = 13764,
+    gen_max_length: u32 = 512,
+    eos_id: u32 = 3,
+    chunk_max_audio_clip_s: f32 = 35.0,
+    auto_language_token_id: u32 = 0,
 
     pub fn fromGguf(g: *const gguf.GenericGguf) !CohereV2HParams {
         const arch = g.getString("general.architecture") orelse return error.UnsupportedArchitecture;
@@ -63,43 +67,59 @@ pub const CohereV2HParams = struct {
             return error.UnsupportedArchitecture;
         }
 
-        const enc_d_model = g.getU32("stt.cohere_v2.enc_d_model", 768);
-        const enc_n_heads = g.getU32("stt.cohere_v2.enc_n_heads", 12);
+        const enc_d_model = g.getU32("stt.cohere_v2.encoder.d_model", 768);
+        const enc_n_heads = g.getU32("stt.cohere_v2.encoder.n_heads", 8);
         const default_enc_hd = if (enc_n_heads > 0) enc_d_model / enc_n_heads else 0;
 
-        const dec_d_model = g.getU32("stt.cohere_v2.dec_d_model", 768);
-        const dec_n_heads = g.getU32("stt.cohere_v2.dec_n_heads", 12);
+        const dec_d_model = g.getU32("stt.cohere_v2.decoder.d_model", 1024);
+        const dec_n_heads = g.getU32("stt.cohere_v2.decoder.n_heads", 8);
         const default_dec_hd = if (dec_n_heads > 0) dec_d_model / dec_n_heads else 0;
 
+        const sub_stride = g.getU32("stt.cohere_v2.encoder.subsampling_stride", 2);
+        const sub_factor = g.getU32("stt.cohere_v2.encoder.subsampling_factor", 8);
+        var sub_n_stages: u32 = 0;
+        if (sub_stride > 1 and sub_factor >= sub_stride) {
+            var rem = sub_factor;
+            while (rem > 1) : (rem /= sub_stride) {
+                sub_n_stages += 1;
+            }
+        }
+        const sub_act = g.getString("stt.cohere_v2.encoder.subsampling_act") orelse "silu";
+        const n_mels = g.getU32("stt.cohere_v2.encoder.num_mel_bins", g.getU32("stt.frontend.num_mels", 128));
+
         const hp = CohereV2HParams{
-            .enc_n_layers = g.getU32("stt.cohere_v2.enc_n_layers", 24),
+            .enc_n_layers = g.getU32("stt.cohere_v2.encoder.n_layers", 24),
             .enc_d_model = enc_d_model,
             .enc_n_heads = enc_n_heads,
-            .enc_head_dim = g.getU32("stt.cohere_v2.enc_head_dim", default_enc_hd),
-            .enc_d_ff = g.getU32("stt.cohere_v2.enc_d_ff", 3072),
-            .enc_ffn_scale = g.getF32("stt.cohere_v2.enc_ffn_scale", 0.5),
-            .enc_rms_eps = g.getF32("stt.cohere_v2.enc_rms_eps", 1e-5),
-            .enc_rope_theta = g.getF32("stt.cohere_v2.enc_rope_theta", 10000.0),
-            .enc_conv_kernel = g.getU32("stt.cohere_v2.enc_conv_kernel", 9),
-            .sub_channels = g.getU32("stt.cohere_v2.sub_channels", 256),
-            .sub_kernel = g.getU32("stt.cohere_v2.sub_kernel", 3),
-            .sub_stride = g.getU32("stt.cohere_v2.sub_stride", 2),
-            .sub_n_stages = g.getU32("stt.cohere_v2.sub_n_stages", 3),
-            .n_mels = g.getU32("stt.cohere_v2.n_mels", 128),
-            .dec_n_layers = g.getU32("stt.cohere_v2.dec_n_layers", 8),
+            .enc_head_dim = g.getU32("stt.cohere_v2.encoder.head_dim", default_enc_hd),
+            .enc_d_ff = g.getU32("stt.cohere_v2.encoder.d_ff", 2304),
+            .enc_ffn_scale = g.getF32("stt.cohere_v2.encoder.ffn_residual_scale", 0.5),
+            .enc_rms_eps = g.getF32("stt.cohere_v2.encoder.rms_norm_eps", 1e-5),
+            .enc_rope_theta = g.getF32("stt.cohere_v2.encoder.rope_theta", 10000.0),
+            .enc_conv_kernel = g.getU32("stt.cohere_v2.encoder.conv_kernel", 9),
+            .enc_conv_bn_eps = g.getF32("stt.cohere_v2.encoder.conv_bn_eps", 1e-5),
+            .sub_channels = g.getU32("stt.cohere_v2.encoder.subsampling_channels", 256),
+            .sub_kernel = g.getU32("stt.cohere_v2.encoder.subsampling_kernel", 3),
+            .sub_stride = sub_stride,
+            .sub_n_stages = sub_n_stages,
+            .sub_act_silu = std.mem.eql(u8, sub_act, "silu"),
+            .n_mels = n_mels,
+            .dec_n_layers = g.getU32("stt.cohere_v2.decoder.n_layers", 4),
             .dec_d_model = dec_d_model,
             .dec_n_heads = dec_n_heads,
-            .dec_n_kv_heads = g.getU32("stt.cohere_v2.dec_n_kv_heads", dec_n_heads),
-            .dec_head_dim = g.getU32("stt.cohere_v2.dec_head_dim", default_dec_hd),
-            .dec_d_ff = g.getU32("stt.cohere_v2.dec_d_ff", 3072),
-            .dec_rms_eps = g.getF32("stt.cohere_v2.dec_rms_eps", 1e-5),
-            .dec_rope_theta = g.getF32("stt.cohere_v2.dec_rope_theta", 10000.0),
-            .dec_max_pos = g.getU32("stt.cohere_v2.dec_max_pos", 1024),
-            .vocab_size = g.getU32("stt.cohere_v2.vocab_size", 16384),
-            .decoder_start_token_id = g.getU32("stt.cohere_v2.decoder_start_token_id", 1),
-            .gen_max_length = g.getU32("stt.cohere_v2.gen_max_length", 448),
-            .eos_id = g.getU32("stt.cohere_v2.eos_id", 2),
-            .chunk_max_audio_clip_s = g.getF32("stt.cohere_v2.chunk_max_audio_clip_s", 30.0),
+            .dec_n_kv_heads = g.getU32("stt.cohere_v2.decoder.n_kv_heads", dec_n_heads),
+            .dec_cross_n_heads = g.getU32("stt.cohere_v2.decoder.cross_n_heads", dec_n_heads),
+            .dec_head_dim = g.getU32("stt.cohere_v2.decoder.head_dim", default_dec_hd),
+            .dec_d_ff = g.getU32("stt.cohere_v2.decoder.d_ff", 3072),
+            .dec_rms_eps = g.getF32("stt.cohere_v2.decoder.rms_norm_eps", 1e-5),
+            .dec_rope_theta = g.getF32("stt.cohere_v2.decoder.rope_theta", 10000.0),
+            .dec_max_pos = g.getU32("stt.cohere_v2.decoder.max_position_embeddings", 4096),
+            .vocab_size = g.getU32("stt.cohere_v2.decoder.vocab_size", 16384),
+            .decoder_start_token_id = g.getU32("stt.cohere_v2.decoder_start_token_id", 13764),
+            .gen_max_length = g.getU32("stt.cohere_v2.generation.max_length", 512),
+            .eos_id = g.getU32("tokenizer.ggml.eos_token_id", 3),
+            .chunk_max_audio_clip_s = g.getF32("stt.cohere_v2.chunk.max_audio_clip_s", 35.0),
+            .auto_language_token_id = g.getU32("stt.cohere_v2.prompt.auto_language_token_id", 0),
         };
 
         if (hp.enc_d_model == 0 or hp.enc_n_heads == 0 or hp.enc_head_dim == 0) return error.InvalidHParams;
@@ -107,9 +127,9 @@ pub const CohereV2HParams = struct {
         if (hp.enc_d_ff == 0 or hp.enc_conv_kernel == 0) return error.InvalidHParams;
         if (hp.sub_channels == 0 or hp.sub_kernel == 0 or hp.sub_stride == 0 or hp.sub_n_stages == 0 or hp.n_mels == 0) return error.InvalidHParams;
 
-        if (hp.dec_d_model == 0 or hp.dec_n_heads == 0 or hp.dec_n_kv_heads == 0 or hp.dec_head_dim == 0) return error.InvalidHParams;
+        if (hp.dec_d_model == 0 or hp.dec_n_heads == 0 or hp.dec_n_kv_heads == 0 or hp.dec_cross_n_heads == 0 or hp.dec_head_dim == 0) return error.InvalidHParams;
         if (hp.dec_head_dim % 2 != 0 or hp.dec_n_heads * hp.dec_head_dim != hp.dec_d_model) return error.InvalidHParams;
-        if (hp.dec_n_heads % hp.dec_n_kv_heads != 0) return error.InvalidHParams;
+        if (hp.dec_n_heads % hp.dec_n_kv_heads != 0 or hp.dec_n_heads % hp.dec_cross_n_heads != 0) return error.InvalidHParams;
         if (hp.dec_d_ff == 0 or hp.dec_max_pos == 0 or hp.vocab_size == 0 or hp.gen_max_length == 0) return error.InvalidHParams;
         if (hp.decoder_start_token_id >= hp.vocab_size) return error.InvalidHParams;
         if (!(hp.chunk_max_audio_clip_s > 0.0)) return error.InvalidHParams;
@@ -150,9 +170,9 @@ pub fn reluInPlace(x: []f32) void {
     }
 }
 
-/// Depthwise 2D convolution over CHW `[C, H, W]` with `[C, k_h, k_w]` weights,
-/// optional per-channel bias `[C]`, and fused ReLU activation.
-pub fn depthwiseConv2dRelu(
+/// Depthwise 2D convolution over CHW `[C, H, W]` with `[C, k_h, k_w]` weights
+/// and optional per-channel bias `[C]` (no fused activation).
+pub fn depthwiseConv2d(
     out: []f32,
     in: []const f32,
     weight: []const f32,
@@ -201,8 +221,33 @@ pub fn depthwiseConv2dRelu(
                         acc = @mulAdd(f32, in_row[iw], w_c[kh * k_w + kw], acc);
                     }
                 }
-                out_row[ow] = if (acc > 0.0) acc else 0.0;
+                out_row[ow] = acc;
             }
+        }
+    }
+}
+
+fn affineNormRows(
+    dst: []f32,
+    src: []const f32,
+    t_len: usize,
+    d_model: usize,
+    scale: []const f32,
+    shift: []const f32,
+) void {
+    const V8 = @Vector(8, f32);
+    for (0..t_len) |t| {
+        const s_row = src[t * d_model ..][0..d_model];
+        const d_row = dst[t * d_model ..][0..d_model];
+        var i: usize = 0;
+        while (i + 7 < d_model) : (i += 8) {
+            const xv: V8 = s_row[i..][0..8].*;
+            const sv: V8 = scale[i..][0..8].*;
+            const bv: V8 = shift[i..][0..8].*;
+            d_row[i..][0..8].* = @mulAdd(V8, xv, sv, bv);
+        }
+        while (i < d_model) : (i += 1) {
+            d_row[i] = @mulAdd(f32, s_row[i], scale[i], shift[i]);
         }
     }
 }
@@ -535,35 +580,59 @@ const PreEncodeWeights = struct {
 const EncLayerWeights = struct {
     ff1_norm: []f32,
     ff1_gate: WeightMatrix,
+    ff1_gate_b: ?[]f32,
     ff1_up: WeightMatrix,
+    ff1_up_b: ?[]f32,
     ff1_down: WeightMatrix,
+    ff1_down_b: ?[]f32,
 
     attn_norm: []f32,
     attn_q: WeightMatrix,
     attn_k: WeightMatrix,
     attn_v: WeightMatrix,
     attn_out: WeightMatrix,
+    attn_out_b: ?[]f32,
+    attn_q_norm: ?[]f32,
+    attn_k_norm: ?[]f32,
 
     conv_norm: []f32,
     conv_pw1: WeightMatrix,
+    conv_pw1_b: ?[]f32,
     conv_dw_w: []f32,
     conv_dw_b: ?[]f32,
-    conv_bn: []f32,
+    conv_bn_scale: []f32,
+    conv_bn_shift: []f32,
     conv_pw2: WeightMatrix,
+    conv_pw2_b: ?[]f32,
 
     ff2_norm: []f32,
     ff2_gate: WeightMatrix,
+    ff2_gate_b: ?[]f32,
     ff2_up: WeightMatrix,
+    ff2_up_b: ?[]f32,
     ff2_down: WeightMatrix,
+    ff2_down_b: ?[]f32,
 
     fn deinit(self: *EncLayerWeights, allocator: std.mem.Allocator) void {
         allocator.free(self.ff1_norm);
+        if (self.ff1_gate_b) |b| allocator.free(b);
+        if (self.ff1_up_b) |b| allocator.free(b);
+        if (self.ff1_down_b) |b| allocator.free(b);
         allocator.free(self.attn_norm);
+        if (self.attn_out_b) |b| allocator.free(b);
+        if (self.attn_q_norm) |b| allocator.free(b);
+        if (self.attn_k_norm) |b| allocator.free(b);
         allocator.free(self.conv_norm);
+        if (self.conv_pw1_b) |b| allocator.free(b);
         allocator.free(self.conv_dw_w);
         if (self.conv_dw_b) |b| allocator.free(b);
-        allocator.free(self.conv_bn);
+        allocator.free(self.conv_bn_scale);
+        allocator.free(self.conv_bn_shift);
+        if (self.conv_pw2_b) |b| allocator.free(b);
         allocator.free(self.ff2_norm);
+        if (self.ff2_gate_b) |b| allocator.free(b);
+        if (self.ff2_up_b) |b| allocator.free(b);
+        if (self.ff2_down_b) |b| allocator.free(b);
     }
 };
 
@@ -573,12 +642,16 @@ const DecLayerWeights = struct {
     attn_k: WeightMatrix,
     attn_v: WeightMatrix,
     attn_out: WeightMatrix,
+    self_q_norm: ?[]f32,
+    self_k_norm: ?[]f32,
 
     cross_norm: []f32,
     cross_q: WeightMatrix,
     cross_k: WeightMatrix,
     cross_v: WeightMatrix,
     cross_out: WeightMatrix,
+    cross_q_norm: ?[]f32,
+    cross_k_norm: ?[]f32,
 
     ffn_norm: []f32,
     ffn_gate: WeightMatrix,
@@ -587,7 +660,11 @@ const DecLayerWeights = struct {
 
     fn deinit(self: *DecLayerWeights, allocator: std.mem.Allocator) void {
         allocator.free(self.attn_norm);
+        if (self.self_q_norm) |b| allocator.free(b);
+        if (self.self_k_norm) |b| allocator.free(b);
         allocator.free(self.cross_norm);
+        if (self.cross_q_norm) |b| allocator.free(b);
+        if (self.cross_k_norm) |b| allocator.free(b);
         allocator.free(self.ffn_norm);
     }
 };
@@ -838,7 +915,7 @@ pub const CohereTranscribeModel = struct {
     enc_proj_w: ?WeightMatrix = null,
     enc_proj_b: ?[]f32 = null,
 
-    dec_token_embd: []f32, // [vocab_size * dec_d_model]
+    dec_token_embd: WeightMatrix, // [vocab_size, dec_d_model]
     dec_layers: []DecLayerWeights,
     dec_final_norm: []f32,
     dec_lm_head: WeightMatrix,
@@ -877,43 +954,45 @@ pub const CohereTranscribeModel = struct {
         const f_out = hp.subsampledDim(hp.n_mels);
         if (f_out == 0) return error.InvalidHParams;
 
-        // 1. Pre-Encode weights
-        const conv0_w = try (try g.requireTensor("enc.pre_encode.conv0.weight")).copyToF32(allocator);
-        errdefer allocator.free(conv0_w);
+        var pre_encode_owned = false;
+        // 1. Pre-Encode weights (`enc.pre_encode.conv.{0, 2, 3, 5, 6, ...}`)
+        const conv0_w = try (try g.requireTensor("enc.pre_encode.conv.0.weight")).copyToF32(allocator);
+        errdefer if (!pre_encode_owned) allocator.free(conv0_w);
         if (conv0_w.len != c_sub * k_sub * k_sub) return error.InvalidShape;
 
-        const conv0_b: ?[]f32 = if (g.getTensor("enc.pre_encode.conv0.bias")) |tv|
+        const conv0_b: ?[]f32 = if (g.getTensor("enc.pre_encode.conv.0.bias")) |tv|
             try tv.copyToF32(allocator)
         else
             null;
-        errdefer if (conv0_b) |b| allocator.free(b);
+        errdefer if (!pre_encode_owned) if (conv0_b) |b| allocator.free(b);
 
         const n_dw_stages: usize = hp.sub_n_stages - 1;
         const stages = try allocator.alloc(DwSepStageWeights, n_dw_stages);
         var loaded_stages: usize = 0;
-        errdefer {
+        errdefer if (!pre_encode_owned) {
             for (stages[0..loaded_stages]) |*s| s.deinit(allocator);
             allocator.free(stages);
-        }
+        };
 
         var name_buf: [128]u8 = undefined;
         for (0..n_dw_stages) |si| {
-            const stage_idx = si + 1;
-            const dw_w_name = std.fmt.bufPrint(&name_buf, "enc.pre_encode.stage.{d}.dw.weight", .{stage_idx}) catch unreachable;
+            const dw_idx = 2 + si * 3;
+            const pw_idx = 3 + si * 3;
+            const dw_w_name = std.fmt.bufPrint(&name_buf, "enc.pre_encode.conv.{d}.weight", .{dw_idx}) catch unreachable;
             const dw_w = try (try g.requireTensor(dw_w_name)).copyToF32(allocator);
             errdefer allocator.free(dw_w);
             if (dw_w.len != c_sub * k_sub * k_sub) return error.InvalidShape;
 
-            const dw_b_name = std.fmt.bufPrint(&name_buf, "enc.pre_encode.stage.{d}.dw.bias", .{stage_idx}) catch unreachable;
+            const dw_b_name = std.fmt.bufPrint(&name_buf, "enc.pre_encode.conv.{d}.bias", .{dw_idx}) catch unreachable;
             const dw_b: ?[]f32 = if (g.getTensor(dw_b_name)) |tv| try tv.copyToF32(allocator) else null;
             errdefer if (dw_b) |b| allocator.free(b);
 
-            const pw_w_name = std.fmt.bufPrint(&name_buf, "enc.pre_encode.stage.{d}.pw.weight", .{stage_idx}) catch unreachable;
+            const pw_w_name = std.fmt.bufPrint(&name_buf, "enc.pre_encode.conv.{d}.weight", .{pw_idx}) catch unreachable;
             const pw_w = try (try g.requireTensor(pw_w_name)).copyToF32(allocator);
             errdefer allocator.free(pw_w);
             if (pw_w.len != c_sub * c_sub) return error.InvalidShape;
 
-            const pw_b_name = std.fmt.bufPrint(&name_buf, "enc.pre_encode.stage.{d}.pw.bias", .{stage_idx}) catch unreachable;
+            const pw_b_name = std.fmt.bufPrint(&name_buf, "enc.pre_encode.conv.{d}.bias", .{pw_idx}) catch unreachable;
             const pw_b: ?[]f32 = if (g.getTensor(pw_b_name)) |tv| try tv.copyToF32(allocator) else null;
             errdefer if (pw_b) |b| allocator.free(b);
 
@@ -930,7 +1009,7 @@ pub const CohereTranscribeModel = struct {
             try tv.copyToF32(allocator)
         else
             null;
-        errdefer if (out_b) |b| allocator.free(b);
+        errdefer if (!pre_encode_owned) if (out_b) |b| allocator.free(b);
 
         var pre_encode = PreEncodeWeights{
             .conv0_w = conv0_w,
@@ -939,9 +1018,10 @@ pub const CohereTranscribeModel = struct {
             .out_w = out_w,
             .out_b = out_b,
         };
+        pre_encode_owned = true;
         errdefer pre_encode.deinit(allocator);
 
-        // 2. Encoder layers
+        // 2. Encoder layers (`enc.blocks.{li}.*`)
         const enc_layers = try allocator.alloc(EncLayerWeights, hp.enc_n_layers);
         var loaded_enc: usize = 0;
         errdefer {
@@ -950,45 +1030,101 @@ pub const CohereTranscribeModel = struct {
         }
 
         for (0..hp.enc_n_layers) |li| {
-            const ff1_norm = try (try g.requireTensor(fmtName(&name_buf, "enc.blk.{d}.ff1_norm.weight", .{li}))).copyToF32(allocator);
+            const ff1_norm = try (try g.requireTensor(fmtName(&name_buf, "enc.blocks.{d}.norm_ff1.weight", .{li}))).copyToF32(allocator);
             errdefer allocator.free(ff1_norm);
-            const attn_norm = try (try g.requireTensor(fmtName(&name_buf, "enc.blk.{d}.attn_norm.weight", .{li}))).copyToF32(allocator);
+            const ff1_gate_b = try optF32(allocator, g, fmtName(&name_buf, "enc.blocks.{d}.ff1.gate_proj.bias", .{li}));
+            errdefer if (ff1_gate_b) |b| allocator.free(b);
+            const ff1_up_b = try optF32(allocator, g, fmtName(&name_buf, "enc.blocks.{d}.ff1.up_proj.bias", .{li}));
+            errdefer if (ff1_up_b) |b| allocator.free(b);
+            const ff1_down_b = try optF32(allocator, g, fmtName(&name_buf, "enc.blocks.{d}.ff1.down_proj.bias", .{li}));
+            errdefer if (ff1_down_b) |b| allocator.free(b);
+
+            const attn_norm = try (try g.requireTensor(fmtName(&name_buf, "enc.blocks.{d}.norm_attn.weight", .{li}))).copyToF32(allocator);
             errdefer allocator.free(attn_norm);
-            const conv_norm = try (try g.requireTensor(fmtName(&name_buf, "enc.blk.{d}.conv_norm.weight", .{li}))).copyToF32(allocator);
+            const attn_out_b = try optF32(allocator, g, fmtName(&name_buf, "enc.blocks.{d}.attn.linear_out.bias", .{li}));
+            errdefer if (attn_out_b) |b| allocator.free(b);
+            const attn_q_norm = try optF32(allocator, g, fmtName(&name_buf, "enc.blocks.{d}.attn.q_norm.weight", .{li}));
+            errdefer if (attn_q_norm) |b| allocator.free(b);
+            const attn_k_norm = try optF32(allocator, g, fmtName(&name_buf, "enc.blocks.{d}.attn.k_norm.weight", .{li}));
+            errdefer if (attn_k_norm) |b| allocator.free(b);
+
+            const conv_norm = try (try g.requireTensor(fmtName(&name_buf, "enc.blocks.{d}.norm_conv.weight", .{li}))).copyToF32(allocator);
             errdefer allocator.free(conv_norm);
-            const conv_dw_w = try (try g.requireTensor(fmtName(&name_buf, "enc.blk.{d}.conv_dw.weight", .{li}))).copyToF32(allocator);
+            const conv_pw1_b = try optF32(allocator, g, fmtName(&name_buf, "enc.blocks.{d}.conv.pointwise1.bias", .{li}));
+            errdefer if (conv_pw1_b) |b| allocator.free(b);
+            const conv_dw_w = try (try g.requireTensor(fmtName(&name_buf, "enc.blocks.{d}.conv.depthwise.weight", .{li}))).copyToF32(allocator);
             errdefer allocator.free(conv_dw_w);
             if (conv_dw_w.len != @as(usize, hp.enc_d_model) * @as(usize, hp.enc_conv_kernel)) return error.InvalidShape;
-            const conv_dw_b: ?[]f32 = if (g.getTensor(fmtName(&name_buf, "enc.blk.{d}.conv_dw.bias", .{li}))) |tv|
-                try tv.copyToF32(allocator)
-            else
-                null;
+            const conv_dw_b = try optF32(allocator, g, fmtName(&name_buf, "enc.blocks.{d}.conv.depthwise.bias", .{li}));
             errdefer if (conv_dw_b) |b| allocator.free(b);
-            const conv_bn = try (try g.requireTensor(fmtName(&name_buf, "enc.blk.{d}.conv_bn.weight", .{li}))).copyToF32(allocator);
-            errdefer allocator.free(conv_bn);
-            const ff2_norm = try (try g.requireTensor(fmtName(&name_buf, "enc.blk.{d}.ff2_norm.weight", .{li}))).copyToF32(allocator);
+
+            // Fuse BatchNorm1d (weight, bias, running_mean, running_var) into scale & shift
+            const bn_w = try (try g.requireTensor(fmtName(&name_buf, "enc.blocks.{d}.conv.bn.weight", .{li}))).copyToF32(allocator);
+            defer allocator.free(bn_w);
+            const bn_b = try optF32(allocator, g, fmtName(&name_buf, "enc.blocks.{d}.conv.bn.bias", .{li}));
+            defer if (bn_b) |b| allocator.free(b);
+            const bn_mean = try optF32(allocator, g, fmtName(&name_buf, "enc.blocks.{d}.conv.bn.running_mean", .{li}));
+            defer if (bn_mean) |b| allocator.free(b);
+            const bn_var = try optF32(allocator, g, fmtName(&name_buf, "enc.blocks.{d}.conv.bn.running_var", .{li}));
+            defer if (bn_var) |b| allocator.free(b);
+
+            const conv_bn_scale = try allocator.alloc(f32, hp.enc_d_model);
+            errdefer allocator.free(conv_bn_scale);
+            const conv_bn_shift = try allocator.alloc(f32, hp.enc_d_model);
+            errdefer allocator.free(conv_bn_shift);
+            for (0..hp.enc_d_model) |c| {
+                const v: f32 = if (bn_var) |bv| bv[c] else 1.0;
+                const m: f32 = if (bn_mean) |bm| bm[c] else 0.0;
+                const b: f32 = if (bn_b) |bb| bb[c] else 0.0;
+                const sc = bn_w[c] / @sqrt(v + hp.enc_conv_bn_eps);
+                conv_bn_scale[c] = sc;
+                conv_bn_shift[c] = b - m * sc;
+            }
+
+            const conv_pw2_b = try optF32(allocator, g, fmtName(&name_buf, "enc.blocks.{d}.conv.pointwise2.bias", .{li}));
+            errdefer if (conv_pw2_b) |b| allocator.free(b);
+
+            const ff2_norm = try (try g.requireTensor(fmtName(&name_buf, "enc.blocks.{d}.norm_ff2.weight", .{li}))).copyToF32(allocator);
             errdefer allocator.free(ff2_norm);
+            const ff2_gate_b = try optF32(allocator, g, fmtName(&name_buf, "enc.blocks.{d}.ff2.gate_proj.bias", .{li}));
+            errdefer if (ff2_gate_b) |b| allocator.free(b);
+            const ff2_up_b = try optF32(allocator, g, fmtName(&name_buf, "enc.blocks.{d}.ff2.up_proj.bias", .{li}));
+            errdefer if (ff2_up_b) |b| allocator.free(b);
+            const ff2_down_b = try optF32(allocator, g, fmtName(&name_buf, "enc.blocks.{d}.ff2.down_proj.bias", .{li}));
+            errdefer if (ff2_down_b) |b| allocator.free(b);
 
             enc_layers[li] = .{
                 .ff1_norm = ff1_norm,
-                .ff1_gate = try WeightMatrix.fromTensorView(try g.requireTensor(fmtName(&name_buf, "enc.blk.{d}.ff1_gate.weight", .{li})), hp.enc_d_ff, hp.enc_d_model),
-                .ff1_up = try WeightMatrix.fromTensorView(try g.requireTensor(fmtName(&name_buf, "enc.blk.{d}.ff1_up.weight", .{li})), hp.enc_d_ff, hp.enc_d_model),
-                .ff1_down = try WeightMatrix.fromTensorView(try g.requireTensor(fmtName(&name_buf, "enc.blk.{d}.ff1_down.weight", .{li})), hp.enc_d_model, hp.enc_d_ff),
+                .ff1_gate = try WeightMatrix.fromTensorView(try g.requireTensor(fmtName(&name_buf, "enc.blocks.{d}.ff1.gate_proj.weight", .{li})), hp.enc_d_ff, hp.enc_d_model),
+                .ff1_gate_b = ff1_gate_b,
+                .ff1_up = try WeightMatrix.fromTensorView(try g.requireTensor(fmtName(&name_buf, "enc.blocks.{d}.ff1.up_proj.weight", .{li})), hp.enc_d_ff, hp.enc_d_model),
+                .ff1_up_b = ff1_up_b,
+                .ff1_down = try WeightMatrix.fromTensorView(try g.requireTensor(fmtName(&name_buf, "enc.blocks.{d}.ff1.down_proj.weight", .{li})), hp.enc_d_model, hp.enc_d_ff),
+                .ff1_down_b = ff1_down_b,
                 .attn_norm = attn_norm,
-                .attn_q = try WeightMatrix.fromTensorView(try g.requireTensor(fmtName(&name_buf, "enc.blk.{d}.attn_q.weight", .{li})), hp.enc_d_model, hp.enc_d_model),
-                .attn_k = try WeightMatrix.fromTensorView(try g.requireTensor(fmtName(&name_buf, "enc.blk.{d}.attn_k.weight", .{li})), hp.enc_d_model, hp.enc_d_model),
-                .attn_v = try WeightMatrix.fromTensorView(try g.requireTensor(fmtName(&name_buf, "enc.blk.{d}.attn_v.weight", .{li})), hp.enc_d_model, hp.enc_d_model),
-                .attn_out = try WeightMatrix.fromTensorView(try g.requireTensor(fmtName(&name_buf, "enc.blk.{d}.attn_out.weight", .{li})), hp.enc_d_model, hp.enc_d_model),
+                .attn_q = try WeightMatrix.fromTensorView(try g.requireTensor(fmtName(&name_buf, "enc.blocks.{d}.attn.linear_q.weight", .{li})), hp.enc_d_model, hp.enc_d_model),
+                .attn_k = try WeightMatrix.fromTensorView(try g.requireTensor(fmtName(&name_buf, "enc.blocks.{d}.attn.linear_k.weight", .{li})), hp.enc_d_model, hp.enc_d_model),
+                .attn_v = try WeightMatrix.fromTensorView(try g.requireTensor(fmtName(&name_buf, "enc.blocks.{d}.attn.linear_v.weight", .{li})), hp.enc_d_model, hp.enc_d_model),
+                .attn_out = try WeightMatrix.fromTensorView(try g.requireTensor(fmtName(&name_buf, "enc.blocks.{d}.attn.linear_out.weight", .{li})), hp.enc_d_model, hp.enc_d_model),
+                .attn_out_b = attn_out_b,
+                .attn_q_norm = attn_q_norm,
+                .attn_k_norm = attn_k_norm,
                 .conv_norm = conv_norm,
-                .conv_pw1 = try WeightMatrix.fromTensorView(try g.requireTensor(fmtName(&name_buf, "enc.blk.{d}.conv_pw1.weight", .{li})), 2 * hp.enc_d_model, hp.enc_d_model),
+                .conv_pw1 = try WeightMatrix.fromTensorView(try g.requireTensor(fmtName(&name_buf, "enc.blocks.{d}.conv.pointwise1.weight", .{li})), 2 * hp.enc_d_model, hp.enc_d_model),
+                .conv_pw1_b = conv_pw1_b,
                 .conv_dw_w = conv_dw_w,
                 .conv_dw_b = conv_dw_b,
-                .conv_bn = conv_bn,
-                .conv_pw2 = try WeightMatrix.fromTensorView(try g.requireTensor(fmtName(&name_buf, "enc.blk.{d}.conv_pw2.weight", .{li})), hp.enc_d_model, hp.enc_d_model),
+                .conv_bn_scale = conv_bn_scale,
+                .conv_bn_shift = conv_bn_shift,
+                .conv_pw2 = try WeightMatrix.fromTensorView(try g.requireTensor(fmtName(&name_buf, "enc.blocks.{d}.conv.pointwise2.weight", .{li})), hp.enc_d_model, hp.enc_d_model),
+                .conv_pw2_b = conv_pw2_b,
                 .ff2_norm = ff2_norm,
-                .ff2_gate = try WeightMatrix.fromTensorView(try g.requireTensor(fmtName(&name_buf, "enc.blk.{d}.ff2_gate.weight", .{li})), hp.enc_d_ff, hp.enc_d_model),
-                .ff2_up = try WeightMatrix.fromTensorView(try g.requireTensor(fmtName(&name_buf, "enc.blk.{d}.ff2_up.weight", .{li})), hp.enc_d_ff, hp.enc_d_model),
-                .ff2_down = try WeightMatrix.fromTensorView(try g.requireTensor(fmtName(&name_buf, "enc.blk.{d}.ff2_down.weight", .{li})), hp.enc_d_model, hp.enc_d_ff),
+                .ff2_gate = try WeightMatrix.fromTensorView(try g.requireTensor(fmtName(&name_buf, "enc.blocks.{d}.ff2.gate_proj.weight", .{li})), hp.enc_d_ff, hp.enc_d_model),
+                .ff2_gate_b = ff2_gate_b,
+                .ff2_up = try WeightMatrix.fromTensorView(try g.requireTensor(fmtName(&name_buf, "enc.blocks.{d}.ff2.up_proj.weight", .{li})), hp.enc_d_ff, hp.enc_d_model),
+                .ff2_up_b = ff2_up_b,
+                .ff2_down = try WeightMatrix.fromTensorView(try g.requireTensor(fmtName(&name_buf, "enc.blocks.{d}.ff2.down_proj.weight", .{li})), hp.enc_d_model, hp.enc_d_ff),
+                .ff2_down_b = ff2_down_b,
             };
             loaded_enc += 1;
         }
@@ -996,25 +1132,21 @@ pub const CohereTranscribeModel = struct {
         const enc_final_norm = try (try g.requireTensor("enc.final_norm.weight")).copyToF32(allocator);
         errdefer allocator.free(enc_final_norm);
 
-        const enc_proj_w: ?WeightMatrix = if (g.getTensor("enc.proj.weight")) |tv|
+        const enc_proj_w: ?WeightMatrix = if (g.getTensor("enc_dec_proj.weight")) |tv|
             try WeightMatrix.fromTensorView(tv, hp.dec_d_model, hp.enc_d_model)
         else
             null;
-        const enc_proj_b: ?[]f32 = if (g.getTensor("enc.proj.bias")) |tv|
-            try tv.copyToF32(allocator)
-        else
-            null;
+        const enc_proj_b: ?[]f32 = try optF32(allocator, g, "enc_dec_proj.bias");
         errdefer if (enc_proj_b) |b| allocator.free(b);
 
         const cross_in_dim: usize = if (enc_proj_w != null) hp.dec_d_model else hp.enc_d_model;
 
-        // 3. Decoder weights
-        const embd_tv = try g.requireTensor("dec.token_embd.weight");
-        const dec_token_embd = try embd_tv.copyToF32(allocator);
-        errdefer allocator.free(dec_token_embd);
-        if (dec_token_embd.len != @as(usize, hp.vocab_size) * @as(usize, hp.dec_d_model)) return error.InvalidShape;
+        // 3. Decoder weights (`dec.embed.token.weight`, `dec.blocks.{li}.*`)
+        const embd_tv = try g.requireTensor("dec.embed.token.weight");
+        const dec_token_embd = try WeightMatrix.fromTensorView(embd_tv, hp.vocab_size, hp.dec_d_model);
 
         const kv_dim: usize = @as(usize, hp.dec_n_kv_heads) * @as(usize, hp.dec_head_dim);
+        const cross_kv_dim: usize = @as(usize, hp.dec_cross_n_heads) * @as(usize, hp.dec_head_dim);
         const dec_layers = try allocator.alloc(DecLayerWeights, hp.dec_n_layers);
         var loaded_dec: usize = 0;
         errdefer {
@@ -1023,28 +1155,42 @@ pub const CohereTranscribeModel = struct {
         }
 
         for (0..hp.dec_n_layers) |li| {
-            const attn_norm = try (try g.requireTensor(fmtName(&name_buf, "dec.blk.{d}.attn_norm.weight", .{li}))).copyToF32(allocator);
+            const attn_norm = try (try g.requireTensor(fmtName(&name_buf, "dec.blocks.{d}.norm_self.weight", .{li}))).copyToF32(allocator);
             errdefer allocator.free(attn_norm);
-            const cross_norm = try (try g.requireTensor(fmtName(&name_buf, "dec.blk.{d}.cross_norm.weight", .{li}))).copyToF32(allocator);
+            const self_q_norm = try optF32(allocator, g, fmtName(&name_buf, "dec.blocks.{d}.self_attn.q_norm.weight", .{li}));
+            errdefer if (self_q_norm) |b| allocator.free(b);
+            const self_k_norm = try optF32(allocator, g, fmtName(&name_buf, "dec.blocks.{d}.self_attn.k_norm.weight", .{li}));
+            errdefer if (self_k_norm) |b| allocator.free(b);
+
+            const cross_norm = try (try g.requireTensor(fmtName(&name_buf, "dec.blocks.{d}.norm_cross.weight", .{li}))).copyToF32(allocator);
             errdefer allocator.free(cross_norm);
-            const ffn_norm = try (try g.requireTensor(fmtName(&name_buf, "dec.blk.{d}.ffn_norm.weight", .{li}))).copyToF32(allocator);
+            const cross_q_norm = try optF32(allocator, g, fmtName(&name_buf, "dec.blocks.{d}.cross_attn.q_norm.weight", .{li}));
+            errdefer if (cross_q_norm) |b| allocator.free(b);
+            const cross_k_norm = try optF32(allocator, g, fmtName(&name_buf, "dec.blocks.{d}.cross_attn.k_norm.weight", .{li}));
+            errdefer if (cross_k_norm) |b| allocator.free(b);
+
+            const ffn_norm = try (try g.requireTensor(fmtName(&name_buf, "dec.blocks.{d}.norm_ff.weight", .{li}))).copyToF32(allocator);
             errdefer allocator.free(ffn_norm);
 
             dec_layers[li] = .{
                 .attn_norm = attn_norm,
-                .attn_q = try WeightMatrix.fromTensorView(try g.requireTensor(fmtName(&name_buf, "dec.blk.{d}.attn_q.weight", .{li})), hp.dec_d_model, hp.dec_d_model),
-                .attn_k = try WeightMatrix.fromTensorView(try g.requireTensor(fmtName(&name_buf, "dec.blk.{d}.attn_k.weight", .{li})), kv_dim, hp.dec_d_model),
-                .attn_v = try WeightMatrix.fromTensorView(try g.requireTensor(fmtName(&name_buf, "dec.blk.{d}.attn_v.weight", .{li})), kv_dim, hp.dec_d_model),
-                .attn_out = try WeightMatrix.fromTensorView(try g.requireTensor(fmtName(&name_buf, "dec.blk.{d}.attn_out.weight", .{li})), hp.dec_d_model, hp.dec_d_model),
+                .attn_q = try WeightMatrix.fromTensorView(try g.requireTensor(fmtName(&name_buf, "dec.blocks.{d}.self_attn.q.weight", .{li})), hp.dec_d_model, hp.dec_d_model),
+                .attn_k = try WeightMatrix.fromTensorView(try g.requireTensor(fmtName(&name_buf, "dec.blocks.{d}.self_attn.k.weight", .{li})), kv_dim, hp.dec_d_model),
+                .attn_v = try WeightMatrix.fromTensorView(try g.requireTensor(fmtName(&name_buf, "dec.blocks.{d}.self_attn.v.weight", .{li})), kv_dim, hp.dec_d_model),
+                .attn_out = try WeightMatrix.fromTensorView(try g.requireTensor(fmtName(&name_buf, "dec.blocks.{d}.self_attn.out.weight", .{li})), hp.dec_d_model, hp.dec_d_model),
+                .self_q_norm = self_q_norm,
+                .self_k_norm = self_k_norm,
                 .cross_norm = cross_norm,
-                .cross_q = try WeightMatrix.fromTensorView(try g.requireTensor(fmtName(&name_buf, "dec.blk.{d}.cross_q.weight", .{li})), hp.dec_d_model, hp.dec_d_model),
-                .cross_k = try WeightMatrix.fromTensorView(try g.requireTensor(fmtName(&name_buf, "dec.blk.{d}.cross_k.weight", .{li})), kv_dim, cross_in_dim),
-                .cross_v = try WeightMatrix.fromTensorView(try g.requireTensor(fmtName(&name_buf, "dec.blk.{d}.cross_v.weight", .{li})), kv_dim, cross_in_dim),
-                .cross_out = try WeightMatrix.fromTensorView(try g.requireTensor(fmtName(&name_buf, "dec.blk.{d}.cross_out.weight", .{li})), hp.dec_d_model, hp.dec_d_model),
+                .cross_q = try WeightMatrix.fromTensorView(try g.requireTensor(fmtName(&name_buf, "dec.blocks.{d}.cross_attn.q.weight", .{li})), hp.dec_d_model, hp.dec_d_model),
+                .cross_k = try WeightMatrix.fromTensorView(try g.requireTensor(fmtName(&name_buf, "dec.blocks.{d}.cross_attn.k.weight", .{li})), cross_kv_dim, cross_in_dim),
+                .cross_v = try WeightMatrix.fromTensorView(try g.requireTensor(fmtName(&name_buf, "dec.blocks.{d}.cross_attn.v.weight", .{li})), cross_kv_dim, cross_in_dim),
+                .cross_out = try WeightMatrix.fromTensorView(try g.requireTensor(fmtName(&name_buf, "dec.blocks.{d}.cross_attn.out.weight", .{li})), hp.dec_d_model, hp.dec_d_model),
+                .cross_q_norm = cross_q_norm,
+                .cross_k_norm = cross_k_norm,
                 .ffn_norm = ffn_norm,
-                .ffn_gate = try WeightMatrix.fromTensorView(try g.requireTensor(fmtName(&name_buf, "dec.blk.{d}.ffn_gate.weight", .{li})), hp.dec_d_ff, hp.dec_d_model),
-                .ffn_up = try WeightMatrix.fromTensorView(try g.requireTensor(fmtName(&name_buf, "dec.blk.{d}.ffn_up.weight", .{li})), hp.dec_d_ff, hp.dec_d_model),
-                .ffn_down = try WeightMatrix.fromTensorView(try g.requireTensor(fmtName(&name_buf, "dec.blk.{d}.ffn_down.weight", .{li})), hp.dec_d_model, hp.dec_d_ff),
+                .ffn_gate = try WeightMatrix.fromTensorView(try g.requireTensor(fmtName(&name_buf, "dec.blocks.{d}.ffn.gate_proj.weight", .{li})), hp.dec_d_ff, hp.dec_d_model),
+                .ffn_up = try WeightMatrix.fromTensorView(try g.requireTensor(fmtName(&name_buf, "dec.blocks.{d}.ffn.up_proj.weight", .{li})), hp.dec_d_ff, hp.dec_d_model),
+                .ffn_down = try WeightMatrix.fromTensorView(try g.requireTensor(fmtName(&name_buf, "dec.blocks.{d}.ffn.down_proj.weight", .{li})), hp.dec_d_model, hp.dec_d_ff),
             };
             loaded_dec += 1;
         }
@@ -1108,7 +1254,6 @@ pub const CohereTranscribeModel = struct {
         self.allocator.free(self.dec_final_norm);
         for (self.dec_layers) |*l| l.deinit(self.allocator);
         self.allocator.free(self.dec_layers);
-        self.allocator.free(self.dec_token_embd);
         if (self.enc_proj_b) |b| self.allocator.free(b);
         self.allocator.free(self.enc_final_norm);
         for (self.enc_layers) |*l| l.deinit(self.allocator);
@@ -1170,6 +1315,30 @@ pub const CohereTranscribeModel = struct {
         defer mel.deinit(self.allocator);
         if (mel.n_frames == 0) return;
 
+        // Per-feature normalization (NeMo / Cohere `stt.frontend.normalize = per_feature`)
+        if (mel.n_frames > 1) {
+            const t_f: f64 = @floatFromInt(mel.n_frames);
+            const t_bessel: f64 = @floatFromInt(mel.n_frames - 1);
+            for (0..mel.n_mels) |f| {
+                var sum: f64 = 0.0;
+                for (0..mel.n_frames) |t| {
+                    sum += mel.data[t * mel.n_mels + f];
+                }
+                const mean = sum / t_f;
+                var sq_sum: f64 = 0.0;
+                for (0..mel.n_frames) |t| {
+                    const diff = @as(f64, mel.data[t * mel.n_mels + f]) - mean;
+                    sq_sum += diff * diff;
+                }
+                const inv_std: f32 = @floatCast(1.0 / (@sqrt(sq_sum / t_bessel) + 1e-5));
+                const mean_f32: f32 = @floatCast(mean);
+                for (0..mel.n_frames) |t| {
+                    const idx = t * mel.n_mels + f;
+                    mel.data[idx] = (mel.data[idx] - mean_f32) * inv_std;
+                }
+            }
+        }
+
         // 2. Pre-Encode DW-separable Conv2d subsampling -> [T', enc_d_model]
         const enc_out = try self.runPreEncode(mel.data, mel.n_frames, mel.n_mels);
         defer self.allocator.free(enc_out.data);
@@ -1190,8 +1359,8 @@ pub const CohereTranscribeModel = struct {
         }
 
         // 4. Precompute Cross-Attention K/V once per audio chunk
-        const kv_dim: usize = @as(usize, self.hp.dec_n_kv_heads) * @as(usize, self.hp.dec_head_dim);
-        const cross_total = self.hp.dec_n_layers * enc_out.t_len * kv_dim;
+        const cross_kv_dim: usize = @as(usize, self.hp.dec_cross_n_heads) * @as(usize, self.hp.dec_head_dim);
+        const cross_total = self.hp.dec_n_layers * enc_out.t_len * cross_kv_dim;
         const cross_k = try self.allocator.alloc(f32, cross_total);
         defer self.allocator.free(cross_k);
         const cross_v = try self.allocator.alloc(f32, cross_total);
@@ -1200,18 +1369,50 @@ pub const CohereTranscribeModel = struct {
 
         // 5. Autoregressive greedy decoding with KV-Cache reset per chunk
         self.dec_state.reset();
+
+        // Build prompt: `[decoder_start_token_id, <|startofcontext|>, <|startoftranscript|>, <|pnc|>, <|verbatim|>, auto_lang]`
+        // if special tokens exist in vocab, otherwise single-token `[decoder_start_token_id]`.
+        var prompt_buf: [6]u32 = undefined;
+        var prompt_len: usize = 1;
+        prompt_buf[0] = self.hp.decoder_start_token_id;
+        if (self.findToken("<|startofcontext|>")) |t_ctx| {
+            if (self.findToken("<|startoftranscript|>")) |t_sot| {
+                if (self.findToken("<|pnc|>")) |t_pnc| {
+                    if (self.findToken("<|verbatim|>")) |t_verb| {
+                        const t_lang: u32 = if (self.hp.auto_language_token_id > 0 and self.hp.auto_language_token_id < self.hp.vocab_size)
+                            self.hp.auto_language_token_id
+                        else
+                            self.findToken("<|en|>") orelse t_verb;
+                        prompt_buf = .{ self.hp.decoder_start_token_id, t_ctx, t_sot, t_pnc, t_verb, t_lang };
+                        prompt_len = 6;
+                    }
+                }
+            }
+        }
+
         const max_gen = @min(
             opts.max_tokens orelse self.hp.gen_max_length,
-            @as(u32, @intCast(self.dec_state.effective_max_seq - 1)),
+            @as(u32, @intCast(self.dec_state.effective_max_seq -| prompt_len)),
         );
 
-        var cur_tok: u32 = self.hp.decoder_start_token_id;
+        var next_tok: u32 = self.hp.eos_id;
+        for (prompt_buf[0..prompt_len], 0..) |ptok, pi| {
+            const need_logits = (pi + 1 == prompt_len);
+            next_tok = try self.decodeStep(ptok, enc_out.t_len, cross_k, cross_v, need_logits);
+        }
+
         for (0..max_gen) |_| {
-            const next_tok = try self.decodeStep(cur_tok, enc_out.t_len, cross_k, cross_v);
             if (next_tok == self.hp.eos_id) break;
             try out_tokens.append(allocator, next_tok);
-            cur_tok = next_tok;
+            next_tok = try self.decodeStep(next_tok, enc_out.t_len, cross_k, cross_v, true);
         }
+    }
+
+    fn findToken(self: *const CohereTranscribeModel, needle: []const u8) ?u32 {
+        for (self.vocab, 0..) |tok, i| {
+            if (std.mem.eql(u8, tok, needle)) return @intCast(i);
+        }
+        return null;
     }
 
     const PreEncodeResult = struct {
@@ -1235,11 +1436,11 @@ pub const CohereTranscribeModel = struct {
         var buf_a = try self.allocator.alloc(f32, c_sub * cur_h * cur_w);
         errdefer self.allocator.free(buf_a);
 
-        // Stage 0: conv0 ([1, T, F] -> [C, T1, F1]) + bias + ReLU
+        // Stage 0: conv.0 ([1, T, F] -> [C, T1, F1]) + bias + act
         kernels.conv2dF32(buf_a, mel_tf, self.pre_encode.conv0_w, self.pre_encode.conv0_b, 1, t_in, f_in, c_sub, k, k, s, s, pad, pad, false);
-        reluInPlace(buf_a);
+        if (self.hp.sub_act_silu) kernels.siluInPlace(buf_a) else reluInPlace(buf_a);
 
-        // Stages 1..(sub_n_stages - 1): DWConv2d + ReLU -> PW 1x1 Conv2d + bias + ReLU
+        // Stages 1..(sub_n_stages - 1): DWConv2d -> PW 1x1 Conv2d + bias + act
         for (self.pre_encode.stages) |stage| {
             if (cur_h + 2 * pad < k or cur_w + 2 * pad < k) {
                 self.allocator.free(buf_a);
@@ -1251,13 +1452,13 @@ pub const CohereTranscribeModel = struct {
             const dw_out = try self.allocator.alloc(f32, c_sub * next_h * next_w);
             defer self.allocator.free(dw_out);
 
-            depthwiseConv2dRelu(dw_out, buf_a, stage.dw_w, stage.dw_b, c_sub, cur_h, cur_w, k, k, s, s, pad, pad);
+            depthwiseConv2d(dw_out, buf_a, stage.dw_w, stage.dw_b, c_sub, cur_h, cur_w, k, k, s, s, pad, pad);
 
             const pw_out = try self.allocator.alloc(f32, c_sub * next_h * next_w);
             errdefer self.allocator.free(pw_out);
 
             kernels.conv2dF32(pw_out, dw_out, stage.pw_w, stage.pw_b, c_sub, next_h, next_w, c_sub, 1, 1, 1, 1, 0, 0, false);
-            reluInPlace(pw_out);
+            if (self.hp.sub_act_silu) kernels.siluInPlace(pw_out) else reluInPlace(pw_out);
 
             self.allocator.free(buf_a);
             buf_a = pw_out;
@@ -1311,15 +1512,15 @@ pub const CohereTranscribeModel = struct {
             rmsNormRows(scratch.norm_buf[0..td], x[0..td], t_len, d_model, w.ff1_norm, self.hp.enc_rms_eps);
             {
                 const p1 = scratch.maybePack(scratch.norm_buf[0..td], t_len, d_model, w.ff1_gate.needsPacked() or w.ff1_up.needsPacked());
-                w.ff1_gate.matMul(self.pool, scratch.ff_gate[0..tff], scratch.norm_buf[0..td], p1, t_len, null);
-                w.ff1_up.matMul(self.pool, scratch.ff_up[0..tff], scratch.norm_buf[0..td], p1, t_len, null);
+                w.ff1_gate.matMul(self.pool, scratch.ff_gate[0..tff], scratch.norm_buf[0..td], p1, t_len, w.ff1_gate_b);
+                w.ff1_up.matMul(self.pool, scratch.ff_up[0..tff], scratch.norm_buf[0..td], p1, t_len, w.ff1_up_b);
                 swigluInPlace(scratch.ff_gate[0..tff], scratch.ff_up[0..tff]);
                 const p2 = scratch.maybePack(scratch.ff_gate[0..tff], t_len, d_ff, w.ff1_down.needsPacked());
-                w.ff1_down.matMul(self.pool, scratch.proj_out[0..td], scratch.ff_gate[0..tff], p2, t_len, null);
+                w.ff1_down.matMul(self.pool, scratch.proj_out[0..td], scratch.ff_gate[0..tff], p2, t_len, w.ff1_down_b);
                 kernels.axpyF32(x[0..td], scratch.proj_out[0..td], self.hp.enc_ffn_scale);
             }
 
-            // 2. MHSA with NEOX RoPE + head-major online softmax
+            // 2. MHSA with QK-Norm + NEOX RoPE + head-major online softmax
             rmsNormRows(scratch.norm_buf[0..td], x[0..td], t_len, d_model, w.attn_norm, self.hp.enc_rms_eps);
             {
                 const pqkv = scratch.maybePack(scratch.norm_buf[0..td], t_len, d_model, w.attn_q.needsPacked() or w.attn_k.needsPacked() or w.attn_v.needsPacked());
@@ -1336,8 +1537,16 @@ pub const CohereTranscribeModel = struct {
                         const q_dst = scratch.q_hm[dst_off .. dst_off + head_dim];
                         const k_dst = scratch.k_hm[dst_off .. dst_off + head_dim];
                         const v_dst = scratch.v_hm[dst_off .. dst_off + head_dim];
-                        @memcpy(q_dst, scratch.q_buf[src_off .. src_off + head_dim]);
-                        @memcpy(k_dst, scratch.k_buf[src_off .. src_off + head_dim]);
+                        if (w.attn_q_norm) |qn| {
+                            kernels.rmsNorm(scratch.q_buf[src_off .. src_off + head_dim], q_dst, qn.ptr, self.hp.enc_rms_eps);
+                        } else {
+                            @memcpy(q_dst, scratch.q_buf[src_off .. src_off + head_dim]);
+                        }
+                        if (w.attn_k_norm) |kn| {
+                            kernels.rmsNorm(scratch.k_buf[src_off .. src_off + head_dim], k_dst, kn.ptr, self.hp.enc_rms_eps);
+                        } else {
+                            @memcpy(k_dst, scratch.k_buf[src_off .. src_off + head_dim]);
+                        }
                         @memcpy(v_dst, scratch.v_buf[src_off .. src_off + head_dim]);
                         kernels.ropeNeoxInPlace(q_dst, cos_r, sin_r);
                         kernels.ropeNeoxInPlace(k_dst, cos_r, sin_r);
@@ -1384,21 +1593,21 @@ pub const CohereTranscribeModel = struct {
                 }
 
                 const pout = scratch.maybePack(scratch.norm_buf[0..td], t_len, d_model, w.attn_out.needsPacked());
-                w.attn_out.matMul(self.pool, scratch.proj_out[0..td], scratch.norm_buf[0..td], pout, t_len, null);
+                w.attn_out.matMul(self.pool, scratch.proj_out[0..td], scratch.norm_buf[0..td], pout, t_len, w.attn_out_b);
                 kernels.axpyF32(x[0..td], scratch.proj_out[0..td], 1.0);
             }
 
-            // 3. Conv Module: RMSNorm -> PW1 -> GLU -> DWConv1d -> RMSNorm -> SiLU -> PW2 + res
+            // 3. Conv Module: RMSNorm -> PW1 -> GLU -> DWConv1d -> BatchNorm1d -> SiLU -> PW2 + res
             rmsNormRows(scratch.norm_buf[0..td], x[0..td], t_len, d_model, w.conv_norm, self.hp.enc_rms_eps);
             {
                 const ppw1 = scratch.maybePack(scratch.norm_buf[0..td], t_len, d_model, w.conv_pw1.needsPacked());
-                w.conv_pw1.matMul(self.pool, scratch.conv_pw1_buf[0..t2d], scratch.norm_buf[0..td], ppw1, t_len, null);
+                w.conv_pw1.matMul(self.pool, scratch.conv_pw1_buf[0..t2d], scratch.norm_buf[0..td], ppw1, t_len, w.conv_pw1_b);
                 gluFastExp(scratch.conv_glu_buf[0..td], scratch.conv_pw1_buf[0..t2d], t_len, d_model);
                 depthwiseConv1d(scratch.conv_dw_buf[0..td], scratch.conv_glu_buf[0..td], t_len, d_model, w.conv_dw_w, w.conv_dw_b, self.hp.enc_conv_kernel);
-                rmsNormRows(scratch.norm_buf[0..td], scratch.conv_dw_buf[0..td], t_len, d_model, w.conv_bn, self.hp.enc_rms_eps);
+                affineNormRows(scratch.norm_buf[0..td], scratch.conv_dw_buf[0..td], t_len, d_model, w.conv_bn_scale, w.conv_bn_shift);
                 kernels.siluInPlace(scratch.norm_buf[0..td]);
                 const ppw2 = scratch.maybePack(scratch.norm_buf[0..td], t_len, d_model, w.conv_pw2.needsPacked());
-                w.conv_pw2.matMul(self.pool, scratch.proj_out[0..td], scratch.norm_buf[0..td], ppw2, t_len, null);
+                w.conv_pw2.matMul(self.pool, scratch.proj_out[0..td], scratch.norm_buf[0..td], ppw2, t_len, w.conv_pw2_b);
                 kernels.axpyF32(x[0..td], scratch.proj_out[0..td], 1.0);
             }
 
@@ -1406,11 +1615,11 @@ pub const CohereTranscribeModel = struct {
             rmsNormRows(scratch.norm_buf[0..td], x[0..td], t_len, d_model, w.ff2_norm, self.hp.enc_rms_eps);
             {
                 const p1 = scratch.maybePack(scratch.norm_buf[0..td], t_len, d_model, w.ff2_gate.needsPacked() or w.ff2_up.needsPacked());
-                w.ff2_gate.matMul(self.pool, scratch.ff_gate[0..tff], scratch.norm_buf[0..td], p1, t_len, null);
-                w.ff2_up.matMul(self.pool, scratch.ff_up[0..tff], scratch.norm_buf[0..td], p1, t_len, null);
+                w.ff2_gate.matMul(self.pool, scratch.ff_gate[0..tff], scratch.norm_buf[0..td], p1, t_len, w.ff2_gate_b);
+                w.ff2_up.matMul(self.pool, scratch.ff_up[0..tff], scratch.norm_buf[0..td], p1, t_len, w.ff2_up_b);
                 swigluInPlace(scratch.ff_gate[0..tff], scratch.ff_up[0..tff]);
                 const p2 = scratch.maybePack(scratch.ff_gate[0..tff], t_len, d_ff, w.ff2_down.needsPacked());
-                w.ff2_down.matMul(self.pool, scratch.proj_out[0..td], scratch.ff_gate[0..tff], p2, t_len, null);
+                w.ff2_down.matMul(self.pool, scratch.proj_out[0..td], scratch.ff_gate[0..tff], p2, t_len, w.ff2_down_b);
                 kernels.axpyF32(x[0..td], scratch.proj_out[0..td], self.hp.enc_ffn_scale);
             }
         }
@@ -1421,7 +1630,7 @@ pub const CohereTranscribeModel = struct {
     }
 
     /// Precompute Cross-Attention K and V once per audio chunk, stored head-major
-    /// `[layer, kv_head, t_enc, dec_head_dim]`.
+    /// `[layer, cross_head, t_enc, dec_head_dim]`.
     fn precomputeCrossKv(
         self: *CohereTranscribeModel,
         enc_out: []const f32,
@@ -1429,7 +1638,7 @@ pub const CohereTranscribeModel = struct {
         cross_k: []f32,
         cross_v: []f32,
     ) !void {
-        const n_kv: usize = self.hp.dec_n_kv_heads;
+        const n_kv: usize = self.hp.dec_cross_n_heads;
         const hd: usize = self.hp.dec_head_dim;
         const kv_dim = n_kv * hd;
         const layer_stride = t_enc * kv_dim;
@@ -1450,7 +1659,11 @@ pub const CohereTranscribeModel = struct {
                 for (0..n_kv) |kvh| {
                     const src_off = t * kv_dim + kvh * hd;
                     const dst_off = kvh * head_stride + t * hd;
-                    @memcpy(dst_k[dst_off .. dst_off + hd], tmp_k[src_off .. src_off + hd]);
+                    if (w.cross_k_norm) |kn| {
+                        kernels.rmsNorm(tmp_k[src_off .. src_off + hd], dst_k[dst_off .. dst_off + hd], kn.ptr, self.hp.dec_rms_eps);
+                    } else {
+                        @memcpy(dst_k[dst_off .. dst_off + hd], tmp_k[src_off .. src_off + hd]);
+                    }
                     @memcpy(dst_v[dst_off .. dst_off + hd], tmp_v[src_off .. src_off + hd]);
                 }
             }
@@ -1464,6 +1677,7 @@ pub const CohereTranscribeModel = struct {
         t_enc: usize,
         cross_k: []const f32,
         cross_v: []const f32,
+        compute_logits: bool,
     ) !u32 {
         const pos = self.dec_state.kv_len;
         if (pos >= self.dec_state.effective_max_seq) return error.ContextExceeded;
@@ -1473,13 +1687,14 @@ pub const CohereTranscribeModel = struct {
         const d_ff: usize = self.hp.dec_d_ff;
         const n_heads: usize = self.hp.dec_n_heads;
         const n_kv: usize = self.hp.dec_n_kv_heads;
+        const n_cross_kv: usize = self.hp.dec_cross_n_heads;
         const hd: usize = self.hp.dec_head_dim;
         const heads_per_kv = n_heads / n_kv;
+        const heads_per_cross_kv = n_heads / n_cross_kv;
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
 
         const ds = &self.dec_state;
-        const emb_off = @as(usize, token_id) * d_model;
-        @memcpy(ds.x, self.dec_token_embd[emb_off .. emb_off + d_model]);
+        try lookupEmbedding(self.dec_token_embd, token_id, ds.x);
 
         const cos_r = self.dec_rope.cosRow(pos);
         const sin_r = self.dec_rope.sinRow(pos);
@@ -1487,10 +1702,10 @@ pub const CohereTranscribeModel = struct {
         const self_head_stride = ds.effective_max_seq * hd;
         const self_layer_stride = n_kv * self_head_stride;
         const cross_head_stride = t_enc * hd;
-        const cross_layer_stride = n_kv * cross_head_stride;
+        const cross_layer_stride = n_cross_kv * cross_head_stride;
 
         for (self.dec_layers, 0..) |*w, li| {
-            // 1. Self-Attention (GQA + NEOX RoPE + KV-Cache)
+            // 1. Self-Attention (GQA + QK-Norm + NEOX RoPE + KV-Cache)
             kernels.rmsNorm(ds.x, ds.norm, w.attn_norm.ptr, self.hp.dec_rms_eps);
             {
                 const pqkv = ds.maybePack(ds.norm, d_model, w.attn_q.needsPacked() or w.attn_k.needsPacked() or w.attn_v.needsPacked());
@@ -1498,14 +1713,17 @@ pub const CohereTranscribeModel = struct {
                 w.attn_k.matMul(self.pool, ds.k_step, ds.norm, pqkv, 1, null);
                 w.attn_v.matMul(self.pool, ds.v_step, ds.norm, pqkv, 1, null);
 
-                // Apply RoPE to Q and K, and store K/V into self-attention cache
+                // Apply QK-Norm + RoPE to Q and K, and store K/V into self-attention cache
                 for (0..n_heads) |h| {
-                    kernels.ropeNeoxInPlace(ds.q[h * hd ..][0..hd], cos_r, sin_r);
+                    const q_h = ds.q[h * hd ..][0..hd];
+                    if (w.self_q_norm) |qn| kernels.rmsNorm(q_h, q_h, qn.ptr, self.hp.dec_rms_eps);
+                    kernels.ropeNeoxInPlace(q_h, cos_r, sin_r);
                 }
                 const sk_layer = ds.self_k[li * self_layer_stride .. (li + 1) * self_layer_stride];
                 const sv_layer = ds.self_v[li * self_layer_stride .. (li + 1) * self_layer_stride];
                 for (0..n_kv) |kvh| {
                     const k_vec = ds.k_step[kvh * hd ..][0..hd];
+                    if (w.self_k_norm) |kn| kernels.rmsNorm(k_vec, k_vec, kn.ptr, self.hp.dec_rms_eps);
                     kernels.ropeNeoxInPlace(k_vec, cos_r, sin_r);
                     const cache_off = kvh * self_head_stride + pos * hd;
                     @memcpy(sk_layer[cache_off .. cache_off + hd], k_vec);
@@ -1532,7 +1750,7 @@ pub const CohereTranscribeModel = struct {
                 kernels.axpyF32(ds.x, ds.proj, 1.0);
             }
 
-            // 2. Cross-Attention (GQA over precomputed cross_k / cross_v)
+            // 2. Cross-Attention (QK-Norm over precomputed cross_k / cross_v)
             kernels.rmsNorm(ds.x, ds.norm, w.cross_norm.ptr, self.hp.dec_rms_eps);
             {
                 const pq = ds.maybePack(ds.norm, d_model, w.cross_q.needsPacked());
@@ -1541,11 +1759,13 @@ pub const CohereTranscribeModel = struct {
                 const ck_layer = cross_k[li * cross_layer_stride .. (li + 1) * cross_layer_stride];
                 const cv_layer = cross_v[li * cross_layer_stride .. (li + 1) * cross_layer_stride];
                 for (0..n_heads) |h| {
-                    const kvh = h / heads_per_kv;
+                    const q_h = ds.q[h * hd ..][0..hd];
+                    if (w.cross_q_norm) |qn| kernels.rmsNorm(q_h, q_h, qn.ptr, self.hp.dec_rms_eps);
+                    const kvh = h / heads_per_cross_kv;
                     const k_h = ck_layer[kvh * cross_head_stride ..][0..cross_head_stride];
                     const v_h = cv_layer[kvh * cross_head_stride ..][0..cross_head_stride];
                     singleQueryOnlineSoftmax(
-                        ds.q[h * hd ..][0..hd],
+                        q_h,
                         k_h,
                         v_h,
                         ds.attn_out[h * hd ..][0..hd],
@@ -1574,6 +1794,7 @@ pub const CohereTranscribeModel = struct {
         }
 
         ds.kv_len = pos + 1;
+        if (!compute_logits) return self.hp.eos_id;
 
         // Final RMSNorm -> lm_head -> deterministic argmax
         kernels.rmsNorm(ds.x, ds.norm, self.dec_final_norm.ptr, self.hp.dec_rms_eps);
@@ -1591,6 +1812,8 @@ pub const CohereTranscribeModel = struct {
             if (tid == self.hp.decoder_start_token_id or tid == self.hp.eos_id) continue;
             if (tid >= self.vocab.len) continue;
             const piece = self.vocab[tid];
+            if (piece.len >= 4 and std.mem.startsWith(u8, piece, "<|") and std.mem.endsWith(u8, piece, "|>")) continue;
+            if (std.mem.eql(u8, piece, "<pad>") or std.mem.eql(u8, piece, "<unk>")) continue;
             var i: usize = 0;
             while (i < piece.len) {
                 if (i + 3 <= piece.len and std.mem.eql(u8, piece[i .. i + 3], sp_space)) {
@@ -1607,6 +1830,41 @@ pub const CohereTranscribeModel = struct {
         return out.toOwnedSlice(allocator);
     }
 };
+
+fn lookupEmbedding(wm: WeightMatrix, token_id: u32, dst: []f32) !void {
+    const row: usize = token_id;
+    const cols: usize = wm.in_dim;
+    std.debug.assert(dst.len == cols);
+    switch (wm.data) {
+        .f32 => |ptr| {
+            const off = row * cols;
+            @memcpy(dst, ptr[off .. off + cols]);
+        },
+        .f16 => |ptr| {
+            const off = row * cols;
+            for (0..cols) |i| {
+                dst[i] = @floatCast(ptr[off + i]);
+            }
+        },
+        .q8_0 => |blocks| {
+            const n_blocks = cols / 32;
+            const row_blocks = blocks[row * n_blocks ..][0..n_blocks];
+            for (row_blocks, 0..) |blk, bi| {
+                const scale: f32 = @floatCast(blk.d);
+                const out = dst[bi * 32 ..][0..32];
+                for (0..32) |k| {
+                    out[k] = scale * @as(f32, @floatFromInt(blk.qs[k]));
+                }
+            }
+        },
+        else => return error.UnsupportedDtype,
+    }
+}
+
+fn optF32(allocator: std.mem.Allocator, g: *const gguf.GenericGguf, name: []const u8) !?[]f32 {
+    if (g.getTensor(name)) |tv| return try tv.copyToF32(allocator);
+    return null;
+}
 
 fn fmtName(buf: []u8, comptime fmt: []const u8, args: anytype) []const u8 {
     return std.fmt.bufPrint(buf, fmt, args) catch unreachable;
@@ -1756,41 +2014,43 @@ fn buildTinyCohereV2Gguf(allocator: std.mem.Allocator, arch: []const u8) ![]u8 {
     const kv_dim: u64 = n_kv_heads * head_dim;
     const sub_c: u64 = 4;
     const sub_k: u64 = 3;
-    const sub_stages: u64 = 2;
     const n_mels: u64 = 8;
     const f_out: u64 = 2; // 8 -> 4 -> 2
     const conv_k: u64 = 3;
     const vocab: u64 = 32;
 
     try b.addString("general.architecture", arch);
-    try b.addU32("stt.cohere_v2.enc_n_layers", 1);
-    try b.addU32("stt.cohere_v2.enc_d_model", @intCast(d_model));
-    try b.addU32("stt.cohere_v2.enc_n_heads", @intCast(n_heads));
-    try b.addU32("stt.cohere_v2.enc_head_dim", @intCast(head_dim));
-    try b.addU32("stt.cohere_v2.enc_d_ff", @intCast(d_ff));
-    try b.addF32("stt.cohere_v2.enc_ffn_scale", 0.5);
-    try b.addF32("stt.cohere_v2.enc_rms_eps", 1e-5);
-    try b.addF32("stt.cohere_v2.enc_rope_theta", 10000.0);
-    try b.addU32("stt.cohere_v2.enc_conv_kernel", @intCast(conv_k));
-    try b.addU32("stt.cohere_v2.sub_channels", @intCast(sub_c));
-    try b.addU32("stt.cohere_v2.sub_kernel", @intCast(sub_k));
-    try b.addU32("stt.cohere_v2.sub_stride", 2);
-    try b.addU32("stt.cohere_v2.sub_n_stages", @intCast(sub_stages));
-    try b.addU32("stt.cohere_v2.n_mels", @intCast(n_mels));
-    try b.addU32("stt.cohere_v2.dec_n_layers", 1);
-    try b.addU32("stt.cohere_v2.dec_d_model", @intCast(d_model));
-    try b.addU32("stt.cohere_v2.dec_n_heads", @intCast(n_heads));
-    try b.addU32("stt.cohere_v2.dec_n_kv_heads", @intCast(n_kv_heads));
-    try b.addU32("stt.cohere_v2.dec_head_dim", @intCast(head_dim));
-    try b.addU32("stt.cohere_v2.dec_d_ff", @intCast(d_ff));
-    try b.addF32("stt.cohere_v2.dec_rms_eps", 1e-5);
-    try b.addF32("stt.cohere_v2.dec_rope_theta", 10000.0);
-    try b.addU32("stt.cohere_v2.dec_max_pos", 32);
-    try b.addU32("stt.cohere_v2.vocab_size", @intCast(vocab));
+    try b.addU32("stt.cohere_v2.encoder.n_layers", 1);
+    try b.addU32("stt.cohere_v2.encoder.d_model", @intCast(d_model));
+    try b.addU32("stt.cohere_v2.encoder.n_heads", @intCast(n_heads));
+    try b.addU32("stt.cohere_v2.encoder.head_dim", @intCast(head_dim));
+    try b.addU32("stt.cohere_v2.encoder.d_ff", @intCast(d_ff));
+    try b.addF32("stt.cohere_v2.encoder.ffn_residual_scale", 0.5);
+    try b.addF32("stt.cohere_v2.encoder.rms_norm_eps", 1e-5);
+    try b.addF32("stt.cohere_v2.encoder.rope_theta", 10000.0);
+    try b.addU32("stt.cohere_v2.encoder.conv_kernel", @intCast(conv_k));
+    try b.addF32("stt.cohere_v2.encoder.conv_bn_eps", 1e-5);
+    try b.addU32("stt.cohere_v2.encoder.subsampling_channels", @intCast(sub_c));
+    try b.addU32("stt.cohere_v2.encoder.subsampling_kernel", @intCast(sub_k));
+    try b.addU32("stt.cohere_v2.encoder.subsampling_stride", 2);
+    try b.addU32("stt.cohere_v2.encoder.subsampling_factor", 4); // 2 stages
+    try b.addString("stt.cohere_v2.encoder.subsampling_act", "silu");
+    try b.addU32("stt.cohere_v2.encoder.num_mel_bins", @intCast(n_mels));
+    try b.addU32("stt.cohere_v2.decoder.n_layers", 1);
+    try b.addU32("stt.cohere_v2.decoder.d_model", @intCast(d_model));
+    try b.addU32("stt.cohere_v2.decoder.n_heads", @intCast(n_heads));
+    try b.addU32("stt.cohere_v2.decoder.n_kv_heads", @intCast(n_kv_heads));
+    try b.addU32("stt.cohere_v2.decoder.cross_n_heads", @intCast(n_heads));
+    try b.addU32("stt.cohere_v2.decoder.head_dim", @intCast(head_dim));
+    try b.addU32("stt.cohere_v2.decoder.d_ff", @intCast(d_ff));
+    try b.addF32("stt.cohere_v2.decoder.rms_norm_eps", 1e-5);
+    try b.addF32("stt.cohere_v2.decoder.rope_theta", 10000.0);
+    try b.addU32("stt.cohere_v2.decoder.max_position_embeddings", 32);
+    try b.addU32("stt.cohere_v2.decoder.vocab_size", @intCast(vocab));
     try b.addU32("stt.cohere_v2.decoder_start_token_id", 1);
-    try b.addU32("stt.cohere_v2.gen_max_length", 6);
-    try b.addU32("stt.cohere_v2.eos_id", 2);
-    try b.addF32("stt.cohere_v2.chunk_max_audio_clip_s", 30.0);
+    try b.addU32("stt.cohere_v2.generation.max_length", 6);
+    try b.addU32("tokenizer.ggml.eos_token_id", 2);
+    try b.addF32("stt.cohere_v2.chunk.max_audio_clip_s", 35.0);
 
     var tok_strs: [32][]const u8 = undefined;
     tok_strs[0] = "<pad>";
@@ -1801,55 +2061,60 @@ fn buildTinyCohereV2Gguf(allocator: std.mem.Allocator, arch: []const u8) ![]u8 {
     for (5..32) |i| tok_strs[i] = "\xe2\x96\x81tok";
     try b.addTokenArray(&tok_strs);
 
-    // Pre-encode
-    try b.addTensorF32("enc.pre_encode.conv0.weight", &.{ sub_k, sub_k, 1, sub_c }, 1);
-    try b.addTensorF32("enc.pre_encode.conv0.bias", &.{sub_c}, 2);
-    try b.addTensorF32("enc.pre_encode.stage.1.dw.weight", &.{ sub_k, sub_k, 1, sub_c }, 3);
-    try b.addTensorF32("enc.pre_encode.stage.1.dw.bias", &.{sub_c}, 4);
-    try b.addTensorF32("enc.pre_encode.stage.1.pw.weight", &.{ 1, 1, sub_c, sub_c }, 5);
-    try b.addTensorF32("enc.pre_encode.stage.1.pw.bias", &.{sub_c}, 6);
+    // Pre-encode (canonical handy-computer names)
+    try b.addTensorF32("enc.pre_encode.conv.0.weight", &.{ sub_k, sub_k, 1, sub_c }, 1);
+    try b.addTensorF32("enc.pre_encode.conv.0.bias", &.{sub_c}, 2);
+    try b.addTensorF32("enc.pre_encode.conv.2.weight", &.{ sub_k, sub_k, 1, sub_c }, 3);
+    try b.addTensorF32("enc.pre_encode.conv.2.bias", &.{sub_c}, 4);
+    try b.addTensorF32("enc.pre_encode.conv.3.weight", &.{ 1, 1, sub_c, sub_c }, 5);
+    try b.addTensorF32("enc.pre_encode.conv.3.bias", &.{sub_c}, 6);
     try b.addTensorF32("enc.pre_encode.out.weight", &.{ sub_c * f_out, d_model }, 7);
     try b.addTensorF32("enc.pre_encode.out.bias", &.{d_model}, 8);
 
     // Encoder layer 0
-    try b.addTensorOnes("enc.blk.0.ff1_norm.weight", d_model);
-    try b.addTensorF32("enc.blk.0.ff1_gate.weight", &.{ d_model, d_ff }, 10);
-    try b.addTensorF32("enc.blk.0.ff1_up.weight", &.{ d_model, d_ff }, 11);
-    try b.addTensorF32("enc.blk.0.ff1_down.weight", &.{ d_ff, d_model }, 12);
-    try b.addTensorOnes("enc.blk.0.attn_norm.weight", d_model);
-    try b.addTensorF32("enc.blk.0.attn_q.weight", &.{ d_model, d_model }, 13);
-    try b.addTensorF32("enc.blk.0.attn_k.weight", &.{ d_model, d_model }, 14);
-    try b.addTensorF32("enc.blk.0.attn_v.weight", &.{ d_model, d_model }, 15);
-    try b.addTensorF32("enc.blk.0.attn_out.weight", &.{ d_model, d_model }, 16);
-    try b.addTensorOnes("enc.blk.0.conv_norm.weight", d_model);
-    try b.addTensorF32("enc.blk.0.conv_pw1.weight", &.{ d_model, 2 * d_model }, 17);
-    try b.addTensorF32("enc.blk.0.conv_dw.weight", &.{ conv_k, d_model }, 18);
-    try b.addTensorOnes("enc.blk.0.conv_bn.weight", d_model);
-    try b.addTensorF32("enc.blk.0.conv_pw2.weight", &.{ d_model, d_model }, 19);
-    try b.addTensorOnes("enc.blk.0.ff2_norm.weight", d_model);
-    try b.addTensorF32("enc.blk.0.ff2_gate.weight", &.{ d_model, d_ff }, 20);
-    try b.addTensorF32("enc.blk.0.ff2_up.weight", &.{ d_model, d_ff }, 21);
-    try b.addTensorF32("enc.blk.0.ff2_down.weight", &.{ d_ff, d_model }, 22);
+    try b.addTensorOnes("enc.blocks.0.norm_ff1.weight", d_model);
+    try b.addTensorF32("enc.blocks.0.ff1.gate_proj.weight", &.{ d_model, d_ff }, 10);
+    try b.addTensorF32("enc.blocks.0.ff1.up_proj.weight", &.{ d_model, d_ff }, 11);
+    try b.addTensorF32("enc.blocks.0.ff1.down_proj.weight", &.{ d_ff, d_model }, 12);
+    try b.addTensorOnes("enc.blocks.0.norm_attn.weight", d_model);
+    try b.addTensorF32("enc.blocks.0.attn.linear_q.weight", &.{ d_model, d_model }, 13);
+    try b.addTensorF32("enc.blocks.0.attn.linear_k.weight", &.{ d_model, d_model }, 14);
+    try b.addTensorF32("enc.blocks.0.attn.linear_v.weight", &.{ d_model, d_model }, 15);
+    try b.addTensorF32("enc.blocks.0.attn.linear_out.weight", &.{ d_model, d_model }, 16);
+    try b.addTensorOnes("enc.blocks.0.attn.q_norm.weight", head_dim);
+    try b.addTensorOnes("enc.blocks.0.attn.k_norm.weight", head_dim);
+    try b.addTensorOnes("enc.blocks.0.norm_conv.weight", d_model);
+    try b.addTensorF32("enc.blocks.0.conv.pointwise1.weight", &.{ d_model, 2 * d_model }, 17);
+    try b.addTensorF32("enc.blocks.0.conv.depthwise.weight", &.{ conv_k, 1, d_model }, 18);
+    try b.addTensorOnes("enc.blocks.0.conv.bn.weight", d_model);
+    try b.addTensorF32("enc.blocks.0.conv.pointwise2.weight", &.{ d_model, d_model }, 19);
+    try b.addTensorOnes("enc.blocks.0.norm_ff2.weight", d_model);
+    try b.addTensorF32("enc.blocks.0.ff2.gate_proj.weight", &.{ d_model, d_ff }, 20);
+    try b.addTensorF32("enc.blocks.0.ff2.up_proj.weight", &.{ d_model, d_ff }, 21);
+    try b.addTensorF32("enc.blocks.0.ff2.down_proj.weight", &.{ d_ff, d_model }, 22);
     try b.addTensorOnes("enc.final_norm.weight", d_model);
 
     // Decoder
-    try b.addTensorF32("dec.token_embd.weight", &.{ d_model, vocab }, 30);
-    try b.addTensorOnes("dec.blk.0.attn_norm.weight", d_model);
-    try b.addTensorF32("dec.blk.0.attn_q.weight", &.{ d_model, d_model }, 31);
-    try b.addTensorF32("dec.blk.0.attn_k.weight", &.{ d_model, kv_dim }, 32);
-    try b.addTensorF32("dec.blk.0.attn_v.weight", &.{ d_model, kv_dim }, 33);
-    try b.addTensorF32("dec.blk.0.attn_out.weight", &.{ d_model, d_model }, 34);
-    try b.addTensorOnes("dec.blk.0.cross_norm.weight", d_model);
-    try b.addTensorF32("dec.blk.0.cross_q.weight", &.{ d_model, d_model }, 35);
-    try b.addTensorF32("dec.blk.0.cross_k.weight", &.{ d_model, kv_dim }, 36);
-    try b.addTensorF32("dec.blk.0.cross_v.weight", &.{ d_model, kv_dim }, 37);
-    try b.addTensorF32("dec.blk.0.cross_out.weight", &.{ d_model, d_model }, 38);
-    try b.addTensorOnes("dec.blk.0.ffn_norm.weight", d_model);
-    try b.addTensorF32("dec.blk.0.ffn_gate.weight", &.{ d_model, d_ff }, 39);
-    try b.addTensorF32("dec.blk.0.ffn_up.weight", &.{ d_model, d_ff }, 40);
-    try b.addTensorF32("dec.blk.0.ffn_down.weight", &.{ d_ff, d_model }, 41);
+    try b.addTensorF32("dec.embed.token.weight", &.{ d_model, vocab }, 30);
+    try b.addTensorOnes("dec.blocks.0.norm_self.weight", d_model);
+    try b.addTensorF32("dec.blocks.0.self_attn.q.weight", &.{ d_model, d_model }, 31);
+    try b.addTensorF32("dec.blocks.0.self_attn.k.weight", &.{ d_model, kv_dim }, 32);
+    try b.addTensorF32("dec.blocks.0.self_attn.v.weight", &.{ d_model, kv_dim }, 33);
+    try b.addTensorF32("dec.blocks.0.self_attn.out.weight", &.{ d_model, d_model }, 34);
+    try b.addTensorOnes("dec.blocks.0.self_attn.q_norm.weight", head_dim);
+    try b.addTensorOnes("dec.blocks.0.self_attn.k_norm.weight", head_dim);
+    try b.addTensorOnes("dec.blocks.0.norm_cross.weight", d_model);
+    try b.addTensorF32("dec.blocks.0.cross_attn.q.weight", &.{ d_model, d_model }, 35);
+    try b.addTensorF32("dec.blocks.0.cross_attn.k.weight", &.{ d_model, d_model }, 36);
+    try b.addTensorF32("dec.blocks.0.cross_attn.v.weight", &.{ d_model, d_model }, 37);
+    try b.addTensorF32("dec.blocks.0.cross_attn.out.weight", &.{ d_model, d_model }, 38);
+    try b.addTensorOnes("dec.blocks.0.cross_attn.q_norm.weight", head_dim);
+    try b.addTensorOnes("dec.blocks.0.cross_attn.k_norm.weight", head_dim);
+    try b.addTensorOnes("dec.blocks.0.norm_ff.weight", d_model);
+    try b.addTensorF32("dec.blocks.0.ffn.gate_proj.weight", &.{ d_model, d_ff }, 39);
+    try b.addTensorF32("dec.blocks.0.ffn.up_proj.weight", &.{ d_model, d_ff }, 40);
+    try b.addTensorF32("dec.blocks.0.ffn.down_proj.weight", &.{ d_ff, d_model }, 41);
     try b.addTensorOnes("dec.final_norm.weight", d_model);
-    try b.addTensorF32("dec.lm_head.weight", &.{ d_model, vocab }, 42);
 
     return b.finish();
 }

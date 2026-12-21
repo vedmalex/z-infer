@@ -154,13 +154,24 @@ pub const Qwen3AsrHParams = struct {
     dec_vocab_size: u32 = 151936,
     dec_max_position_embeddings: u32 = 65536,
 
-    // Special token IDs
+    // Special & chat-template token IDs
     audio_token_id: u32 = 151676,
     audio_start_id: u32 = 151669,
     audio_end_id: u32 = 151670,
     eos_token_id: u32 = 151645,
     im_start_id: u32 = 151644,
     im_end_id: u32 = 151645,
+    system_token_id: u32 = 8948,
+    user_token_id: u32 = 872,
+    assistant_token_id: u32 = 77091,
+    newline_token_id: u32 = 198,
+
+    fn findTokenId(tokens: []const []const u8, piece: []const u8) ?u32 {
+        for (tokens, 0..) |t, i| {
+            if (std.mem.eql(u8, t, piece)) return @intCast(i);
+        }
+        return null;
+    }
 
     pub fn fromGguf(g: *const gguf.GenericGguf) !Qwen3AsrHParams {
         const arch = g.getString("general.architecture") orelse return error.UnsupportedArchitecture;
@@ -168,30 +179,42 @@ pub const Qwen3AsrHParams = struct {
             return error.UnsupportedArchitecture;
         }
 
+        const eos_id = g.getU32("tokenizer.ggml.eos_token_id", 151645);
+        const im_start_id = findTokenId(g.tokens, "<|im_start|>") orelse 151644;
+        const im_end_id = findTokenId(g.tokens, "<|im_end|>") orelse eos_id;
+        const system_id = findTokenId(g.tokens, "system") orelse 8948;
+        const user_id = findTokenId(g.tokens, "user") orelse 872;
+        const assistant_id = findTokenId(g.tokens, "assistant") orelse 77091;
+        const newline_id = findTokenId(g.tokens, "\xC4\x8A") orelse 198; // GPT-2 BPE 'Ċ' (U+010A) -> '\n'
+
         const hp = Qwen3AsrHParams{
-            .enc_n_layers = g.getU32("stt.qwen3_asr.enc_n_layers", 18),
-            .enc_d_model = g.getU32("stt.qwen3_asr.enc_d_model", 896),
-            .enc_n_heads = g.getU32("stt.qwen3_asr.enc_n_heads", 14),
-            .enc_ffn_dim = g.getU32("stt.qwen3_asr.enc_ffn_dim", 3584),
-            .enc_downsample_hidden = g.getU32("stt.qwen3_asr.enc_downsample_hidden", 480),
-            .enc_output_dim = g.getU32("stt.qwen3_asr.enc_output_dim", 1024),
-            .enc_num_mel_bins = g.getU32("stt.qwen3_asr.enc_num_mel_bins", 128),
-            .dec_n_layers = g.getU32("stt.qwen3_asr.dec_n_layers", 28),
-            .dec_hidden = g.getU32("stt.qwen3_asr.dec_hidden", 1024),
-            .dec_intermediate = g.getU32("stt.qwen3_asr.dec_intermediate", 3072),
-            .dec_n_heads = g.getU32("stt.qwen3_asr.dec_n_heads", 16),
-            .dec_n_kv_heads = g.getU32("stt.qwen3_asr.dec_n_kv_heads", 8),
-            .dec_head_dim = g.getU32("stt.qwen3_asr.dec_head_dim", 128),
-            .dec_rms_norm_eps = g.getF32("stt.qwen3_asr.dec_rms_norm_eps", 1e-6),
-            .dec_rope_theta = g.getF32("stt.qwen3_asr.dec_rope_theta", 1_000_000.0),
-            .dec_vocab_size = g.getU32("stt.qwen3_asr.dec_vocab_size", 151936),
-            .dec_max_position_embeddings = g.getU32("stt.qwen3_asr.dec_max_position_embeddings", 65536),
+            .enc_n_layers = g.getU32("stt.qwen3_asr.encoder.n_layers", 18),
+            .enc_d_model = g.getU32("stt.qwen3_asr.encoder.d_model", 896),
+            .enc_n_heads = g.getU32("stt.qwen3_asr.encoder.n_heads", 14),
+            .enc_ffn_dim = g.getU32("stt.qwen3_asr.encoder.ffn_dim", 3584),
+            .enc_downsample_hidden = g.getU32("stt.qwen3_asr.encoder.downsample_hidden", 480),
+            .enc_output_dim = g.getU32("stt.qwen3_asr.encoder.output_dim", 1024),
+            .enc_num_mel_bins = g.getU32("stt.qwen3_asr.encoder.num_mel_bins", g.getU32("stt.frontend.num_mels", 128)),
+            .dec_n_layers = g.getU32("stt.qwen3_asr.decoder.n_layers", 28),
+            .dec_hidden = g.getU32("stt.qwen3_asr.decoder.hidden_size", 1024),
+            .dec_intermediate = g.getU32("stt.qwen3_asr.decoder.intermediate_size", 3072),
+            .dec_n_heads = g.getU32("stt.qwen3_asr.decoder.n_heads", 16),
+            .dec_n_kv_heads = g.getU32("stt.qwen3_asr.decoder.n_kv_heads", 8),
+            .dec_head_dim = g.getU32("stt.qwen3_asr.decoder.head_dim", 128),
+            .dec_rms_norm_eps = g.getF32("stt.qwen3_asr.decoder.rms_norm_eps", 1e-6),
+            .dec_rope_theta = g.getF32("stt.qwen3_asr.decoder.rope_theta", 1_000_000.0),
+            .dec_vocab_size = g.getU32("stt.qwen3_asr.decoder.vocab_size", 151936),
+            .dec_max_position_embeddings = g.getU32("stt.qwen3_asr.decoder.max_position_embeddings", 65536),
             .audio_token_id = g.getU32("stt.qwen3_asr.audio_token_id", 151676),
-            .audio_start_id = g.getU32("stt.qwen3_asr.audio_start_id", 151669),
-            .audio_end_id = g.getU32("stt.qwen3_asr.audio_end_id", 151670),
-            .eos_token_id = g.getU32("stt.qwen3_asr.eos_token_id", 151645),
-            .im_start_id = g.getU32("stt.qwen3_asr.im_start_id", 151644),
-            .im_end_id = g.getU32("stt.qwen3_asr.im_end_id", 151645),
+            .audio_start_id = g.getU32("stt.qwen3_asr.audio_start_token_id", 151669),
+            .audio_end_id = g.getU32("stt.qwen3_asr.audio_end_token_id", 151670),
+            .eos_token_id = eos_id,
+            .im_start_id = im_start_id,
+            .im_end_id = im_end_id,
+            .system_token_id = system_id,
+            .user_token_id = user_id,
+            .assistant_token_id = assistant_id,
+            .newline_token_id = newline_id,
         };
 
         if (hp.enc_n_layers == 0 or hp.enc_d_model == 0 or hp.enc_n_heads == 0 or
@@ -343,8 +366,14 @@ pub const Qwen3AsrModel = struct {
 
         const hp = try Qwen3AsrHParams.fromGguf(&g);
 
-        // Build Whisper 128-mel (or enc_num_mel_bins) filterbank once at init
-        const mel_filters = try audio.buildMelFilterbank(
+        // Load precomputed mel filterbank from GGUF if present, otherwise build Whisper Slaney filterbank
+        const expected_mel_len: usize = @as(usize, hp.enc_num_mel_bins) * 201;
+        const mel_filters = if (g.getTensor("frontend.mel_filterbank")) |tv| blk: {
+            const buf = try tv.copyToF32(allocator);
+            errdefer allocator.free(buf);
+            if (buf.len != expected_mel_len) return error.InvalidShape;
+            break :blk buf;
+        } else try audio.buildMelFilterbank(
             allocator,
             16000,
             400,
@@ -626,9 +655,27 @@ pub const Qwen3AsrModel = struct {
         const n_audio = enc_res.n_tokens;
         const hidden_dim: usize = self.hp.dec_hidden;
 
-        // Prompt wrapper: [im_start, audio_start] + audio_embs + [audio_end, im_end]
-        const prefix_ids = [_]u32{ self.hp.im_start_id, self.hp.audio_start_id };
-        const suffix_ids = [_]u32{ self.hp.audio_end_id, self.hp.im_end_id };
+        // Exact Qwen3-ASR chat-template prompt:
+        // <|im_start|>system\n<|im_end|>\n<|im_start|>user\n<|audio_start|>[audio_embs]<|audio_end|><|im_end|>\n<|im_start|>assistant\n
+        const prefix_ids = [_]u32{
+            self.hp.im_start_id,
+            self.hp.system_token_id,
+            self.hp.newline_token_id,
+            self.hp.im_end_id,
+            self.hp.newline_token_id,
+            self.hp.im_start_id,
+            self.hp.user_token_id,
+            self.hp.newline_token_id,
+            self.hp.audio_start_id,
+        };
+        const suffix_ids = [_]u32{
+            self.hp.audio_end_id,
+            self.hp.im_end_id,
+            self.hp.newline_token_id,
+            self.hp.im_start_id,
+            self.hp.assistant_token_id,
+            self.hp.newline_token_id,
+        };
         const prompt_len = prefix_ids.len + n_audio + suffix_ids.len;
 
         const max_pos: usize = self.hp.dec_max_position_embeddings;
@@ -904,12 +951,12 @@ fn loadEncoderWeights(
     const h3 = (h2 + 1) / 2;
     const flat_dim: usize = ds * h3;
 
-    const conv1_w = try loadF32Owned(allocator, g, "enc.conv2d1.weight", ds * 1 * 3 * 3, owned);
-    const conv1_b = try loadOptionalF32Owned(allocator, g, "enc.conv2d1.bias", ds, owned);
-    const conv2_w = try loadF32Owned(allocator, g, "enc.conv2d2.weight", ds * ds * 3 * 3, owned);
-    const conv2_b = try loadOptionalF32Owned(allocator, g, "enc.conv2d2.bias", ds, owned);
-    const conv3_w = try loadF32Owned(allocator, g, "enc.conv2d3.weight", ds * ds * 3 * 3, owned);
-    const conv3_b = try loadOptionalF32Owned(allocator, g, "enc.conv2d3.bias", ds, owned);
+    const conv1_w = try loadF32Owned(allocator, g, "enc.conv.0.weight", ds * 1 * 3 * 3, owned);
+    const conv1_b = try loadOptionalF32Owned(allocator, g, "enc.conv.0.bias", ds, owned);
+    const conv2_w = try loadF32Owned(allocator, g, "enc.conv.1.weight", ds * ds * 3 * 3, owned);
+    const conv2_b = try loadOptionalF32Owned(allocator, g, "enc.conv.1.bias", ds, owned);
+    const conv3_w = try loadF32Owned(allocator, g, "enc.conv.2.weight", ds * ds * 3 * 3, owned);
+    const conv3_b = try loadOptionalF32Owned(allocator, g, "enc.conv.2.bias", ds, owned);
 
     const conv_out = try loadMatrix(g, "enc.conv_out.weight", d_model, flat_dim);
     const conv_out_b = try loadOptionalF32Owned(allocator, g, "enc.conv_out.bias", d_model, owned);
@@ -919,22 +966,22 @@ fn loadEncoderWeights(
 
     var name_buf: [128]u8 = undefined;
     for (0..hp.enc_n_layers) |i| {
-        const attn_ln_w = try loadF32Owned(allocator, g, std.fmt.bufPrint(&name_buf, "enc.layers.{d}.attn_ln.weight", .{i}) catch unreachable, d_model, owned);
-        const attn_ln_b = try loadF32Owned(allocator, g, std.fmt.bufPrint(&name_buf, "enc.layers.{d}.attn_ln.bias", .{i}) catch unreachable, d_model, owned);
-        const attn_q = try loadMatrix(g, std.fmt.bufPrint(&name_buf, "enc.layers.{d}.attn_q.weight", .{i}) catch unreachable, d_model, d_model);
-        const attn_q_b = try loadOptionalF32Owned(allocator, g, std.fmt.bufPrint(&name_buf, "enc.layers.{d}.attn_q.bias", .{i}) catch unreachable, d_model, owned);
-        const attn_k = try loadMatrix(g, std.fmt.bufPrint(&name_buf, "enc.layers.{d}.attn_k.weight", .{i}) catch unreachable, d_model, d_model);
-        const attn_k_b = try loadOptionalF32Owned(allocator, g, std.fmt.bufPrint(&name_buf, "enc.layers.{d}.attn_k.bias", .{i}) catch unreachable, d_model, owned);
-        const attn_v = try loadMatrix(g, std.fmt.bufPrint(&name_buf, "enc.layers.{d}.attn_v.weight", .{i}) catch unreachable, d_model, d_model);
-        const attn_v_b = try loadOptionalF32Owned(allocator, g, std.fmt.bufPrint(&name_buf, "enc.layers.{d}.attn_v.bias", .{i}) catch unreachable, d_model, owned);
-        const attn_out = try loadMatrix(g, std.fmt.bufPrint(&name_buf, "enc.layers.{d}.attn_out.weight", .{i}) catch unreachable, d_model, d_model);
-        const attn_out_b = try loadOptionalF32Owned(allocator, g, std.fmt.bufPrint(&name_buf, "enc.layers.{d}.attn_out.bias", .{i}) catch unreachable, d_model, owned);
-        const ffn_ln_w = try loadF32Owned(allocator, g, std.fmt.bufPrint(&name_buf, "enc.layers.{d}.ffn_ln.weight", .{i}) catch unreachable, d_model, owned);
-        const ffn_ln_b = try loadF32Owned(allocator, g, std.fmt.bufPrint(&name_buf, "enc.layers.{d}.ffn_ln.bias", .{i}) catch unreachable, d_model, owned);
-        const fc1 = try loadMatrix(g, std.fmt.bufPrint(&name_buf, "enc.layers.{d}.fc1.weight", .{i}) catch unreachable, ffn_dim, d_model);
-        const fc1_b = try loadOptionalF32Owned(allocator, g, std.fmt.bufPrint(&name_buf, "enc.layers.{d}.fc1.bias", .{i}) catch unreachable, ffn_dim, owned);
-        const fc2 = try loadMatrix(g, std.fmt.bufPrint(&name_buf, "enc.layers.{d}.fc2.weight", .{i}) catch unreachable, d_model, ffn_dim);
-        const fc2_b = try loadOptionalF32Owned(allocator, g, std.fmt.bufPrint(&name_buf, "enc.layers.{d}.fc2.bias", .{i}) catch unreachable, d_model, owned);
+        const attn_ln_w = try loadF32Owned(allocator, g, std.fmt.bufPrint(&name_buf, "enc.blocks.{d}.norm_attn.weight", .{i}) catch unreachable, d_model, owned);
+        const attn_ln_b = try loadF32Owned(allocator, g, std.fmt.bufPrint(&name_buf, "enc.blocks.{d}.norm_attn.bias", .{i}) catch unreachable, d_model, owned);
+        const attn_q = try loadMatrix(g, std.fmt.bufPrint(&name_buf, "enc.blocks.{d}.attn.q.weight", .{i}) catch unreachable, d_model, d_model);
+        const attn_q_b = try loadOptionalF32Owned(allocator, g, std.fmt.bufPrint(&name_buf, "enc.blocks.{d}.attn.q.bias", .{i}) catch unreachable, d_model, owned);
+        const attn_k = try loadMatrix(g, std.fmt.bufPrint(&name_buf, "enc.blocks.{d}.attn.k.weight", .{i}) catch unreachable, d_model, d_model);
+        const attn_k_b = try loadOptionalF32Owned(allocator, g, std.fmt.bufPrint(&name_buf, "enc.blocks.{d}.attn.k.bias", .{i}) catch unreachable, d_model, owned);
+        const attn_v = try loadMatrix(g, std.fmt.bufPrint(&name_buf, "enc.blocks.{d}.attn.v.weight", .{i}) catch unreachable, d_model, d_model);
+        const attn_v_b = try loadOptionalF32Owned(allocator, g, std.fmt.bufPrint(&name_buf, "enc.blocks.{d}.attn.v.bias", .{i}) catch unreachable, d_model, owned);
+        const attn_out = try loadMatrix(g, std.fmt.bufPrint(&name_buf, "enc.blocks.{d}.attn.out.weight", .{i}) catch unreachable, d_model, d_model);
+        const attn_out_b = try loadOptionalF32Owned(allocator, g, std.fmt.bufPrint(&name_buf, "enc.blocks.{d}.attn.out.bias", .{i}) catch unreachable, d_model, owned);
+        const ffn_ln_w = try loadF32Owned(allocator, g, std.fmt.bufPrint(&name_buf, "enc.blocks.{d}.norm_ffn.weight", .{i}) catch unreachable, d_model, owned);
+        const ffn_ln_b = try loadF32Owned(allocator, g, std.fmt.bufPrint(&name_buf, "enc.blocks.{d}.norm_ffn.bias", .{i}) catch unreachable, d_model, owned);
+        const fc1 = try loadMatrix(g, std.fmt.bufPrint(&name_buf, "enc.blocks.{d}.ffn.fc1.weight", .{i}) catch unreachable, ffn_dim, d_model);
+        const fc1_b = try loadOptionalF32Owned(allocator, g, std.fmt.bufPrint(&name_buf, "enc.blocks.{d}.ffn.fc1.bias", .{i}) catch unreachable, ffn_dim, owned);
+        const fc2 = try loadMatrix(g, std.fmt.bufPrint(&name_buf, "enc.blocks.{d}.ffn.fc2.weight", .{i}) catch unreachable, d_model, ffn_dim);
+        const fc2_b = try loadOptionalF32Owned(allocator, g, std.fmt.bufPrint(&name_buf, "enc.blocks.{d}.ffn.fc2.bias", .{i}) catch unreachable, d_model, owned);
 
         layers[i] = .{
             .attn_ln_w = attn_ln_w,
@@ -1018,22 +1065,22 @@ fn loadDecoderWeights(
     var use_qk_norm = false;
     var name_buf: [128]u8 = undefined;
     for (0..hp.dec_n_layers) |i| {
-        const input_norm = try loadF32Owned(allocator, g, std.fmt.bufPrint(&name_buf, "dec.layers.{d}.input_norm.weight", .{i}) catch unreachable, hidden, &owned_f32);
-        const q_proj = try loadMatrix(g, std.fmt.bufPrint(&name_buf, "dec.layers.{d}.q_proj.weight", .{i}) catch unreachable, q_dim, hidden);
-        const k_proj = try loadMatrix(g, std.fmt.bufPrint(&name_buf, "dec.layers.{d}.k_proj.weight", .{i}) catch unreachable, kv_dim, hidden);
-        const v_proj = try loadMatrix(g, std.fmt.bufPrint(&name_buf, "dec.layers.{d}.v_proj.weight", .{i}) catch unreachable, kv_dim, hidden);
-        const o_proj = try loadMatrix(g, std.fmt.bufPrint(&name_buf, "dec.layers.{d}.o_proj.weight", .{i}) catch unreachable, hidden, q_dim);
+        const input_norm = try loadF32Owned(allocator, g, std.fmt.bufPrint(&name_buf, "dec.blocks.{d}.norm_attn.weight", .{i}) catch unreachable, hidden, &owned_f32);
+        const q_proj = try loadMatrix(g, std.fmt.bufPrint(&name_buf, "dec.blocks.{d}.attn.q.weight", .{i}) catch unreachable, q_dim, hidden);
+        const k_proj = try loadMatrix(g, std.fmt.bufPrint(&name_buf, "dec.blocks.{d}.attn.k.weight", .{i}) catch unreachable, kv_dim, hidden);
+        const v_proj = try loadMatrix(g, std.fmt.bufPrint(&name_buf, "dec.blocks.{d}.attn.v.weight", .{i}) catch unreachable, kv_dim, hidden);
+        const o_proj = try loadMatrix(g, std.fmt.bufPrint(&name_buf, "dec.blocks.{d}.attn.o.weight", .{i}) catch unreachable, hidden, q_dim);
 
-        const q_norm = try loadOptionalF32Owned(allocator, g, std.fmt.bufPrint(&name_buf, "dec.layers.{d}.q_norm.weight", .{i}) catch unreachable, head_dim, &owned_f32);
-        const k_norm = try loadOptionalF32Owned(allocator, g, std.fmt.bufPrint(&name_buf, "dec.layers.{d}.k_norm.weight", .{i}) catch unreachable, head_dim, &owned_f32);
+        const q_norm = try loadOptionalF32Owned(allocator, g, std.fmt.bufPrint(&name_buf, "dec.blocks.{d}.attn.q_norm.weight", .{i}) catch unreachable, head_dim, &owned_f32);
+        const k_norm = try loadOptionalF32Owned(allocator, g, std.fmt.bufPrint(&name_buf, "dec.blocks.{d}.attn.k_norm.weight", .{i}) catch unreachable, head_dim, &owned_f32);
         if (i == 0) {
             use_qk_norm = (q_norm != null and k_norm != null);
         }
 
-        const post_attn_norm = try loadF32Owned(allocator, g, std.fmt.bufPrint(&name_buf, "dec.layers.{d}.post_attn_norm.weight", .{i}) catch unreachable, hidden, &owned_f32);
-        const gate_proj = try loadMatrix(g, std.fmt.bufPrint(&name_buf, "dec.layers.{d}.gate_proj.weight", .{i}) catch unreachable, inter, hidden);
-        const up_proj = try loadMatrix(g, std.fmt.bufPrint(&name_buf, "dec.layers.{d}.up_proj.weight", .{i}) catch unreachable, inter, hidden);
-        const down_proj = try loadMatrix(g, std.fmt.bufPrint(&name_buf, "dec.layers.{d}.down_proj.weight", .{i}) catch unreachable, hidden, inter);
+        const post_attn_norm = try loadF32Owned(allocator, g, std.fmt.bufPrint(&name_buf, "dec.blocks.{d}.norm_ffn.weight", .{i}) catch unreachable, hidden, &owned_f32);
+        const gate_proj = try loadMatrix(g, std.fmt.bufPrint(&name_buf, "dec.blocks.{d}.ffn.gate.weight", .{i}) catch unreachable, inter, hidden);
+        const up_proj = try loadMatrix(g, std.fmt.bufPrint(&name_buf, "dec.blocks.{d}.ffn.up.weight", .{i}) catch unreachable, inter, hidden);
+        const down_proj = try loadMatrix(g, std.fmt.bufPrint(&name_buf, "dec.blocks.{d}.ffn.down.weight", .{i}) catch unreachable, hidden, inter);
 
         layers[i] = .{
             .input_norm = input_norm,
@@ -1289,31 +1336,31 @@ fn buildTinyQwen3AsrGguf(alloc: std.mem.Allocator) ![]u8 {
 
     const specs = [_]TensorSpec{
         // Encoder convs
-        .{ .name = "enc.conv2d1.weight", .dims = .{ 3, 3, 1, ds_hidden }, .n_dims = 4, .n_elems = ds_hidden * 1 * 9, .fill_one = false },
-        .{ .name = "enc.conv2d1.bias", .dims = .{ ds_hidden, 1, 1, 1 }, .n_dims = 1, .n_elems = ds_hidden, .fill_one = false },
-        .{ .name = "enc.conv2d2.weight", .dims = .{ 3, 3, ds_hidden, ds_hidden }, .n_dims = 4, .n_elems = ds_hidden * ds_hidden * 9, .fill_one = false },
-        .{ .name = "enc.conv2d2.bias", .dims = .{ ds_hidden, 1, 1, 1 }, .n_dims = 1, .n_elems = ds_hidden, .fill_one = false },
-        .{ .name = "enc.conv2d3.weight", .dims = .{ 3, 3, ds_hidden, ds_hidden }, .n_dims = 4, .n_elems = ds_hidden * ds_hidden * 9, .fill_one = false },
-        .{ .name = "enc.conv2d3.bias", .dims = .{ ds_hidden, 1, 1, 1 }, .n_dims = 1, .n_elems = ds_hidden, .fill_one = false },
+        .{ .name = "enc.conv.0.weight", .dims = .{ 3, 3, 1, ds_hidden }, .n_dims = 4, .n_elems = ds_hidden * 1 * 9, .fill_one = false },
+        .{ .name = "enc.conv.0.bias", .dims = .{ ds_hidden, 1, 1, 1 }, .n_dims = 1, .n_elems = ds_hidden, .fill_one = false },
+        .{ .name = "enc.conv.1.weight", .dims = .{ 3, 3, ds_hidden, ds_hidden }, .n_dims = 4, .n_elems = ds_hidden * ds_hidden * 9, .fill_one = false },
+        .{ .name = "enc.conv.1.bias", .dims = .{ ds_hidden, 1, 1, 1 }, .n_dims = 1, .n_elems = ds_hidden, .fill_one = false },
+        .{ .name = "enc.conv.2.weight", .dims = .{ 3, 3, ds_hidden, ds_hidden }, .n_dims = 4, .n_elems = ds_hidden * ds_hidden * 9, .fill_one = false },
+        .{ .name = "enc.conv.2.bias", .dims = .{ ds_hidden, 1, 1, 1 }, .n_dims = 1, .n_elems = ds_hidden, .fill_one = false },
         .{ .name = "enc.conv_out.weight", .dims = .{ ds_hidden, enc_d_model, 1, 1 }, .n_dims = 2, .n_elems = enc_d_model * ds_hidden, .fill_one = false },
         .{ .name = "enc.conv_out.bias", .dims = .{ enc_d_model, 1, 1, 1 }, .n_dims = 1, .n_elems = enc_d_model, .fill_one = false },
-        // Encoder layer 0
-        .{ .name = "enc.layers.0.attn_ln.weight", .dims = .{ enc_d_model, 1, 1, 1 }, .n_dims = 1, .n_elems = enc_d_model, .fill_one = true },
-        .{ .name = "enc.layers.0.attn_ln.bias", .dims = .{ enc_d_model, 1, 1, 1 }, .n_dims = 1, .n_elems = enc_d_model, .fill_one = false },
-        .{ .name = "enc.layers.0.attn_q.weight", .dims = .{ enc_d_model, enc_d_model, 1, 1 }, .n_dims = 2, .n_elems = enc_d_model * enc_d_model, .fill_one = false },
-        .{ .name = "enc.layers.0.attn_q.bias", .dims = .{ enc_d_model, 1, 1, 1 }, .n_dims = 1, .n_elems = enc_d_model, .fill_one = false },
-        .{ .name = "enc.layers.0.attn_k.weight", .dims = .{ enc_d_model, enc_d_model, 1, 1 }, .n_dims = 2, .n_elems = enc_d_model * enc_d_model, .fill_one = false },
-        .{ .name = "enc.layers.0.attn_k.bias", .dims = .{ enc_d_model, 1, 1, 1 }, .n_dims = 1, .n_elems = enc_d_model, .fill_one = false },
-        .{ .name = "enc.layers.0.attn_v.weight", .dims = .{ enc_d_model, enc_d_model, 1, 1 }, .n_dims = 2, .n_elems = enc_d_model * enc_d_model, .fill_one = false },
-        .{ .name = "enc.layers.0.attn_v.bias", .dims = .{ enc_d_model, 1, 1, 1 }, .n_dims = 1, .n_elems = enc_d_model, .fill_one = false },
-        .{ .name = "enc.layers.0.attn_out.weight", .dims = .{ enc_d_model, enc_d_model, 1, 1 }, .n_dims = 2, .n_elems = enc_d_model * enc_d_model, .fill_one = false },
-        .{ .name = "enc.layers.0.attn_out.bias", .dims = .{ enc_d_model, 1, 1, 1 }, .n_dims = 1, .n_elems = enc_d_model, .fill_one = false },
-        .{ .name = "enc.layers.0.ffn_ln.weight", .dims = .{ enc_d_model, 1, 1, 1 }, .n_dims = 1, .n_elems = enc_d_model, .fill_one = true },
-        .{ .name = "enc.layers.0.ffn_ln.bias", .dims = .{ enc_d_model, 1, 1, 1 }, .n_dims = 1, .n_elems = enc_d_model, .fill_one = false },
-        .{ .name = "enc.layers.0.fc1.weight", .dims = .{ enc_d_model, enc_ffn_dim, 1, 1 }, .n_dims = 2, .n_elems = enc_ffn_dim * enc_d_model, .fill_one = false },
-        .{ .name = "enc.layers.0.fc1.bias", .dims = .{ enc_ffn_dim, 1, 1, 1 }, .n_dims = 1, .n_elems = enc_ffn_dim, .fill_one = false },
-        .{ .name = "enc.layers.0.fc2.weight", .dims = .{ enc_ffn_dim, enc_d_model, 1, 1 }, .n_dims = 2, .n_elems = enc_d_model * enc_ffn_dim, .fill_one = false },
-        .{ .name = "enc.layers.0.fc2.bias", .dims = .{ enc_d_model, 1, 1, 1 }, .n_dims = 1, .n_elems = enc_d_model, .fill_one = false },
+        // Encoder block 0
+        .{ .name = "enc.blocks.0.norm_attn.weight", .dims = .{ enc_d_model, 1, 1, 1 }, .n_dims = 1, .n_elems = enc_d_model, .fill_one = true },
+        .{ .name = "enc.blocks.0.norm_attn.bias", .dims = .{ enc_d_model, 1, 1, 1 }, .n_dims = 1, .n_elems = enc_d_model, .fill_one = false },
+        .{ .name = "enc.blocks.0.attn.q.weight", .dims = .{ enc_d_model, enc_d_model, 1, 1 }, .n_dims = 2, .n_elems = enc_d_model * enc_d_model, .fill_one = false },
+        .{ .name = "enc.blocks.0.attn.q.bias", .dims = .{ enc_d_model, 1, 1, 1 }, .n_dims = 1, .n_elems = enc_d_model, .fill_one = false },
+        .{ .name = "enc.blocks.0.attn.k.weight", .dims = .{ enc_d_model, enc_d_model, 1, 1 }, .n_dims = 2, .n_elems = enc_d_model * enc_d_model, .fill_one = false },
+        .{ .name = "enc.blocks.0.attn.k.bias", .dims = .{ enc_d_model, 1, 1, 1 }, .n_dims = 1, .n_elems = enc_d_model, .fill_one = false },
+        .{ .name = "enc.blocks.0.attn.v.weight", .dims = .{ enc_d_model, enc_d_model, 1, 1 }, .n_dims = 2, .n_elems = enc_d_model * enc_d_model, .fill_one = false },
+        .{ .name = "enc.blocks.0.attn.v.bias", .dims = .{ enc_d_model, 1, 1, 1 }, .n_dims = 1, .n_elems = enc_d_model, .fill_one = false },
+        .{ .name = "enc.blocks.0.attn.out.weight", .dims = .{ enc_d_model, enc_d_model, 1, 1 }, .n_dims = 2, .n_elems = enc_d_model * enc_d_model, .fill_one = false },
+        .{ .name = "enc.blocks.0.attn.out.bias", .dims = .{ enc_d_model, 1, 1, 1 }, .n_dims = 1, .n_elems = enc_d_model, .fill_one = false },
+        .{ .name = "enc.blocks.0.norm_ffn.weight", .dims = .{ enc_d_model, 1, 1, 1 }, .n_dims = 1, .n_elems = enc_d_model, .fill_one = true },
+        .{ .name = "enc.blocks.0.norm_ffn.bias", .dims = .{ enc_d_model, 1, 1, 1 }, .n_dims = 1, .n_elems = enc_d_model, .fill_one = false },
+        .{ .name = "enc.blocks.0.ffn.fc1.weight", .dims = .{ enc_d_model, enc_ffn_dim, 1, 1 }, .n_dims = 2, .n_elems = enc_ffn_dim * enc_d_model, .fill_one = false },
+        .{ .name = "enc.blocks.0.ffn.fc1.bias", .dims = .{ enc_ffn_dim, 1, 1, 1 }, .n_dims = 1, .n_elems = enc_ffn_dim, .fill_one = false },
+        .{ .name = "enc.blocks.0.ffn.fc2.weight", .dims = .{ enc_ffn_dim, enc_d_model, 1, 1 }, .n_dims = 2, .n_elems = enc_d_model * enc_ffn_dim, .fill_one = false },
+        .{ .name = "enc.blocks.0.ffn.fc2.bias", .dims = .{ enc_d_model, 1, 1, 1 }, .n_dims = 1, .n_elems = enc_d_model, .fill_one = false },
         // Encoder post
         .{ .name = "enc.ln_post.weight", .dims = .{ enc_d_model, 1, 1, 1 }, .n_dims = 1, .n_elems = enc_d_model, .fill_one = true },
         .{ .name = "enc.ln_post.bias", .dims = .{ enc_d_model, 1, 1, 1 }, .n_dims = 1, .n_elems = enc_d_model, .fill_one = false },
@@ -1324,23 +1371,29 @@ fn buildTinyQwen3AsrGguf(alloc: std.mem.Allocator) ![]u8 {
         // Decoder
         .{ .name = "dec.token_embd.weight", .dims = .{ dec_hidden, dec_vocab, 1, 1 }, .n_dims = 2, .n_elems = dec_vocab * dec_hidden, .fill_one = false },
         .{ .name = "dec.output_norm.weight", .dims = .{ dec_hidden, 1, 1, 1 }, .n_dims = 1, .n_elems = dec_hidden, .fill_one = true },
-        .{ .name = "dec.layers.0.input_norm.weight", .dims = .{ dec_hidden, 1, 1, 1 }, .n_dims = 1, .n_elems = dec_hidden, .fill_one = true },
-        .{ .name = "dec.layers.0.q_proj.weight", .dims = .{ dec_hidden, dec_n_heads * dec_head_dim, 1, 1 }, .n_dims = 2, .n_elems = dec_n_heads * dec_head_dim * dec_hidden, .fill_one = false },
-        .{ .name = "dec.layers.0.k_proj.weight", .dims = .{ dec_hidden, dec_n_kv_heads * dec_head_dim, 1, 1 }, .n_dims = 2, .n_elems = dec_n_kv_heads * dec_head_dim * dec_hidden, .fill_one = false },
-        .{ .name = "dec.layers.0.v_proj.weight", .dims = .{ dec_hidden, dec_n_kv_heads * dec_head_dim, 1, 1 }, .n_dims = 2, .n_elems = dec_n_kv_heads * dec_head_dim * dec_hidden, .fill_one = false },
-        .{ .name = "dec.layers.0.o_proj.weight", .dims = .{ dec_n_heads * dec_head_dim, dec_hidden, 1, 1 }, .n_dims = 2, .n_elems = dec_hidden * dec_n_heads * dec_head_dim, .fill_one = false },
-        .{ .name = "dec.layers.0.q_norm.weight", .dims = .{ dec_head_dim, 1, 1, 1 }, .n_dims = 1, .n_elems = dec_head_dim, .fill_one = true },
-        .{ .name = "dec.layers.0.k_norm.weight", .dims = .{ dec_head_dim, 1, 1, 1 }, .n_dims = 1, .n_elems = dec_head_dim, .fill_one = true },
-        .{ .name = "dec.layers.0.post_attn_norm.weight", .dims = .{ dec_hidden, 1, 1, 1 }, .n_dims = 1, .n_elems = dec_hidden, .fill_one = true },
-        .{ .name = "dec.layers.0.gate_proj.weight", .dims = .{ dec_hidden, dec_inter, 1, 1 }, .n_dims = 2, .n_elems = dec_inter * dec_hidden, .fill_one = false },
-        .{ .name = "dec.layers.0.up_proj.weight", .dims = .{ dec_hidden, dec_inter, 1, 1 }, .n_dims = 2, .n_elems = dec_inter * dec_hidden, .fill_one = false },
-        .{ .name = "dec.layers.0.down_proj.weight", .dims = .{ dec_inter, dec_hidden, 1, 1 }, .n_dims = 2, .n_elems = dec_hidden * dec_inter, .fill_one = false },
+        .{ .name = "dec.blocks.0.norm_attn.weight", .dims = .{ dec_hidden, 1, 1, 1 }, .n_dims = 1, .n_elems = dec_hidden, .fill_one = true },
+        .{ .name = "dec.blocks.0.attn.q.weight", .dims = .{ dec_hidden, dec_n_heads * dec_head_dim, 1, 1 }, .n_dims = 2, .n_elems = dec_n_heads * dec_head_dim * dec_hidden, .fill_one = false },
+        .{ .name = "dec.blocks.0.attn.k.weight", .dims = .{ dec_hidden, dec_n_kv_heads * dec_head_dim, 1, 1 }, .n_dims = 2, .n_elems = dec_n_kv_heads * dec_head_dim * dec_hidden, .fill_one = false },
+        .{ .name = "dec.blocks.0.attn.v.weight", .dims = .{ dec_hidden, dec_n_kv_heads * dec_head_dim, 1, 1 }, .n_dims = 2, .n_elems = dec_n_kv_heads * dec_head_dim * dec_hidden, .fill_one = false },
+        .{ .name = "dec.blocks.0.attn.o.weight", .dims = .{ dec_n_heads * dec_head_dim, dec_hidden, 1, 1 }, .n_dims = 2, .n_elems = dec_hidden * dec_n_heads * dec_head_dim, .fill_one = false },
+        .{ .name = "dec.blocks.0.attn.q_norm.weight", .dims = .{ dec_head_dim, 1, 1, 1 }, .n_dims = 1, .n_elems = dec_head_dim, .fill_one = true },
+        .{ .name = "dec.blocks.0.attn.k_norm.weight", .dims = .{ dec_head_dim, 1, 1, 1 }, .n_dims = 1, .n_elems = dec_head_dim, .fill_one = true },
+        .{ .name = "dec.blocks.0.norm_ffn.weight", .dims = .{ dec_hidden, 1, 1, 1 }, .n_dims = 1, .n_elems = dec_hidden, .fill_one = true },
+        .{ .name = "dec.blocks.0.ffn.gate.weight", .dims = .{ dec_hidden, dec_inter, 1, 1 }, .n_dims = 2, .n_elems = dec_inter * dec_hidden, .fill_one = false },
+        .{ .name = "dec.blocks.0.ffn.up.weight", .dims = .{ dec_hidden, dec_inter, 1, 1 }, .n_dims = 2, .n_elems = dec_inter * dec_hidden, .fill_one = false },
+        .{ .name = "dec.blocks.0.ffn.down.weight", .dims = .{ dec_inter, dec_hidden, 1, 1 }, .n_dims = 2, .n_elems = dec_hidden * dec_inter, .fill_one = false },
     };
 
     var vocab_items: [dec_vocab][]const u8 = undefined;
     for (0..dec_vocab) |i| vocab_items[i] = "a";
     vocab_items[1] = "hi";
     vocab_items[2] = "!";
+    vocab_items[22] = "system";
+    vocab_items[23] = "user";
+    vocab_items[24] = "assistant";
+    vocab_items[25] = "\xC4\x8A"; // 'Ċ'
+    vocab_items[26] = "<|im_start|>";
+    vocab_items[27] = "<|im_end|>";
 
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(alloc);
@@ -1348,31 +1401,30 @@ fn buildTinyQwen3AsrGguf(alloc: std.mem.Allocator) ![]u8 {
     try buf.appendSlice(alloc, "GGUF");
     try appendU32(&buf, alloc, 3);
     try appendU64(&buf, alloc, specs.len);
-    try appendU64(&buf, alloc, 24); // n_kv
+    try appendU64(&buf, alloc, 23); // n_kv
 
     try appendKvStr(&buf, alloc, "general.architecture", "qwen3_asr");
-    try appendKvU32(&buf, alloc, "stt.qwen3_asr.enc_n_layers", enc_n_layers);
-    try appendKvU32(&buf, alloc, "stt.qwen3_asr.enc_d_model", enc_d_model);
-    try appendKvU32(&buf, alloc, "stt.qwen3_asr.enc_n_heads", enc_n_heads);
-    try appendKvU32(&buf, alloc, "stt.qwen3_asr.enc_ffn_dim", enc_ffn_dim);
-    try appendKvU32(&buf, alloc, "stt.qwen3_asr.enc_downsample_hidden", ds_hidden);
-    try appendKvU32(&buf, alloc, "stt.qwen3_asr.enc_output_dim", enc_output_dim);
-    try appendKvU32(&buf, alloc, "stt.qwen3_asr.enc_num_mel_bins", n_mels);
-    try appendKvU32(&buf, alloc, "stt.qwen3_asr.dec_n_layers", dec_n_layers);
-    try appendKvU32(&buf, alloc, "stt.qwen3_asr.dec_hidden", dec_hidden);
-    try appendKvU32(&buf, alloc, "stt.qwen3_asr.dec_intermediate", dec_inter);
-    try appendKvU32(&buf, alloc, "stt.qwen3_asr.dec_n_heads", dec_n_heads);
-    try appendKvU32(&buf, alloc, "stt.qwen3_asr.dec_n_kv_heads", dec_n_kv_heads);
-    try appendKvU32(&buf, alloc, "stt.qwen3_asr.dec_head_dim", dec_head_dim);
-    try appendKvF32(&buf, alloc, "stt.qwen3_asr.dec_rms_norm_eps", 1e-6);
-    try appendKvF32(&buf, alloc, "stt.qwen3_asr.dec_rope_theta", 10000.0);
-    try appendKvU32(&buf, alloc, "stt.qwen3_asr.dec_vocab_size", dec_vocab);
-    try appendKvU32(&buf, alloc, "stt.qwen3_asr.dec_max_position_embeddings", 256);
+    try appendKvU32(&buf, alloc, "stt.qwen3_asr.encoder.n_layers", enc_n_layers);
+    try appendKvU32(&buf, alloc, "stt.qwen3_asr.encoder.d_model", enc_d_model);
+    try appendKvU32(&buf, alloc, "stt.qwen3_asr.encoder.n_heads", enc_n_heads);
+    try appendKvU32(&buf, alloc, "stt.qwen3_asr.encoder.ffn_dim", enc_ffn_dim);
+    try appendKvU32(&buf, alloc, "stt.qwen3_asr.encoder.downsample_hidden", ds_hidden);
+    try appendKvU32(&buf, alloc, "stt.qwen3_asr.encoder.output_dim", enc_output_dim);
+    try appendKvU32(&buf, alloc, "stt.qwen3_asr.encoder.num_mel_bins", n_mels);
+    try appendKvU32(&buf, alloc, "stt.qwen3_asr.decoder.n_layers", dec_n_layers);
+    try appendKvU32(&buf, alloc, "stt.qwen3_asr.decoder.hidden_size", dec_hidden);
+    try appendKvU32(&buf, alloc, "stt.qwen3_asr.decoder.intermediate_size", dec_inter);
+    try appendKvU32(&buf, alloc, "stt.qwen3_asr.decoder.n_heads", dec_n_heads);
+    try appendKvU32(&buf, alloc, "stt.qwen3_asr.decoder.n_kv_heads", dec_n_kv_heads);
+    try appendKvU32(&buf, alloc, "stt.qwen3_asr.decoder.head_dim", dec_head_dim);
+    try appendKvF32(&buf, alloc, "stt.qwen3_asr.decoder.rms_norm_eps", 1e-6);
+    try appendKvF32(&buf, alloc, "stt.qwen3_asr.decoder.rope_theta", 10000.0);
+    try appendKvU32(&buf, alloc, "stt.qwen3_asr.decoder.vocab_size", dec_vocab);
+    try appendKvU32(&buf, alloc, "stt.qwen3_asr.decoder.max_position_embeddings", 256);
     try appendKvU32(&buf, alloc, "stt.qwen3_asr.audio_token_id", 28);
-    try appendKvU32(&buf, alloc, "stt.qwen3_asr.audio_start_id", 29);
-    try appendKvU32(&buf, alloc, "stt.qwen3_asr.audio_end_id", 30);
-    try appendKvU32(&buf, alloc, "stt.qwen3_asr.eos_token_id", 31);
-    try appendKvU32(&buf, alloc, "stt.qwen3_asr.im_start_id", 26);
+    try appendKvU32(&buf, alloc, "stt.qwen3_asr.audio_start_token_id", 29);
+    try appendKvU32(&buf, alloc, "stt.qwen3_asr.audio_end_token_id", 30);
+    try appendKvU32(&buf, alloc, "tokenizer.ggml.eos_token_id", 31);
     try appendKvStrArray(&buf, alloc, "tokenizer.ggml.tokens", &vocab_items);
 
     // Tensor info headers

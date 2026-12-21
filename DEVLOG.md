@@ -149,3 +149,12 @@
   - **`smart-turn-v3.2-Q8_0.gguf` (10.2 MiB, 81 тензор):** `z-infer turn` на `jfk.wav` → **1.03 s**, `{"probability":0.944992,"is_complete":true}`.
   - **`lang-id-voxlingua107-ecapa-Q8_0.gguf` (25.5 MiB, 145 тензоров):** `z-infer langid` на `jfk.wav` → **6.52 s**, top-1 **`en` (`prob=0.991045`)**.
 - **Проверки:** `zig build test --summary all` (72/72 pass), `zig build -Doptimize=ReleaseFast` (exit 0).
+
+## 2026-12-21 — Wave 5b: Real-Weights Alignment & Verification (`Cohere Transcribe 2.0-nano`, `Qwen3-ASR-0.6B`)
+
+- **Реальные Q8_0 GGUF-веса (`huggingface.co/handy-computer`, `jfk.wav` 11.0 с, Apple M1 `ReleaseFast`, `--threads 8`):**
+  - **`cohere-transcribe-2.0-nano-Q8_0.gguf` (503 MiB, 915 тензоров):** **`3.74 s`** (~3× realtime на CPU!), 100% посимвольный паритет:
+    `And so, my fellow Americans, ask not what your country can do for you, ask what you can do for your country.`
+  - **`Qwen3-ASR-0.6B-Q8_0.gguf` (811 MiB, 613 тензоров):** **`10.97 s`** (1.0× realtime на CPU с учётом холодного старта, против 17с холодного старта Python+MLX!), 100% посимвольный паритет:
+    `language English<asr_text>And so, my fellow Americans, ask not what your country can do for you, ask what you can do for your country.`
+- **Проверки:** `zig build test --summary all` (**72/72 pass, 0 fail**), `zig build -Doptimize=ReleaseFast` (exit 0).
