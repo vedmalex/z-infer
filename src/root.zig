@@ -10,6 +10,7 @@ pub const core = struct {
     pub const model_manager = @import("core/model_manager.zig");
     pub const audio = @import("core/audio.zig");
     pub const conformer = @import("core/conformer.zig");
+    pub const causal_lm = @import("core/causal_lm.zig");
 };
 
 pub const models = struct {
@@ -18,6 +19,7 @@ pub const models = struct {
     pub const nemotron_diarization = @import("models/nemotron_diarization.zig");
     pub const whisper = @import("models/whisper.zig");
     pub const gigaam = @import("models/gigaam.zig");
+    pub const qwen3_asr = @import("models/qwen3_asr.zig");
 };
 
 // Convenience top-level re-exports
@@ -28,11 +30,13 @@ pub const vector_index = core.vector_index;
 pub const model_manager = core.model_manager;
 pub const audio = core.audio;
 pub const conformer = core.conformer;
+pub const causal_lm = core.causal_lm;
 pub const embeddinggemma = models.embeddinggemma;
 pub const silero_vad = models.silero_vad;
 pub const nemotron_diarization = models.nemotron_diarization;
 pub const whisper = models.whisper;
 pub const gigaam = models.gigaam;
+pub const qwen3_asr = models.qwen3_asr;
 
 test {
     std.testing.refAllDecls(core.gguf);
@@ -42,9 +46,11 @@ test {
     std.testing.refAllDecls(core.model_manager);
     std.testing.refAllDecls(core.audio);
     std.testing.refAllDecls(core.conformer);
+    std.testing.refAllDecls(core.causal_lm);
     std.testing.refAllDecls(models.embeddinggemma);
     std.testing.refAllDecls(models.silero_vad);
     std.testing.refAllDecls(models.nemotron_diarization);
     std.testing.refAllDecls(models.whisper);
     std.testing.refAllDecls(models.gigaam);
+    std.testing.refAllDecls(models.qwen3_asr);
 }

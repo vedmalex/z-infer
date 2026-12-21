@@ -91,3 +91,16 @@
   - `zig build dst`: `model_manager_sim` (`50×1000`) + `aosc_sim` (`50×200`) — **0 violations**.
   - `zig build release` / `zig build -Doptimize=ReleaseFast`: **exit 0**.
 - **Аудиты:** `Critic R1` (`CONCERNS` → Rev 2); parity-gate на реальном `GIGAAM_GGUF` зафиксирован в `R-008`.
+
+## 2026-12-21 — Wave 4b: Shared Causal LM Core (`causal_lm.zig`) + Qwen3-ASR (`0.6B` / `1.7B`)
+
+- **Треки и файлы:**
+  - `W4B-0`: `src/core/kernels.zig` (`conv2dF32` с `@Vector(8, f32)` / `@Vector(4, f32)` для `stride=1/2`, bias + GELU).
+  - `W4B-A`: `src/core/causal_lm.zig` (переиспользуемое Qwen3 / Llama-style Causal LM ядро: GQA, per-head QK-RMSNorm, SwiGLU, NEOX RoPE, bounded head-major `KvCache`, preallocated `CausalLmScratch`, `prefill` с last-token-only `lm_head`, `decodeStep`, `error.ContextExceeded`, детерминированный `argmax`; F32 `prefill == decode < 1e-4` и побитовый `1t == 4t`).
+  - `W4B-B`: `src/models/qwen3_asr.zig` (`Qwen3AsrModel`: `3×Conv2d` stride-2 subsampler, bidirectional Audio Tower с `fastExp4`, `ln_post` + `proj1/proj2`, audio-token injection в `causal_lm`, 30s long-form chunking, полная 256-элементная обратная таблица GPT-2 byte-level BPE с тестами на кириллицу и разорванный UTF-8, synthetic tiny end-to-end + `1t == 4t` побитово).
+  - `Coord`: `src/root.zig` (`refAllDecls`), `src/main.zig` (одноразовое открытие `GenericGguf` + роутинг по `general.architecture`: `"gigaam"` / `"qwen3_asr"`).
+- **Проверки (Zig `0.17.1`):**
+  - `zig build test --summary all`: **58/58 pass, 0 fail**.
+  - `zig build dst`: `model_manager_sim` (`50×1000`) + `aosc_sim` (`50×200`) — **0 violations**.
+  - `zig build release` / `zig build -Doptimize=ReleaseFast`: **exit 0**.
+- **Аудиты:** `Critic R1` (`CONCERNS` → Rev 2); parity-gate на реальном `QWEN3_ASR_GGUF` зафиксирован в `R-009`.

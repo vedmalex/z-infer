@@ -38,7 +38,11 @@
 - [x] **Общий Conformer/FastConformer + RNN-T/TDT/CTC блок (`src/core/conformer.zig`):** переиспользуемая база для `GigaAM v4 E2E-RNN-T`, `Cohere Transcribe 2.0 / nano`, `Parakeet`, `Canary`, `Nemotron 3.5 ASR`
 - [x] `src/models/gigaam.zig` — **`GigaAM v4 E2E-RNN-T`** (`gigaam-v4-e2e-rnnt`, `gigaam-v3-e2e-rnnt`, `gigaam-v3-ctc` + token timestamps + auto-detect в `z-infer stt`; real-weights parity pending `R-008`)
 - [ ] `src/models/cohere_transcribe.zig` — `Cohere Transcribe 2.0` / `2.0-nano` (word timestamps)
-- [ ] `src/models/qwen3_asr.zig` — `Qwen3-ASR-0.6B-8bit` / `1.7B` (основная STT-модель `audiobook-studio`, замена Python+MLX с 17с холодным стартом)
+- [x] `src/core/causal_lm.zig` + `src/models/qwen3_asr.zig` — `Qwen3-ASR-0.6B` / `1.7B` (переиспользуемое Qwen3 Causal LM ядро + 3×Conv2d Audio Tower + byte-level BPE для кириллицы + auto-detect в `z-infer stt`; real-weights parity pending `R-009`)
 - [ ] `src/models/qwen3_tts.zig` — `Qwen3-TTS-0.6B`
-- [ ] `src/models/higgs_stt.zig` — `Higgs Audio v3 STT` (`bosonai/higgs-audio-v3-stt`, переиспользует Whisper-энкодер из Wave 3)
+- [ ] `src/models/higgs_stt.zig` — `Higgs Audio v3 STT` (`bosonai/higgs-audio-v3-stt`, переиспользует Whisper-энкодер из Wave 3 + `causal_lm.zig`)
 - [ ] `src/models/higgs_tts.zig` — `Higgs TTS 3 4B` (`bosonai/higgs-tts-3-4b`, 8/6/4 bit) + CLI `z-infer tts`
+- [ ] **End-of-Turn / VAD & LangID (из `transcribe.cpp`):**
+  - `src/models/smart_turn.zig` — `Smart Turn v3.2` (end-of-turn detection)
+  - `src/models/sava.zig` — `SAVA` (streaming end-of-turn / voice activation)
+  - `src/models/ecapa_langid.zig` — `VoxLingua107 ECAPA-TDNN` (107 languages ID) + CLI `z-infer langid` / `z-infer turn`

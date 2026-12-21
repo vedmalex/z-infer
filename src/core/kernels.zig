@@ -1876,3 +1876,203 @@ test "siluInPlace matches x / (1 + exp(-x)) within 1e-4 including non-multiple-o
         try std.testing.expectApproxEqAbs(exp, got, 1e-4);
     }
 }
+
+/// 2D convolution over CHW f32 tensors with OIHW weights, optional per-channel bias,
+/// and optional exact GELU activation.
+/// - Input:  `[in_c, in_h, in_w]`
+/// - Output: `[out_c, out_h, out_w]` where
+///   `out_h = (in_h + 2 * pad_h - k_h) / stride_h + 1`,
+///   `out_w = (in_w + 2 * pad_w - k_w) / stride_w + 1`.
+/// - Weight: `[out_c, in_c, k_h, k_w]`
+/// - Bias:   optional `[out_c]`
+pub fn conv2dF32(
+    out: []f32,
+    in: []const f32,
+    weight: []const f32,
+    bias: ?[]const f32,
+    in_c: usize,
+    in_h: usize,
+    in_w: usize,
+    out_c: usize,
+    k_h: usize,
+    k_w: usize,
+    stride_h: usize,
+    stride_w: usize,
+    pad_h: usize,
+    pad_w: usize,
+    apply_gelu: bool,
+) void {
+    std.debug.assert(stride_h > 0 and stride_w > 0);
+    std.debug.assert(in_h + 2 * pad_h >= k_h);
+    std.debug.assert(in_w + 2 * pad_w >= k_w);
+
+    const out_h = (in_h + 2 * pad_h - k_h) / stride_h + 1;
+    const out_w = (in_w + 2 * pad_w - k_w) / stride_w + 1;
+    const out_plane_size = out_h * out_w;
+    const in_plane_size = in_h * in_w;
+    const V8 = @Vector(8, f32);
+    const V4 = @Vector(4, f32);
+
+    for (0..out_c) |oc| {
+        const out_plane = out[oc * out_plane_size .. (oc + 1) * out_plane_size];
+        const b_val: f32 = if (bias) |b| b[oc] else 0.0;
+        @memset(out_plane, b_val);
+
+        for (0..in_c) |ic| {
+            const in_plane = in[ic * in_plane_size .. (ic + 1) * in_plane_size];
+            const w_ic_base = (oc * in_c + ic) * k_h * k_w;
+
+            for (0..out_h) |oh| {
+                const out_row = out_plane[oh * out_w .. (oh + 1) * out_w];
+                const h_base = oh * stride_h;
+
+                for (0..k_h) |kh| {
+                    const ih_padded = h_base + kh;
+                    if (ih_padded < pad_h or ih_padded >= in_h + pad_h) continue;
+                    const ih = ih_padded - pad_h;
+                    const in_row = in_plane[ih * in_w .. (ih + 1) * in_w];
+                    const w_kh_base = w_ic_base + kh * k_w;
+
+                    for (0..k_w) |kw| {
+                        const ow_start: usize = if (kw >= pad_w) 0 else (pad_w - kw + stride_w - 1) / stride_w;
+                        const ow_end: usize = if (in_w + pad_w <= kw) 0 else @min(out_w, (in_w + pad_w - kw + stride_w - 1) / stride_w);
+                        if (ow_start >= ow_end) continue;
+
+                        const w_val = weight[w_kh_base + kw];
+                        var ow = ow_start;
+                        var iw = ow * stride_w + kw - pad_w;
+
+                        if (stride_w == 1) {
+                            const wv8: V8 = @splat(w_val);
+                            while (ow + 8 <= ow_end) : ({
+                                ow += 8;
+                                iw += 8;
+                            }) {
+                                const inv: V8 = in_row[iw..][0..8].*;
+                                const outv: V8 = out_row[ow..][0..8].*;
+                                out_row[ow..][0..8].* = @mulAdd(V8, inv, wv8, outv);
+                            }
+                            const wv4: V4 = @splat(w_val);
+                            while (ow + 4 <= ow_end) : ({
+                                ow += 4;
+                                iw += 4;
+                            }) {
+                                const inv: V4 = in_row[iw..][0..4].*;
+                                const outv: V4 = out_row[ow..][0..4].*;
+                                out_row[ow..][0..4].* = @mulAdd(V4, inv, wv4, outv);
+                            }
+                            while (ow < ow_end) : ({
+                                ow += 1;
+                                iw += 1;
+                            }) {
+                                out_row[ow] = @mulAdd(f32, in_row[iw], w_val, out_row[ow]);
+                            }
+                        } else if (stride_w == 2) {
+                            const wv8: V8 = @splat(w_val);
+                            while (ow + 8 <= ow_end and iw + 16 <= in_w) : ({
+                                ow += 8;
+                                iw += 16;
+                            }) {
+                                const chunk: @Vector(16, f32) = in_row[iw..][0..16].*;
+                                const inv: V8 = @shuffle(f32, chunk, undefined, [8]i32{ 0, 2, 4, 6, 8, 10, 12, 14 });
+                                const outv: V8 = out_row[ow..][0..8].*;
+                                out_row[ow..][0..8].* = @mulAdd(V8, inv, wv8, outv);
+                            }
+                            const wv4: V4 = @splat(w_val);
+                            while (ow + 4 <= ow_end and iw + 8 <= in_w) : ({
+                                ow += 4;
+                                iw += 8;
+                            }) {
+                                const chunk: V8 = in_row[iw..][0..8].*;
+                                const inv: V4 = @shuffle(f32, chunk, undefined, [4]i32{ 0, 2, 4, 6 });
+                                const outv: V4 = out_row[ow..][0..4].*;
+                                out_row[ow..][0..4].* = @mulAdd(V4, inv, wv4, outv);
+                            }
+                            while (ow < ow_end) : ({
+                                ow += 1;
+                                iw += 2;
+                            }) {
+                                out_row[ow] = @mulAdd(f32, in_row[iw], w_val, out_row[ow]);
+                            }
+                        } else {
+                            while (ow < ow_end) : ({
+                                ow += 1;
+                                iw += stride_w;
+                            }) {
+                                out_row[ow] = @mulAdd(f32, in_row[iw], w_val, out_row[ow]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (apply_gelu) {
+            geluExactInPlace(out_plane);
+        }
+    }
+}
+
+test "conv2dF32 matches naive reference with stride=2, pad=1, bias, and GELU" {
+    const in_c: usize = 3;
+    const in_h: usize = 9;
+    const in_w: usize = 25; // exercises V8 (stride=2), V4, and scalar tail
+    const out_c: usize = 4;
+    const k_h: usize = 3;
+    const k_w: usize = 3;
+    const stride_h: usize = 2;
+    const stride_w: usize = 2;
+    const pad_h: usize = 1;
+    const pad_w: usize = 1;
+    const out_h = (in_h + 2 * pad_h - k_h) / stride_h + 1;
+    const out_w = (in_w + 2 * pad_w - k_w) / stride_w + 1;
+
+    var in: [in_c * in_h * in_w]f32 = undefined;
+    for (&in, 0..) |*v, i| {
+        v.* = @sin(@as(f32, @floatFromInt(i)) * 0.13 + 0.25);
+    }
+
+    var weight: [out_c * in_c * k_h * k_w]f32 = undefined;
+    for (&weight, 0..) |*v, i| {
+        v.* = @cos(@as(f32, @floatFromInt(i)) * 0.21 - 0.4) * 0.3;
+    }
+
+    const bias = [out_c]f32{ -0.2, 0.15, 0.0, 0.35 };
+
+    var out: [out_c * out_h * out_w]f32 = undefined;
+    conv2dF32(&out, &in, &weight, &bias, in_c, in_h, in_w, out_c, k_h, k_w, stride_h, stride_w, pad_h, pad_w, true);
+
+    var ref: [out_c * out_h * out_w]f32 = undefined;
+    for (0..out_c) |oc| {
+        for (0..out_h) |oh| {
+            for (0..out_w) |ow| {
+                var acc: f32 = bias[oc];
+                for (0..in_c) |ic| {
+                    for (0..k_h) |kh| {
+                        const ih_s: isize = @as(isize, @intCast(oh * stride_h + kh)) - @as(isize, @intCast(pad_h));
+                        if (ih_s < 0 or ih_s >= @as(isize, @intCast(in_h))) continue;
+                        const ih: usize = @intCast(ih_s);
+                        for (0..k_w) |kw| {
+                            const iw_s: isize = @as(isize, @intCast(ow * stride_w + kw)) - @as(isize, @intCast(pad_w));
+                            if (iw_s < 0 or iw_s >= @as(isize, @intCast(in_w))) continue;
+                            const iw: usize = @intCast(iw_s);
+                            const x_val = in[(ic * in_h + ih) * in_w + iw];
+                            const w_val = weight[((oc * in_c + ic) * k_h + kh) * k_w + kw];
+                            acc += x_val * w_val;
+                        }
+                    }
+                }
+                var tmp = [1]f32{acc};
+                geluExactInPlace(&tmp);
+                ref[(oc * out_h + oh) * out_w + ow] = tmp[0];
+            }
+        }
+    }
+
+    var max_abs_diff: f32 = 0.0;
+    for (out, ref) |g, r| {
+        const diff = @abs(g - r);
+        if (diff > max_abs_diff) max_abs_diff = diff;
+    }
+    try std.testing.expect(max_abs_diff < 1e-5);
+}

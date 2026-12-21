@@ -383,15 +383,36 @@ fn cmdStt(
 
     const magic = try sniffFileMagic(io, model_path.?);
     if (magic == 0x46554747) {
-        // GGUF v3 -> GigaAM (and future GGUF STT architectures)
-        var model = try z_infer.gigaam.GigaamModel.initFromGguf(allocator, io, model_path.?, threads);
-        defer model.deinit();
+        // GGUF v3 -> single-open dispatch by `general.architecture`
+        var g = try z_infer.gguf.GenericGguf.open(allocator, io, model_path.?);
+        var g_owned = true;
+        defer if (g_owned) g.deinit();
 
-        var res = try model.transcribe(allocator, pcm_16k, .{});
-        defer res.deinit(allocator);
+        const arch = g.getString("general.architecture") orelse "gigaam";
+        if (std.mem.eql(u8, arch, "gigaam")) {
+            var model = try z_infer.gigaam.GigaamModel.initFromGenericGguf(allocator, io, &g, threads);
+            defer model.deinit();
 
-        try stdout.print("{s}\n", .{std.mem.trim(u8, res.text, " \r\n\t")});
-        try stdout.flush();
+            var res = try model.transcribe(allocator, pcm_16k, .{});
+            defer res.deinit(allocator);
+
+            try stdout.print("{s}\n", .{std.mem.trim(u8, res.text, " \r\n\t")});
+            try stdout.flush();
+        } else if (std.mem.eql(u8, arch, "qwen3_asr")) {
+            g_owned = false;
+            var model = try z_infer.qwen3_asr.Qwen3AsrModel.initFromGenericGguf(allocator, io, g, threads);
+            defer model.deinit();
+
+            var res = try model.transcribe(allocator, pcm_16k, .{});
+            defer res.deinit(allocator);
+
+            try stdout.print("{s}\n", .{std.mem.trim(u8, res.text, " \r\n\t")});
+            try stdout.flush();
+        } else {
+            try stderr.print("Unsupported GGUF STT architecture: {s}\n", .{arch});
+            try stderr.flush();
+            std.process.exit(2);
+        }
     } else if (magic == 0x67676d6c) {
         // Legacy GGML -> Whisper
         var model = try z_infer.whisper.WhisperModel.initFromGgml(allocator, io, model_path.?, threads);
