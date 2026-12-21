@@ -13,7 +13,7 @@ const usage =
     \\  z-infer turn    --model <gguf> --audio <wav> [--threads <n>]
     \\  z-infer langid  --model <gguf> --audio <wav> [--top-k <n>] [--threads <n>]
     \\  z-infer tts      --model <gguf|dir> --text <text> --out <wav> [--ref-codes <npy>] [--ref-text <txt>] [--voice-cache <vcache>] [--threads <n>]
-    \\  z-infer quantize --src <model_dir> --dst <out_dir> [--bits 2]
+    \\  z-infer quantize --src <model_dir> --dst <out_dir> [--bits 2|3]
     \\  z-infer --help
     \\
 ;
@@ -818,16 +818,16 @@ fn cmdQuantize(
         try stderr.flush();
         std.process.exit(2);
     }
-    if (bits != 2) {
-        try stderr.print("Unsupported target --bits {d} (currently supported: 2)\n", .{bits});
+    if (bits != 2 and bits != 3) {
+        try stderr.print("Unsupported target --bits {d} (currently supported: 2, 3)\n", .{bits});
         try stderr.flush();
         std.process.exit(2);
     }
 
-    const stats = try z_infer.quantize_safetensors.quantizeDirTo2Bit(allocator, io, src_dir.?, dst_dir.?);
+    const stats = try z_infer.quantize_safetensors.quantizeDir(allocator, io, src_dir.?, dst_dir.?, bits);
     try stdout.print(
-        "{{\"src\":\"{s}\",\"dst\":\"{s}\",\"bits\":2,\"total_tensors\":{d},\"quantized_tensors\":{d},\"src_bytes\":{d},\"dst_bytes\":{d}}}\n",
-        .{ src_dir.?, dst_dir.?, stats.total_tensors, stats.quantized_tensors, stats.src_bytes, stats.dst_bytes },
+        "{{\"src\":\"{s}\",\"dst\":\"{s}\",\"bits\":{d},\"total_tensors\":{d},\"quantized_tensors\":{d},\"src_bytes\":{d},\"dst_bytes\":{d}}}\n",
+        .{ src_dir.?, dst_dir.?, bits, stats.total_tensors, stats.quantized_tensors, stats.src_bytes, stats.dst_bytes },
     );
     try stdout.flush();
 }

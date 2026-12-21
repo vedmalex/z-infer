@@ -220,6 +220,20 @@ pub fn quantizeDirTo2Bit(
     src_dir: []const u8,
     dst_dir: []const u8,
 ) !QuantizeStats {
+    return quantizeDir(allocator, io, src_dir, dst_dir, 2);
+}
+
+/// Requantizes an MLX affine safetensors directory (4-bit / 6-bit / 8-bit) to `target_bits` (2 or 3, group_size = 64)
+/// for all `backbone.layers.*.weight` linear projections, copying all other tensors byte-for-byte.
+pub fn quantizeDir(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    src_dir: []const u8,
+    dst_dir: []const u8,
+    target_bits: u8,
+) !QuantizeStats {
+    if (target_bits != 2 and target_bits != 3) return error.UnsupportedTargetBits;
+
     try std.Io.Dir.cwd().createDirPath(io, dst_dir);
 
     const aux_files = [_][]const u8{
@@ -346,11 +360,11 @@ pub fn quantizeDirTo2Bit(
                 cur_off += len;
             },
             .quantized_triplet => |q| {
-                const w_cols_2bit = q.cols / 16;
-                const w_len: u64 = @as(u64, q.rows) * @as(u64, w_cols_2bit) * 4;
+                const w_cols_out = (q.cols * target_bits) / 32;
+                const w_len: u64 = @as(u64, q.rows) * @as(u64, w_cols_out) * 4;
                 const sb_len: u64 = @as(u64, q.rows) * @as(u64, q.n_groups) * 2;
 
-                const w_dims = [_]usize{ q.rows, w_cols_2bit };
+                const w_dims = [_]usize{ q.rows, w_cols_out };
                 const sb_dims = [_]usize{ q.rows, q.n_groups };
 
                 try appendTensorHeader(&header, allocator, &is_first, q.weight.name, .u32, &w_dims, cur_off, cur_off + w_len);
@@ -384,9 +398,10 @@ pub fn quantizeDirTo2Bit(
                 try writer.interface.writeAll(info.data);
             },
             .quantized_triplet => |q| {
-                const w_cols_2bit = q.cols / 16;
-                const row_w_out = try allocator.alloc(u32, w_cols_2bit);
+                const w_cols_out = (q.cols * target_bits) / 32;
+                const row_w_out = try allocator.alloc(u32, w_cols_out);
                 defer allocator.free(row_w_out);
+                const row_w_bytes = std.mem.sliceAsBytes(row_w_out);
 
                 const total_sb = q.rows * q.n_groups;
                 const scales_out = try allocator.alloc(u16, total_sb);
@@ -396,6 +411,7 @@ pub fn quantizeDirTo2Bit(
 
                 const src_packed: [*]align(1) const u32 = @ptrCast(q.weight.data.ptr);
                 const src_packed_cols = q.weight.dims[1];
+                const max_q: f32 = if (target_bits == 2) 3.0 else 7.0;
 
                 var w_buf: [GROUP_SIZE]f32 = undefined;
 
@@ -416,29 +432,49 @@ pub fn quantizeDirTo2Bit(
                             if (v > max_v) max_v = v;
                         }
 
-                        const new_scale: f32 = if (max_v > min_v) (max_v - min_v) / 3.0 else 0.0;
+                        const new_scale: f32 = if (max_v > min_v) (max_v - min_v) / max_q else 0.0;
                         const new_bias: f32 = min_v;
                         const inv_scale: f32 = if (new_scale > 0.0) 1.0 / new_scale else 0.0;
 
                         scales_out[sb_row_off + g] = f32ToBf16(new_scale);
                         biases_out[sb_row_off + g] = f32ToBf16(new_bias);
 
-                        for (0..4) |c| {
-                            var word: u32 = 0;
-                            inline for (0..16) |i| {
-                                const v = w_buf[c * 16 + i];
-                                const q2: u32 = if (inv_scale > 0.0) blk: {
-                                    const scaled = @round((v - new_bias) * inv_scale);
-                                    const clamped = std.math.clamp(scaled, 0.0, 3.0);
-                                    break :blk @intFromFloat(clamped);
-                                } else 0;
-                                word |= q2 << @as(u5, @intCast(2 * i));
+                        if (target_bits == 2) {
+                            for (0..4) |c| {
+                                var word: u32 = 0;
+                                inline for (0..16) |i| {
+                                    const v = w_buf[c * 16 + i];
+                                    const q2: u32 = if (inv_scale > 0.0) blk: {
+                                        const scaled = @round((v - new_bias) * inv_scale);
+                                        const clamped = std.math.clamp(scaled, 0.0, 3.0);
+                                        break :blk @intFromFloat(clamped);
+                                    } else 0;
+                                    word |= q2 << @as(u5, @intCast(2 * i));
+                                }
+                                row_w_out[g * 4 + c] = word;
                             }
-                            row_w_out[g * 4 + c] = word;
+                        } else {
+                            // 3-bit: 64 weights -> 24 bytes (6 u32 words), 8 weights per 3 bytes.
+                            const dst_group = row_w_bytes[g * 24 ..][0..24];
+                            for (0..8) |blk_i| {
+                                var v24: u32 = 0;
+                                inline for (0..8) |j| {
+                                    const v = w_buf[blk_i * 8 + j];
+                                    const q3: u32 = if (inv_scale > 0.0) blk: {
+                                        const scaled = @round((v - new_bias) * inv_scale);
+                                        const clamped = std.math.clamp(scaled, 0.0, 7.0);
+                                        break :blk @intFromFloat(clamped);
+                                    } else 0;
+                                    v24 |= q3 << @as(u5, @intCast(3 * j));
+                                }
+                                dst_group[blk_i * 3 + 0] = @truncate(v24);
+                                dst_group[blk_i * 3 + 1] = @truncate(v24 >> 8);
+                                dst_group[blk_i * 3 + 2] = @truncate(v24 >> 16);
+                            }
                         }
                     }
 
-                    try writer.interface.writeAll(std.mem.sliceAsBytes(row_w_out));
+                    try writer.interface.writeAll(row_w_bytes);
                 }
 
                 try writer.interface.writeAll(std.mem.sliceAsBytes(scales_out));
@@ -588,5 +624,139 @@ test "quantizeDirTo2Bit: synthetic 4-bit linear + BF16 norm roundtrip" {
 
     const out_norm = try sf.requireTensor("backbone.norm.weight");
     try std.testing.expectEqual(safetensors.Dtype.bf16, out_norm.dtype);
+    try std.testing.expectEqualSlices(u8, norm_bytes, out_norm.data);
+}
+
+test "quantizeDir: target_bits == 3 synthetic 4-bit linear + BF16 norm roundtrip" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    const tmp_root = "/tmp/z_infer_target/w7b_test_3bit";
+    const src_dir = "/tmp/z_infer_target/w7b_test_3bit/src";
+    const dst_dir = "/tmp/z_infer_target/w7b_test_3bit/dst";
+
+    std.Io.Dir.cwd().deleteTree(io, tmp_root) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, tmp_root) catch {};
+
+    try std.Io.Dir.cwd().createDirPath(io, src_dir);
+
+    const rows: usize = 2;
+    const cols: usize = 128;
+    const n_groups: usize = cols / GROUP_SIZE; // 2
+    const packed_cols_4bit: usize = cols / 8; // 16
+    const packed_cols_3bit: usize = (cols * 3) / 32; // 12
+
+    var w_data: [rows * packed_cols_4bit]u32 = undefined;
+    for (&w_data, 0..) |*word, idx| {
+        var v: u32 = 0;
+        for (0..8) |j| {
+            const q: u32 = @intCast((idx + j) & 0xF);
+            v |= q << @as(u5, @intCast(j * 4));
+        }
+        word.* = v;
+    }
+
+    const s_data = [_]u16{
+        f32ToBf16(0.1),  f32ToBf16(0.2),
+        f32ToBf16(0.05), f32ToBf16(0.15),
+    };
+    const b_data = [_]u16{
+        f32ToBf16(-0.5), f32ToBf16(-1.0),
+        f32ToBf16(-0.2), f32ToBf16(-0.8),
+    };
+    var norm_data: [cols]u16 = undefined;
+    for (&norm_data, 0..) |*v, i| {
+        v.* = f32ToBf16(1.0 + @as(f32, @floatFromInt(i)) * 0.01);
+    }
+
+    const w_bytes = std.mem.sliceAsBytes(&w_data);
+    const s_bytes = std.mem.sliceAsBytes(&s_data);
+    const b_bytes = std.mem.sliceAsBytes(&b_data);
+    const norm_bytes = std.mem.sliceAsBytes(&norm_data);
+
+    const o0: usize = 0;
+    const o1: usize = o0 + w_bytes.len;
+    const o2: usize = o1 + s_bytes.len;
+    const o3: usize = o2 + b_bytes.len;
+    const o4: usize = o3 + norm_bytes.len;
+
+    const header_json = try std.fmt.allocPrint(
+        alloc,
+        "{{\"backbone.layers.0.self_attn.q_proj.weight\":{{\"dtype\":\"U32\",\"shape\":[2,16],\"data_offsets\":[{d},{d}]}}," ++
+            "\"backbone.layers.0.self_attn.q_proj.scales\":{{\"dtype\":\"BF16\",\"shape\":[2,2],\"data_offsets\":[{d},{d}]}}," ++
+            "\"backbone.layers.0.self_attn.q_proj.biases\":{{\"dtype\":\"BF16\",\"shape\":[2,2],\"data_offsets\":[{d},{d}]}}," ++
+            "\"backbone.norm.weight\":{{\"dtype\":\"BF16\",\"shape\":[128],\"data_offsets\":[{d},{d}]}}}}",
+        .{ o0, o1, o1, o2, o2, o3, o3, o4 },
+    );
+    defer alloc.free(header_json);
+
+    {
+        const f = try std.Io.Dir.cwd().createFile(io, src_dir ++ "/model.safetensors", .{ .truncate = true });
+        defer f.close(io);
+        var wbuf: [4096]u8 = undefined;
+        var w = f.writer(io, &wbuf);
+        var hlen: [8]u8 = undefined;
+        std.mem.writeInt(u64, &hlen, @intCast(header_json.len), .little);
+        try w.interface.writeAll(&hlen);
+        try w.interface.writeAll(header_json);
+        try w.interface.writeAll(w_bytes);
+        try w.interface.writeAll(s_bytes);
+        try w.interface.writeAll(b_bytes);
+        try w.interface.writeAll(norm_bytes);
+        try w.interface.flush();
+    }
+
+    const stats = try quantizeDir(alloc, io, src_dir, dst_dir, 3);
+    try std.testing.expectEqual(@as(usize, 4), stats.total_tensors);
+    try std.testing.expectEqual(@as(usize, 1), stats.quantized_tensors);
+    try std.testing.expect(stats.dst_bytes < stats.src_bytes);
+
+    var sf = try safetensors.SafetensorsFile.open(alloc, io, dst_dir ++ "/model.safetensors");
+    defer sf.deinit();
+
+    const out_w = try sf.requireTensor("backbone.layers.0.self_attn.q_proj.weight");
+    try std.testing.expectEqual(safetensors.Dtype.u32, out_w.dtype);
+    try std.testing.expectEqual(@as(u8, 2), out_w.n_dims);
+    try std.testing.expectEqual(rows, out_w.dims[0]);
+    try std.testing.expectEqual(packed_cols_3bit, out_w.dims[1]);
+    try std.testing.expectEqual(rows * packed_cols_3bit * 4, out_w.data.len);
+
+    const out_s = try sf.requireTensor("backbone.layers.0.self_attn.q_proj.scales");
+    const out_b = try sf.requireTensor("backbone.layers.0.self_attn.q_proj.biases");
+    try std.testing.expectEqual(n_groups, out_s.dims[1]);
+    try std.testing.expectEqual(n_groups, out_b.dims[1]);
+
+    // Verify dequantized 3-bit values are within expected quantization error of original 4-bit values
+    const s_out_ptr: [*]align(1) const u16 = @ptrCast(out_s.data.ptr);
+    const b_out_ptr: [*]align(1) const u16 = @ptrCast(out_b.data.ptr);
+    for (0..rows) |r| {
+        for (0..n_groups) |g| {
+            var orig: [GROUP_SIZE]f32 = undefined;
+            dequantGroup64(
+                &orig,
+                @as([*]const u32, &w_data) + r * packed_cols_4bit,
+                g,
+                .b4,
+                safetensors.bf16ToF32(s_data[r * n_groups + g]),
+                safetensors.bf16ToF32(b_data[r * n_groups + g]),
+            );
+            const sc = safetensors.bf16ToF32(s_out_ptr[r * n_groups + g]);
+            const bi = safetensors.bf16ToF32(b_out_ptr[r * n_groups + g]);
+            const grp_bytes = out_w.data[(r * packed_cols_3bit * 4) + g * 24 ..][0..24];
+            for (0..8) |blk_i| {
+                const v24: u32 = @as(u32, grp_bytes[blk_i * 3]) |
+                    (@as(u32, grp_bytes[blk_i * 3 + 1]) << 8) |
+                    (@as(u32, grp_bytes[blk_i * 3 + 2]) << 16);
+                for (0..8) |j| {
+                    const q3: f32 = @floatFromInt((v24 >> @as(u5, @intCast(3 * j))) & 0x7);
+                    const rec = q3 * sc + bi;
+                    const err = @abs(rec - orig[blk_i * 8 + j]);
+                    try std.testing.expect(err <= sc * 0.6 + 0.02);
+                }
+            }
+        }
+    }
+
+    const out_norm = try sf.requireTensor("backbone.norm.weight");
     try std.testing.expectEqualSlices(u8, norm_bytes, out_norm.data);
 }
