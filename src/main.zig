@@ -9,7 +9,7 @@ const usage =
     \\  z-infer search  --model <gguf> --index <npy> --query <text> [--ids <jsonl>] [--top-k <n>] [--threads <n>]
     \\  z-infer vad     --model <ggml.bin> --audio <wav> [--threshold <f>] [--min-speech-ms <n>] [--min-silence-ms <n>]
     \\  z-infer diarize --model <gguf> --audio <wav> [--format rttm|jsonl] [--onset <f>] [--offset <f>] [--min-duration-on <f>] [--min-duration-off <f>] [--threads <n>]
-    \\  z-infer stt     --model <ggml.bin> --audio <wav> [--lang <code>] [--threads <n>]
+    \\  z-infer stt     --model <ggml.bin|gguf> --audio <wav> [--lang <code>] [--threads <n>]
     \\  z-infer --help
     \\
 ;
@@ -381,12 +381,39 @@ fn cmdStt(
         try z_infer.audio.resampleTo16k(allocator, wav.samples, wav.sample_rate);
     defer if (wav.sample_rate != 16000) allocator.free(pcm_16k);
 
-    var model = try z_infer.whisper.WhisperModel.initFromGgml(allocator, io, model_path.?, threads);
-    defer model.deinit();
+    const magic = try sniffFileMagic(io, model_path.?);
+    if (magic == 0x46554747) {
+        // GGUF v3 -> GigaAM (and future GGUF STT architectures)
+        var model = try z_infer.gigaam.GigaamModel.initFromGguf(allocator, io, model_path.?, threads);
+        defer model.deinit();
 
-    const text = try model.transcribe(allocator, pcm_16k, .{ .lang = lang });
-    defer allocator.free(text);
+        var res = try model.transcribe(allocator, pcm_16k, .{});
+        defer res.deinit(allocator);
 
-    try stdout.print("{s}\n", .{std.mem.trim(u8, text, " \r\n\t")});
-    try stdout.flush();
+        try stdout.print("{s}\n", .{std.mem.trim(u8, res.text, " \r\n\t")});
+        try stdout.flush();
+    } else if (magic == 0x67676d6c) {
+        // Legacy GGML -> Whisper
+        var model = try z_infer.whisper.WhisperModel.initFromGgml(allocator, io, model_path.?, threads);
+        defer model.deinit();
+
+        const text = try model.transcribe(allocator, pcm_16k, .{ .lang = lang });
+        defer allocator.free(text);
+
+        try stdout.print("{s}\n", .{std.mem.trim(u8, text, " \r\n\t")});
+        try stdout.flush();
+    } else {
+        try stderr.print("Unsupported STT model format (magic=0x{x:0>8}; expected GGUF or GGML)\n", .{magic});
+        try stderr.flush();
+        std.process.exit(2);
+    }
+}
+
+fn sniffFileMagic(io: std.Io, path: []const u8) !u32 {
+    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+    var buf: [4]u8 = undefined;
+    var r = file.reader(io, &.{});
+    try r.interface.readSliceAll(&buf);
+    return std.mem.readInt(u32, &buf, .little);
 }

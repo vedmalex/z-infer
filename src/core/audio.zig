@@ -421,6 +421,34 @@ const RFFT400_TWIDDLES: Rfft400Twiddles = blk: {
     break :blk tw;
 };
 
+/// Comptime twiddle tables for exact 320-point RFFT (64 x 5) in SoA layout.
+const Rfft320Twiddles = struct {
+    tw64x5_re: [64][5]f32,
+    tw64x5_im: [64][5]f32,
+    tw5_re: [3][5]f32,
+    tw5_im: [3][5]f32,
+};
+
+const RFFT320_TWIDDLES: Rfft320Twiddles = blk: {
+    @setEvalBranchQuota(100000);
+    var tw: Rfft320Twiddles = undefined;
+    for (0..64) |k1| {
+        for (0..5) |n2| {
+            const angle: f64 = -2.0 * std.math.pi * @as(f64, @floatFromInt(k1 * n2)) / 320.0;
+            tw.tw64x5_re[k1][n2] = @floatCast(@cos(angle));
+            tw.tw64x5_im[k1][n2] = @floatCast(@sin(angle));
+        }
+    }
+    for (0..3) |k2| {
+        for (0..5) |n2| {
+            const angle: f64 = -2.0 * std.math.pi * @as(f64, @floatFromInt(k2 * n2)) / 5.0;
+            tw.tw5_re[k2][n2] = @floatCast(@cos(angle));
+            tw.tw5_im[k2][n2] = @floatCast(@sin(angle));
+        }
+    }
+    break :blk tw;
+};
+
 /// In-place radix-2 Cooley-Tukey FFT on SoA `(re, im)` slices whose length is a power of two.
 /// Uses comptime twiddle tables for `n <= 1024` and `@Vector(4, f32)` butterflies when `half >= 4`.
 fn fftRadix2SoA(re: []f32, im: []f32) void {
@@ -587,12 +615,74 @@ fn rfft400(input: *const [400]f32, out: []Complex) void {
     }
 }
 
+/// Exact 320-point RFFT using mixed-radix Cooley-Tukey decomposition 320 = 64 x 5.
+/// Uses comptime SoA twiddle tables and SIMD `@Vector(4, f32)` with 0 runtime `@cos`/`@sin`.
+fn rfft320(input: []const f32, out: []Complex) void {
+    std.debug.assert(input.len == 320 and out.len == 161);
+    const N1: usize = 64;
+    const N2: usize = 5;
+
+    // Step 1: 5 radix-2 FFTs of length 64 along stride-5 columns
+    var t_re: [N1][N2]f32 = undefined;
+    var t_im: [N1][N2]f32 = undefined;
+    var col_re: [N1]f32 = undefined;
+    var col_im: [N1]f32 = undefined;
+
+    for (0..N2) |n2| {
+        for (0..N1) |n1| {
+            col_re[n1] = input[n1 * N2 + n2];
+            col_im[n1] = 0.0;
+        }
+        fftRadix2SoA(&col_re, &col_im);
+        for (0..N1) |k1| {
+            // Step 2: Multiply by comptime twiddle factor exp(-2*pi*i * k1 * n2 / 320)
+            const wr = RFFT320_TWIDDLES.tw64x5_re[k1][n2];
+            const wi = RFFT320_TWIDDLES.tw64x5_im[k1][n2];
+            const cr = col_re[k1];
+            const ci = col_im[k1];
+            t_re[k1][n2] = cr * wr - ci * wi;
+            t_im[k1][n2] = cr * wi + ci * wr;
+        }
+    }
+
+    // Step 3: 64 DFTs of length 5 along n2 -> X[k1 + 64 * k2] for k <= 160.
+    for (0..N1) |k1| {
+        for (0..3) |k2| {
+            const k = k1 + N1 * k2;
+            if (k > 160) break;
+
+            const vr: @Vector(4, f32) = t_re[k1][0..4].*;
+            const vi: @Vector(4, f32) = t_im[k1][0..4].*;
+            const cr: @Vector(4, f32) = RFFT320_TWIDDLES.tw5_re[k2][0..4].*;
+            const ci: @Vector(4, f32) = RFFT320_TWIDDLES.tw5_im[k2][0..4].*;
+
+            const acc_re_v = vr * cr - vi * ci;
+            const acc_im_v = vr * ci + vi * cr;
+
+            const vr4 = t_re[k1][4];
+            const vi4 = t_im[k1][4];
+            const cr4 = RFFT320_TWIDDLES.tw5_re[k2][4];
+            const ci4 = RFFT320_TWIDDLES.tw5_im[k2][4];
+
+            out[k] = .{
+                .re = @reduce(.Add, acc_re_v) + (vr4 * cr4 - vi4 * ci4),
+                .im = @reduce(.Add, acc_im_v) + (vr4 * ci4 + vi4 * cr4),
+            };
+        }
+    }
+}
+
 /// Real-to-complex FFT: `input` of length `N` -> `out` of length `N / 2 + 1`.
 /// Uses radix-2 Cooley-Tukey for powers of two (<= 4096 stack-allocated),
-/// exact mixed-radix `16 x 25` for `N == 400`, and direct DFT fallback otherwise.
+/// exact mixed-radix `64 x 5` for `N == 320`, `16 x 25` for `N == 400`, and direct DFT fallback otherwise.
 pub fn rfft(input: []const f32, out: []Complex) !void {
     const n = input.len;
     if (n == 0 or out.len != n / 2 + 1) return error.InvalidLength;
+
+    if (n == 320) {
+        rfft320(input, out);
+        return;
+    }
 
     if (n == 400) {
         rfft400(input[0..400], out);
@@ -1553,4 +1643,39 @@ test "WhisperMel: mel-major layout, n_len=(N+480000)/160, and normalization" {
     try std.testing.expect(peak_mel >= 38 and peak_mel <= 50);
     try std.testing.expect(peak_val > wmel.data[100 * wmel.n_len + 500] + 0.5);
     try std.testing.expectApproxEqAbs(min_v, wmel.data[peak_mel * wmel.n_len + 3500], 1e-5);
+}
+
+test "RFFT: exact mixed-radix 320 matches naive DFT within 1e-4" {
+    const n: usize = 320;
+    const n_bins = n / 2 + 1;
+
+    var input: [n]f32 = undefined;
+    for (0..n) |i| {
+        const fi: f64 = @floatFromInt(i);
+        input[i] = @floatCast(0.6 * @sin(2.0 * std.math.pi * 7.0 * fi / 320.0) +
+            0.35 * @cos(2.0 * std.math.pi * 53.0 * fi / 320.0) -
+            0.15 * @sin(2.0 * std.math.pi * 119.0 * fi / 320.0));
+    }
+
+    var got: [n_bins]Complex = undefined;
+    try rfft(&input, &got);
+
+    var max_abs_diff: f32 = 0.0;
+    const inv_n: f64 = -2.0 * std.math.pi / @as(f64, @floatFromInt(n));
+    for (0..n_bins) |k| {
+        var re: f64 = 0.0;
+        var im: f64 = 0.0;
+        const wk = inv_n * @as(f64, @floatFromInt(k));
+        for (0..n) |i| {
+            const a = wk * @as(f64, @floatFromInt(i));
+            const x: f64 = input[i];
+            re += x * @cos(a);
+            im += x * @sin(a);
+        }
+        const diff_re: f32 = @abs(got[k].re - @as(f32, @floatCast(re)));
+        const diff_im: f32 = @abs(got[k].im - @as(f32, @floatCast(im)));
+        max_abs_diff = @max(max_abs_diff, @max(diff_re, diff_im));
+    }
+
+    try std.testing.expect(max_abs_diff < 1e-4);
 }

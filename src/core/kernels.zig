@@ -682,6 +682,26 @@ pub inline fn geluTanh(x: f32) f32 {
     return 0.5 * x * (1.0 + std.math.tanh(inner));
 }
 
+/// In-place SiLU (Swish): `x[i] = x[i] / (1.0 + exp(-x[i]))` using `fastExp4`
+/// (4-wide `@Vector(4, f32)` + scalar tail via `fastExp4`, 0 libc/libm calls).
+pub fn siluInPlace(x: []f32) void {
+    const V4 = @Vector(4, f32);
+    const ones: V4 = @splat(1.0);
+    var i: usize = 0;
+    while (i + 4 <= x.len) : (i += 4) {
+        const v: V4 = x[i..][0..4].*;
+        x[i..][0..4].* = v / (ones + fastExp4(-v));
+    }
+    if (i < x.len) {
+        var tail: [4]f32 = .{ 0.0, 0.0, 0.0, 0.0 };
+        const rem = x.len - i;
+        for (0..rem) |k| tail[k] = x[i + k];
+        const v: V4 = tail;
+        const res: [4]f32 = v / (ones + fastExp4(-v));
+        for (0..rem) |k| x[i + k] = res[k];
+    }
+}
+
 /// Vectorized RMSNorm: dst[i] = src[i] * rsqrt(mean(src^2) + eps) * weight[i]
 pub fn rmsNorm(src: []const f32, dst: []f32, weight: [*]align(1) const f32, eps: f32) void {
     const n = src.len;
@@ -1840,5 +1860,19 @@ test "fastExp4 matches @exp across [-20.0, 20.0] with rel_err < 1e-4" {
             const rel_err = @abs(got[k] - ref[k]) / ref[k];
             try std.testing.expect(rel_err < 1e-4);
         }
+    }
+}
+
+test "siluInPlace matches x / (1 + exp(-x)) within 1e-4 including non-multiple-of-4 tail" {
+    var buf = [_]f32{ -2.0, -1.0, 0.0, 1.0, 2.0, -3.5, -0.25, 0.25, 3.5, -5.0, 5.0, -0.5, 1.5 };
+    var expected: [buf.len]f32 = undefined;
+    for (buf, 0..) |v, idx| {
+        expected[idx] = v / (1.0 + @exp(-v));
+    }
+
+    siluInPlace(&buf);
+
+    for (buf, expected) |got, exp| {
+        try std.testing.expectApproxEqAbs(exp, got, 1e-4);
     }
 }

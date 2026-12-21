@@ -120,6 +120,7 @@ pub const GenericGguf = struct {
     owns_mmap: bool = false,
     metadata: std.StringHashMapUnmanaged(MetaValue) = .{},
     tensors: std.StringHashMapUnmanaged(TensorView) = .{},
+    tokens: [][]const u8 = &.{},
 
     pub fn open(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !GenericGguf {
         const file = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only });
@@ -165,6 +166,9 @@ pub const GenericGguf = struct {
         var tensors: std.StringHashMapUnmanaged(TensorView) = .{};
         errdefer tensors.deinit(allocator);
 
+        var tokens: [][]const u8 = &.{};
+        errdefer if (tokens.len > 0) allocator.free(tokens);
+
         var alignment: usize = 32;
 
         var kv_i: u64 = 0;
@@ -195,6 +199,44 @@ pub const GenericGguf = struct {
                 8 => {
                     const val = try r.readString();
                     try metadata.put(allocator, key, .{ .string = val });
+                },
+                9 => {
+                    if (std.mem.eql(u8, key, "tokenizer.ggml.tokens")) {
+                        const et = try r.readInt(u32);
+                        const len = try r.readInt(u64);
+                        if (et == 8) {
+                            if (tokens.len > 0) {
+                                allocator.free(tokens);
+                                tokens = &.{};
+                            }
+                            const tok_len = std.math.cast(usize, len) orelse return error.Overflow;
+                            if (tok_len > 0) {
+                                tokens = try allocator.alloc([]const u8, tok_len);
+                                for (tokens) |*slot| {
+                                    slot.* = try r.readString();
+                                }
+                            }
+                        } else {
+                            const fixed_size: usize = switch (et) {
+                                0, 1, 7 => 1,
+                                2, 3 => 2,
+                                4, 5, 6 => 4,
+                                10, 11, 12 => 8,
+                                else => 0,
+                            };
+                            if (fixed_size > 0) {
+                                const skip_len = try std.math.mul(usize, std.math.cast(usize, len) orelse return error.Overflow, fixed_size);
+                                _ = try r.readBytes(skip_len);
+                            } else {
+                                var j: u64 = 0;
+                                while (j < len) : (j += 1) {
+                                    try r.skipValue(et);
+                                }
+                            }
+                        }
+                    } else {
+                        try r.skipValue(vtype);
+                    }
                 },
                 10 => {
                     const val = try r.readInt(u64);
@@ -271,10 +313,13 @@ pub const GenericGguf = struct {
             .owns_mmap = false,
             .metadata = metadata,
             .tensors = tensors,
+            .tokens = tokens,
         };
     }
 
     pub fn deinit(self: *GenericGguf) void {
+        if (self.tokens.len > 0) self.allocator.free(self.tokens);
+        self.tokens = &.{};
         self.metadata.deinit(self.allocator);
         self.tensors.deinit(self.allocator);
         if (self.owns_mmap) {
@@ -283,6 +328,16 @@ pub const GenericGguf = struct {
             self.owns_mmap = false;
         }
         self.bytes = &.{};
+    }
+
+    pub fn getString(self: *const GenericGguf, key: []const u8) ?[]const u8 {
+        if (self.metadata.get(key)) |v| {
+            return switch (v) {
+                .string => |s| s,
+                else => null,
+            };
+        }
+        return null;
     }
 
     pub fn getU32(self: *const GenericGguf, key: []const u8, default: u32) u32 {
@@ -805,4 +860,50 @@ test "GenericGguf.initFromBytes: metadata, f32/f16 copyToF32, MissingTensor, Uns
     defer allocator.free(bad_ver);
     std.mem.writeInt(u32, bad_ver[4..8], 2, .little);
     try std.testing.expectError(error.UnsupportedGgufVersion, GenericGguf.initFromBytes(allocator, bad_ver));
+}
+
+test "GenericGguf: getString and tokenizer.ggml.tokens array parsing" {
+    const allocator = std.testing.allocator;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(allocator);
+
+    // Header: magic, version=3, n_tensors=0, n_kv=3
+    try buf.appendSlice(allocator, "GGUF");
+    try appendInt(&buf, allocator, u32, 3);
+    try appendInt(&buf, allocator, u64, 0);
+    try appendInt(&buf, allocator, u64, 3);
+
+    // KV 0: string
+    try appendString(&buf, allocator, "general.architecture");
+    try appendInt(&buf, allocator, u32, 8);
+    try appendString(&buf, allocator, "gigaam");
+
+    // KV 1: u32 (non-string for getString null check)
+    try appendString(&buf, allocator, "gigaam.d_model");
+    try appendInt(&buf, allocator, u32, 4);
+    try appendInt(&buf, allocator, u32, 768);
+
+    // KV 2: tokenizer.ggml.tokens (array of strings)
+    try appendString(&buf, allocator, "tokenizer.ggml.tokens");
+    try appendInt(&buf, allocator, u32, 9);
+    try appendInt(&buf, allocator, u32, 8);
+    try appendInt(&buf, allocator, u64, 3);
+    try appendString(&buf, allocator, "<unk>");
+    try appendString(&buf, allocator, "\xe2\x96\x81привет");
+    try appendString(&buf, allocator, "мир");
+
+    const aligned = std.mem.alignForward(usize, buf.items.len, 32);
+    try buf.appendNTimes(allocator, 0, aligned - buf.items.len);
+
+    var gguf = try GenericGguf.initFromBytes(allocator, buf.items);
+    defer gguf.deinit();
+
+    try std.testing.expectEqualStrings("gigaam", gguf.getString("general.architecture").?);
+    try std.testing.expect(gguf.getString("gigaam.d_model") == null);
+    try std.testing.expect(gguf.getString("missing.key") == null);
+
+    try std.testing.expectEqual(@as(usize, 3), gguf.tokens.len);
+    try std.testing.expectEqualStrings("<unk>", gguf.tokens[0]);
+    try std.testing.expectEqualStrings("\xe2\x96\x81привет", gguf.tokens[1]);
+    try std.testing.expectEqualStrings("мир", gguf.tokens[2]);
 }

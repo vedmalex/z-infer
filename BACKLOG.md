@@ -35,8 +35,8 @@
 
 ## Wave 4 (P2) — Shared Conformer+RNN-T (GigaAM v4 / Cohere 2 / Parakeet) + Qwen3-ASR + Higgs Audio v3
 > **Источник готовых GGUF-весов и архитектурный ориентир:** [`handy-computer/transcribe.cpp`](https://github.com/handy-computer/transcribe.cpp) (`huggingface.co/handy-computer` — численно верифицированные GGUF для всех семейств ниже).
-- [ ] **Общий Conformer/FastConformer + RNN-T/TDT/CTC блок (`src/core/conformer.zig`):** переиспользуемая база для `GigaAM v4 E2E-RNN-T`, `Cohere Transcribe 2.0 / nano`, `Parakeet`, `Canary`, `Nemotron 3.5 ASR`
-- [ ] `src/models/gigaam.zig` — **`GigaAM v4 E2E-RNN-T`** (`gigaam-v4-e2e-rnnt`, `gigaam-v3-e2e-rnnt`, `gigaam-v3-ctc` — лучший открытый русский STT + token timestamps)
+- [x] **Общий Conformer/FastConformer + RNN-T/TDT/CTC блок (`src/core/conformer.zig`):** переиспользуемая база для `GigaAM v4 E2E-RNN-T`, `Cohere Transcribe 2.0 / nano`, `Parakeet`, `Canary`, `Nemotron 3.5 ASR`
+- [x] `src/models/gigaam.zig` — **`GigaAM v4 E2E-RNN-T`** (`gigaam-v4-e2e-rnnt`, `gigaam-v3-e2e-rnnt`, `gigaam-v3-ctc` + token timestamps + auto-detect в `z-infer stt`; real-weights parity pending `R-008`)
 - [ ] `src/models/cohere_transcribe.zig` — `Cohere Transcribe 2.0` / `2.0-nano` (word timestamps)
 - [ ] `src/models/qwen3_asr.zig` — `Qwen3-ASR-0.6B-8bit` / `1.7B` (основная STT-модель `audiobook-studio`, замена Python+MLX с 17с холодным стартом)
 - [ ] `src/models/qwen3_tts.zig` — `Qwen3-TTS-0.6B`

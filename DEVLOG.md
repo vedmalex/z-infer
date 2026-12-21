@@ -78,3 +78,16 @@
   - `zig build dst`: `model_manager_sim` (`50×1000`) + `aosc_sim` (`50×200`) — **0 violations**.
   - `zig build release` / `zig build -Doptimize=ReleaseFast`: **exit 0**.
 - **Аудиты:** `Critic R1` (`FAIL` → Rev 2), `Perf Audit` (`vedmalex / gemini-4-neon`, `thought_level=high`), `DA_VERIFY` (`pi / openrouter/~deepseek/deepseek-flash-latest`, `thinking=high` — все M1–M4 исправлены).
+
+## 2026-12-21 — Wave 4a: Shared Conformer + RNN-T/CTC Core + GigaAM v3/v4 E2E-RNN-T
+
+- **Треки и файлы:**
+  - `W4A-0`: `src/core/gguf.zig` (`GenericGguf.getString` + `tokenizer.ggml.tokens` zero-copy массив), `src/core/audio.zig` (`comptime` `rfft320` = `64×5`, 0 runtime trig), `src/core/kernels.zig` (`siluInPlace` через `fastExp4`).
+  - `W4A-A`: `src/core/conformer.zig` (переиспользуемый Macaron Conformer block с RoPE + `fastExp4` online softmax + GLU + Depthwise Conv1d + LayerNorm; `WeightMatrix` F32/F16/Q8_0/Q5_0 с `PackedAct4` `sdot.4s` и dynamic tile stealing; `decodeRnntGreedy` LSTM+Joint и `decodeCtcGreedy`).
+  - `W4A-B`: `src/models/gigaam.zig` (`GigaamModel`: GGUF v3 loader, `n_fft=320` 64-mel HTK frontend, 2×Conv1d stride-2 subsampling, Conformer + RNN-T/CTC, long-form 25s chunking, SentencePiece detokenizer; synthetic tiny RNN-T & CTC end-to-end + побитовый тест `1 thread == 4 threads`).
+  - `Coord`: `src/root.zig` (`refAllDecls`), `src/main.zig` (4-байтный sniff magic `GGUF` vs `lmgg` в `z-infer stt`).
+- **Проверки (Zig `0.17.1`):**
+  - `zig build test --summary all`: **50/50 pass, 0 fail**.
+  - `zig build dst`: `model_manager_sim` (`50×1000`) + `aosc_sim` (`50×200`) — **0 violations**.
+  - `zig build release` / `zig build -Doptimize=ReleaseFast`: **exit 0**.
+- **Аудиты:** `Critic R1` (`CONCERNS` → Rev 2); parity-gate на реальном `GIGAAM_GGUF` зафиксирован в `R-008`.
