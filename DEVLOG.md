@@ -115,3 +115,16 @@
   - `zig build dst`: `model_manager_sim` (`50×1000`) + `aosc_sim` (`50×200`) — **0 violations**.
   - `zig build release` / `zig build -Doptimize=ReleaseFast`: **exit 0**.
 - **Аудиты:** `Critic R1` (`CONCERNS` → Rev 2); parity-gate на реальном `COHERE_V2_GGUF` и word timestamps зафиксированы в `R-010`.
+
+## 2026-12-21 — Wave 4d: End-of-Turn (`Smart Turn v3.2`, `SAVA`) & LangID (`VoxLingua107 ECAPA-TDNN`)
+
+- **Треки и файлы:**
+  - `W4D-A`: `src/models/smart_turn.zig` (`SmartTurnModel`: 8s normalized waveform, Whisper Log-Mel + Encoder, Attention Pooling, MLP Classifier).
+  - `W4D-B`: `src/models/sava.zig` (`SavaModel` + `SavaSession`: streaming 640-sample / 40 ms causal Log-Mel + `ln rms`, 2-frame mixer, sliding-window GQA + SwiGLU trunk, VAD + Turn heads, 0 аллокаций в `step()`).
+  - `W4D-C`: `src/models/ecapa_langid.zig` (`EcapaLangIdModel`: Hamming Log-Mel + `sentence_mean`, TDNN0 + 3× SE-Res2Net + MFA + Attentive Statistics Pooling + 2-layer Classifier → top-K языков).
+  - `Coord`: `src/root.zig` (`refAllDecls`), `src/main.zig` (CLI `z-infer turn` и `z-infer langid`).
+- **Проверки (Zig `0.17.1`):**
+  - `zig build test --summary all`: **66/66 pass, 0 fail** (0 утечек под `std.testing.allocator`).
+  - `zig build dst`: `model_manager_sim` (`50×1000`) + `aosc_sim` (`50×200`) — **0 violations**.
+  - `zig build release` / `zig build -Doptimize=ReleaseFast`: **exit 0**.
+- **Риски:** parity-gate на реальных GGUF-весах (`Smart Turn`, `SAVA`, `ECAPA-TDNN`) зафиксирован в `R-011`.

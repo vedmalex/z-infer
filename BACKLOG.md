@@ -42,7 +42,7 @@
 - [ ] `src/models/qwen3_tts.zig` — `Qwen3-TTS-0.6B`
 - [ ] `src/models/higgs_stt.zig` — `Higgs Audio v3 STT` (`bosonai/higgs-audio-v3-stt`, переиспользует Whisper-энкодер из Wave 3 + `causal_lm.zig`)
 - [ ] `src/models/higgs_tts.zig` — `Higgs TTS 3 4B` (`bosonai/higgs-tts-3-4b`, 8/6/4 bit) + CLI `z-infer tts`
-- [ ] **End-of-Turn / VAD & LangID (из `transcribe.cpp`):**
+- [x] **End-of-Turn / VAD & LangID (из `transcribe.cpp`):**
   - `src/models/smart_turn.zig` — `Smart Turn v3.2` (end-of-turn detection)
-  - `src/models/sava.zig` — `SAVA` (streaming end-of-turn / voice activation)
-  - `src/models/ecapa_langid.zig` — `VoxLingua107 ECAPA-TDNN` (107 languages ID) + CLI `z-infer langid` / `z-infer turn`
+  - `src/models/sava.zig` — `SAVA` (streaming 40 ms end-of-turn / voice activation)
+  - `src/models/ecapa_langid.zig` — `VoxLingua107 ECAPA-TDNN` (107 languages ID) + CLI `z-infer langid` / `z-infer turn` (real-weights parity pending `R-011`)

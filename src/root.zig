@@ -21,6 +21,9 @@ pub const models = struct {
     pub const gigaam = @import("models/gigaam.zig");
     pub const qwen3_asr = @import("models/qwen3_asr.zig");
     pub const cohere_transcribe = @import("models/cohere_transcribe.zig");
+    pub const smart_turn = @import("models/smart_turn.zig");
+    pub const sava = @import("models/sava.zig");
+    pub const ecapa_langid = @import("models/ecapa_langid.zig");
 };
 
 // Convenience top-level re-exports
@@ -39,6 +42,9 @@ pub const whisper = models.whisper;
 pub const gigaam = models.gigaam;
 pub const qwen3_asr = models.qwen3_asr;
 pub const cohere_transcribe = models.cohere_transcribe;
+pub const smart_turn = models.smart_turn;
+pub const sava = models.sava;
+pub const ecapa_langid = models.ecapa_langid;
 
 test {
     std.testing.refAllDecls(core.gguf);
@@ -56,4 +62,7 @@ test {
     std.testing.refAllDecls(models.gigaam);
     std.testing.refAllDecls(models.qwen3_asr);
     std.testing.refAllDecls(models.cohere_transcribe);
+    std.testing.refAllDecls(models.smart_turn);
+    std.testing.refAllDecls(models.sava);
+    std.testing.refAllDecls(models.ecapa_langid);
 }

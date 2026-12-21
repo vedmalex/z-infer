@@ -10,6 +10,8 @@ const usage =
     \\  z-infer vad     --model <ggml.bin> --audio <wav> [--threshold <f>] [--min-speech-ms <n>] [--min-silence-ms <n>]
     \\  z-infer diarize --model <gguf> --audio <wav> [--format rttm|jsonl] [--onset <f>] [--offset <f>] [--min-duration-on <f>] [--min-duration-off <f>] [--threads <n>]
     \\  z-infer stt     --model <ggml.bin|gguf> --audio <wav> [--lang <code>] [--threads <n>]
+    \\  z-infer turn    --model <gguf> --audio <wav> [--threads <n>]
+    \\  z-infer langid  --model <gguf> --audio <wav> [--top-k <n>] [--threads <n>]
     \\  z-infer --help
     \\
 ;
@@ -44,6 +46,10 @@ pub fn main(init: std.process.Init) !void {
         try cmdDiarize(gpa, io, args[2..], stdout, stderr);
     } else if (std.mem.eql(u8, cmd, "stt")) {
         try cmdStt(gpa, io, args[2..], stdout, stderr);
+    } else if (std.mem.eql(u8, cmd, "turn")) {
+        try cmdTurn(gpa, io, args[2..], stdout, stderr);
+    } else if (std.mem.eql(u8, cmd, "langid")) {
+        try cmdLangId(gpa, io, args[2..], stdout, stderr);
     } else {
         try stderr.print("Unknown command: {s}\n\n{s}", .{ cmd, usage });
         try stderr.flush();
@@ -450,4 +456,127 @@ fn sniffFileMagic(io: std.Io, path: []const u8) !u32 {
     var r = file.reader(io, &.{});
     try r.interface.readSliceAll(&buf);
     return std.mem.readInt(u32, &buf, .little);
+}
+
+fn cmdTurn(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    args: []const []const u8,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+) !void {
+    var model_path: ?[]const u8 = null;
+    var audio_path: ?[]const u8 = null;
+    var threads: usize = 0;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--model") and i + 1 < args.len) {
+            i += 1;
+            model_path = args[i];
+        } else if (std.mem.eql(u8, args[i], "--audio") and i + 1 < args.len) {
+            i += 1;
+            audio_path = args[i];
+        } else if (std.mem.eql(u8, args[i], "--threads") and i + 1 < args.len) {
+            i += 1;
+            threads = try std.fmt.parseInt(usize, args[i], 10);
+        } else {
+            try stderr.print("Unknown or incomplete flag: {s}\n", .{args[i]});
+            try stderr.flush();
+            std.process.exit(2);
+        }
+    }
+
+    if (model_path == null or audio_path == null) {
+        try stderr.writeAll("turn requires --model <gguf> and --audio <wav>\n");
+        try stderr.flush();
+        std.process.exit(2);
+    }
+
+    var wav = try z_infer.audio.readWavFile(allocator, io, audio_path.?);
+    defer wav.deinit(allocator);
+    const pcm_16k = if (wav.sample_rate == 16000) wav.samples else try z_infer.audio.resampleTo16k(allocator, wav.samples, wav.sample_rate);
+    defer if (wav.sample_rate != 16000) allocator.free(pcm_16k);
+
+    var g = try z_infer.gguf.GenericGguf.open(allocator, io, model_path.?);
+    defer g.deinit();
+
+    const arch = g.getString("general.architecture") orelse {
+        try stderr.writeAll("Missing required GGUF metadata key: general.architecture\n");
+        try stderr.flush();
+        std.process.exit(2);
+    };
+
+    if (std.mem.eql(u8, arch, "smart_turn")) {
+        var model = try z_infer.smart_turn.SmartTurnModel.initFromGenericGguf(allocator, io, &g, threads);
+        defer model.deinit();
+        const res = try model.predict(allocator, pcm_16k);
+        try stdout.print("{{\"probability\":{d:.6},\"is_complete\":{}}}\n", .{ res.probability, res.is_complete });
+    } else if (std.mem.eql(u8, arch, "sava")) {
+        var model = try z_infer.sava.SavaModel.initFromGenericGguf(allocator, io, &g, threads);
+        defer model.deinit();
+        const res = try model.predict(allocator, pcm_16k);
+        try stdout.print("{{\"speech_prob\":{d:.6},\"lookahead_prob\":{d:.6},\"turn_prob\":{d:.6},\"is_complete\":{}}}\n", .{ res.speech_prob, res.lookahead_prob, res.turn_prob, res.is_complete });
+    } else {
+        try stderr.print("Unsupported turn architecture: {s}\n", .{arch});
+        try stderr.flush();
+        std.process.exit(2);
+    }
+    try stdout.flush();
+}
+
+fn cmdLangId(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    args: []const []const u8,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+) !void {
+    var model_path: ?[]const u8 = null;
+    var audio_path: ?[]const u8 = null;
+    var top_k: usize = 5;
+    var threads: usize = 0;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--model") and i + 1 < args.len) {
+            i += 1;
+            model_path = args[i];
+        } else if (std.mem.eql(u8, args[i], "--audio") and i + 1 < args.len) {
+            i += 1;
+            audio_path = args[i];
+        } else if (std.mem.eql(u8, args[i], "--top-k") and i + 1 < args.len) {
+            i += 1;
+            top_k = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--threads") and i + 1 < args.len) {
+            i += 1;
+            threads = try std.fmt.parseInt(usize, args[i], 10);
+        } else {
+            try stderr.print("Unknown or incomplete flag: {s}\n", .{args[i]});
+            try stderr.flush();
+            std.process.exit(2);
+        }
+    }
+
+    if (model_path == null or audio_path == null) {
+        try stderr.writeAll("langid requires --model <gguf> and --audio <wav>\n");
+        try stderr.flush();
+        std.process.exit(2);
+    }
+
+    var wav = try z_infer.audio.readWavFile(allocator, io, audio_path.?);
+    defer wav.deinit(allocator);
+    const pcm_16k = if (wav.sample_rate == 16000) wav.samples else try z_infer.audio.resampleTo16k(allocator, wav.samples, wav.sample_rate);
+    defer if (wav.sample_rate != 16000) allocator.free(pcm_16k);
+
+    var model = try z_infer.ecapa_langid.EcapaLangIdModel.initFromGguf(allocator, io, model_path.?, threads);
+    defer model.deinit();
+
+    const preds = try model.identify(allocator, pcm_16k, top_k);
+    defer allocator.free(preds);
+
+    for (preds) |p| {
+        try stdout.print("{{\"label\":\"{s}\",\"class_id\":{d},\"prob\":{d:.6}}}\n", .{ p.label, p.class_id, p.prob });
+    }
+    try stdout.flush();
 }
