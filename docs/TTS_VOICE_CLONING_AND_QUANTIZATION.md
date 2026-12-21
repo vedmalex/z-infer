@@ -59,6 +59,36 @@
 3. **Экспорт в MLX-affine `model.safetensors`:**
    - Упаковать каждую матрицу в little-endian `u32` (`4-bit`: 8 весов/`u32`, `3-bit`: 24 бита = 8 весов в 3 байтах, `2-bit`: 16 весов/`u32`) + `scales`/`biases` в `BF16` (`group_size=64`).
    - Скопировать `config.json`, `tokenizer.json`, `tokenizer_config.json`, `chat_template.jinja`.
-4. **Приёмка в `z-infer`:**
-   - Прогнать `z-infer tts --model <dir> --ref-codes vedmalex_short.npy --ref-text vedmalex_short.txt --voice-cache test.vcache --text "..." --out test.wav`.
-   - Проверить `is_clean == true`, `click_count == 0`, прогнать STT (`cohere-transcribe-2.0-nano` / `Qwen3-ASR-0.6B`) и обязательно послушать ушами (`R-012`).
+## 4. Итоговые замеры на Apple M1 (16 GiB, `ReleaseFast`, `--gpu --voice-cache`, ваш голос `vedmalex_short.npy`)
+
+| Модель (`vedmalex/*`) | Режим | Размер | Cold cache (524 фрейма) | Warm (`0 ms` prefill) | Речь / STT (`Qwen3-ASR-0.6B`) | Назначение |
+|---|---|---:|---:|---:|---|---|
+| **`higgs-tts-3-4b-awq-4bit`** | Metal GPU (`B=1`) | 2.96 GiB | 151.19 с | **32.08 с** (3.56 с речи) | **100% чистая речь** | Чистовая озвучка |
+| **`higgs-tts-3-4b-draft-awq-2bit`** | Metal GPU (`B=1`) | 2.47 GiB | 80.05 с | **25.11 с** (3.44 с речи) | **100% чистая речь (одобрено на слух)** | **Оптимальный драфт** |
+| **`higgs-tts-3-4b-draft-awq-2bit`** | Metal GPU (`B=4` HTTP batch) | 2.47 GiB | — | **104.68 с / 4 сегм. = `26.21 с / сегм.`** | 4× WAV (24 kHz PCM16, base64) | Пакетная озвучка глав |
+| `higgs-tts-3-4b-draft-awq-1.5bit` (12L Hessian 1-bit) | Metal GPU (`B=1`) | 2.36 GiB | 57.10 с | 13.76 с (2.84 с речи) | Граница порога (теряет слова/язык) | Исследовательский |
+| `higgs-tts-3-4b-draft-awq-1bit` (28L 1-bit) | Metal GPU (`B=1`) | 2.23 GiB | 60.80 с | 17.53 с | `language None` (речь теряется) | Ниже порога PTQ |
+
+---
+
+## 5. Запуск единого HTTP-сервера `z-infer serve` для `audiobook-studio`
+
+`z-infer serve` реализует OpenAI-совместимые эндпоинты **`POST /v1/audio/speech`** и **`POST /v1/audio/speech/batch`** (drop-in замена `higgs_max_server.py` для `audiobook.py --batch-size 4` и `http_speech_model.py`):
+
+```bash
+# 1. Создать кэш голоса (один раз на битность модели):
+./zig-out/bin/z-infer tts \
+  --model /Users/vedmalex/work/audiobook-studio/models/higgs-tts-3-4b-draft-awq-2bit \
+  --ref-codes /Users/vedmalex/work/audiobook-studio/packages/audiobook/voices/vedmalex_short.npy \
+  --ref-text /Users/vedmalex/work/audiobook-studio/packages/audiobook/voices/vedmalex_short.txt \
+  --voice-cache ~/.cache/z-infer/voices/vedmalex_short_awq2.vcache \
+  --text 'Тест.' --out /tmp/init.wav --gpu --threads 8 --max-frames 20
+
+# 2. Запустить единый сервер (STT + VAD + Diarization + TTS Batch на Apple Metal GPU):
+./zig-out/bin/z-infer serve \
+  --port 8093 \
+  --models-dir ~/.cache/z-infer/models \
+  --tts-model /Users/vedmalex/work/audiobook-studio/models/higgs-tts-3-4b-draft-awq-2bit \
+  --voice-cache ~/.cache/z-infer/voices/vedmalex_short_awq2.vcache \
+  --threads 8
+```

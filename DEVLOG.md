@@ -216,6 +216,15 @@
 - **Приёмка владельцем (`R-012 CLOSED`):** прослушан `higgs_v3_cloned_v2.wav` (`82 frames`, `3.28 с`, `is_clean = true`, `click_count = 0`) — вердикт: **«звук отличный»**.
 - **Проверки (Zig `0.17.1`, `65518ad`):** `zig build test --summary all` (**87/87 pass, 0 fail**), `zig build dst` (**0 violations**), `zig build release` (**exit 0**).
 
+## 2026-12-21 — Waves 7–10: Apple Metal GPU (`1/2/3/4/8-bit`, Single-CommandBuffer, Batched `B=1..4`), AWQ Colab Models & `z-infer serve` TTS Batch API
+
+- **Что сделано (`24c8bc8`, `8909111`, `91b0d9a`, `2b10341`, `b7b8516`, `dc59577`, `176b5c9`, `4d7fea7`, `628edb9`, `9052e42`, `0426d8a`):**
+  - **`VoicePrefixCache` (`ZINFVC01`):** обязательный `--voice-cache <file.vcache>` для клонирования голоса (`0 ms` префилл голоса после 1-го запуска).
+  - **Pure-Zig Apple Metal GPU Backend (`src/core/metal.zig`, 0 C/ObjC/Python/asm):** zero-copy `MTLBuffer` поверх `mmap`, single-CommandBuffer 36-слойный decode (`RMSNorm`, `QKV`, `QK-Norm+RoPE+f16 KV`, `GQA Attention`, `SwiGLU`, `audioHead` BF16), шейдеры `1/2/3/4/8-bit` MLX affine + **Batched Metal GPU Decode (`B=1..4`)** (`synthesizeBatch`).
+  - **Colab T4 AWQ калиброванные модели (`vedmalex/*` на HF):** `awq-4bit` (`32.08 с` warm), `draft-awq-2bit` (**`25.11 с` warm**, 100% речь, одобрено на слух), `mixed-awq` (3-bit MLP), `draft-awq-1.5bit` (12L Hessian 1-bit, `13.76 с`, граница порога).
+  - **`z-infer serve` TTS API (`src/server/http.zig`, `src/main.zig`):** добавлены `POST /v1/audio/speech` и `POST /v1/audio/speech/batch` (`--tts-model`, `--voice-cache`, `--no-gpu`), проверены вживую на `B=4` (`104.68 с` за 4 сегмента = `26.21 с / сегм.`).
+- **Проверки (Zig `0.17.1`, `0426d8a`):** `zig build test --summary all` (**112/112 pass, 0 fail**), `zig build -Doptimize=ReleaseFast` (**exit 0**).
+
 ## 2026-12-21 — Wave 5 Perf Pass (`ECAPA-TDNN` 7.7×, `Nemotron-3-Diarization` 11.2×, `Qwen3-ASR-0.6B` 1.73×)
 
 - **Что оптимизировано (по `Wave 5 Perf Audit` на `vedmalex / gemini-4-neon`, `thought_level=high`):**
@@ -276,3 +285,12 @@
   - Реализованы **Batched Prefill (`B=16`)** и **integer `sdot.4s` SIMD** для 4-bit/8-bit `MlxAffineLinear`: полный прогон с 524-фреймовым референсом ускорился в **3.11×** (`324.65 s` → **`104.46 s`**, `sys 21.89 s → 5.68 s`).
 - **Приёмка владельцем (`R-012 CLOSED`):** прослушан `higgs_v3_cloned_v2.wav` (`82 frames`, `3.28 с`, `is_clean = true`, `click_count = 0`) — вердикт: **«звук отличный»**.
 - **Проверки (Zig `0.17.1`, `65518ad`):** `zig build test --summary all` (**87/87 pass, 0 fail**), `zig build dst` (**0 violations**), `zig build release` (**exit 0**).
+
+## 2026-12-21 — Waves 7–10: Apple Metal GPU (`1/2/3/4/8-bit`, Single-CommandBuffer, Batched `B=1..4`), AWQ Colab Models & `z-infer serve` TTS Batch API
+
+- **Что сделано (`24c8bc8`, `8909111`, `91b0d9a`, `2b10341`, `b7b8516`, `dc59577`, `176b5c9`, `4d7fea7`, `628edb9`, `9052e42`, `0426d8a`):**
+  - **`VoicePrefixCache` (`ZINFVC01`):** обязательный `--voice-cache <file.vcache>` для клонирования голоса (`0 ms` префилл голоса после 1-го запуска).
+  - **Pure-Zig Apple Metal GPU Backend (`src/core/metal.zig`, 0 C/ObjC/Python/asm):** zero-copy `MTLBuffer` поверх `mmap`, single-CommandBuffer 36-слойный decode (`RMSNorm`, `QKV`, `QK-Norm+RoPE+f16 KV`, `GQA Attention`, `SwiGLU`, `audioHead` BF16), шейдеры `1/2/3/4/8-bit` MLX affine + **Batched Metal GPU Decode (`B=1..4`)** (`synthesizeBatch`).
+  - **Colab T4 AWQ калиброванные модели (`vedmalex/*` на HF):** `awq-4bit` (`32.08 с` warm), `draft-awq-2bit` (**`25.11 с` warm**, 100% речь, одобрено на слух), `mixed-awq` (3-bit MLP), `draft-awq-1.5bit` (12L Hessian 1-bit, `13.76 с`, граница порога).
+  - **`z-infer serve` TTS API (`src/server/http.zig`, `src/main.zig`):** добавлены `POST /v1/audio/speech` и `POST /v1/audio/speech/batch` (`--tts-model`, `--voice-cache`, `--no-gpu`), проверены вживую на `B=4` (`104.68 с` за 4 сегмента = `26.21 с / сегм.`).
+- **Проверки (Zig `0.17.1`, `0426d8a`):** `zig build test --summary all` (**112/112 pass, 0 fail**), `zig build -Doptimize=ReleaseFast` (**exit 0**).
