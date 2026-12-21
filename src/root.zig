@@ -12,6 +12,8 @@ pub const core = struct {
     pub const conformer = @import("core/conformer.zig");
     pub const causal_lm = @import("core/causal_lm.zig");
     pub const safetensors = @import("core/safetensors.zig");
+    pub const hf_tokenizer = @import("core/hf_tokenizer.zig");
+    pub const dac_decoder = @import("core/dac_decoder.zig");
 };
 
 pub const models = struct {
@@ -28,6 +30,7 @@ pub const models = struct {
     pub const higgs_stt = @import("models/higgs_stt.zig");
     pub const qwen3_tts = @import("models/qwen3_tts.zig");
     pub const higgs_tts = @import("models/higgs_tts.zig");
+    pub const higgs_tts_v3 = @import("models/higgs_tts_v3.zig");
 };
 
 // Convenience top-level re-exports
@@ -40,6 +43,8 @@ pub const audio = core.audio;
 pub const conformer = core.conformer;
 pub const causal_lm = core.causal_lm;
 pub const safetensors = core.safetensors;
+pub const hf_tokenizer = core.hf_tokenizer;
+pub const dac_decoder = core.dac_decoder;
 pub const embeddinggemma = models.embeddinggemma;
 pub const silero_vad = models.silero_vad;
 pub const nemotron_diarization = models.nemotron_diarization;
@@ -53,6 +58,7 @@ pub const ecapa_langid = models.ecapa_langid;
 pub const higgs_stt = models.higgs_stt;
 pub const qwen3_tts = models.qwen3_tts;
 pub const higgs_tts = models.higgs_tts;
+pub const higgs_tts_v3 = models.higgs_tts_v3;
 
 test {
     std.testing.refAllDecls(core.gguf);
@@ -64,6 +70,8 @@ test {
     std.testing.refAllDecls(core.conformer);
     std.testing.refAllDecls(core.causal_lm);
     std.testing.refAllDecls(core.safetensors);
+    std.testing.refAllDecls(core.hf_tokenizer);
+    std.testing.refAllDecls(core.dac_decoder);
     std.testing.refAllDecls(models.embeddinggemma);
     std.testing.refAllDecls(models.silero_vad);
     std.testing.refAllDecls(models.nemotron_diarization);
@@ -77,4 +85,5 @@ test {
     std.testing.refAllDecls(models.higgs_stt);
     std.testing.refAllDecls(models.qwen3_tts);
     std.testing.refAllDecls(models.higgs_tts);
+    std.testing.refAllDecls(models.higgs_tts_v3);
 }

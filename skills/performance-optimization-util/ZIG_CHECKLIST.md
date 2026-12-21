@@ -70,7 +70,22 @@
 
 ### 2.7. Потокобезопасность ленивых индексов и таблиц
 - **Как искать:** `var cache_built: bool = false` без `Mutex` / `atomic`.
-- **Решение:** `std.Thread.Mutex` + `std.atomic.Value(bool)` (`.acquire`/`.release`), чтобы многопоточный батч не ловил data race на первом обращении.
+- **Решение:** в Zig 0.17.1 (`std.Thread.Mutex` отсутствует) использовать 3-состояний `std.atomic.Value(u8)` + `cmpxchgStrong` + `std.atomic.spinLoopHint()`, чтобы многопоточный батч не ловил data race на первом обращении.
+
+### 2.8. Самоссылочный переезд структуры с воркерами (By-Value Move → Futex/ThreadPool Deadlock)
+- **Симптом в `sample` на зависшем процессе:** главный поток висит в `ThreadPool.deinit` (0% CPU), а рабочие потоки спят в `Io.Threaded.Thread.futexWaitInner`.
+- **Причина:** структура (`ThreadPool`, синхронизационный примитив, кэш с потоками) передаёт указатель `self` фоновым потокам при `init()`, но хранится **по значению** (`pool: ThreadPool`) внутри родительской структуры, которая возвращается из `initFromDir()` / `init()` по значению (`return .{ .pool = pool }`). При возврате `pool` переезжает на другой адрес (NRVO в Zig не гарантирован), воркеры остаются с dangling-указателем на старый стек и никогда не просыпаются по `futexWake`.
+- **Как искать:** `grep -rn "pool:.*ThreadPool" src/` — проверять, что поле имеет тип `*ThreadPool` (указатель на кучу), а не `ThreadPool` по значению; и что `ThreadPool.init` вызывается **после** `allocator.create(ThreadPool)` или сам возвращает `*ThreadPool`.
+- **Решение:**
+  ```zig
+  const pool = try allocator.create(kernels.ThreadPool);
+  errdefer allocator.destroy(pool);
+  pool.* = try kernels.ThreadPool.init(allocator, io, threads);
+  // в deinit:
+  self.pool.deinit();
+  self.allocator.destroy(self.pool);
+  ```
+  (или использовать `initInPlace` уже на стабильном heap-адресе до старта воркеров).
 
 ---
 

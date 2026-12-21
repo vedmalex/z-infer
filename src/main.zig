@@ -604,6 +604,10 @@ fn cmdTts(
     var text: ?[]const u8 = null;
     var out_path: ?[]const u8 = null;
     var threads: usize = 0;
+    var max_frames: usize = 500;
+    var temperature: f32 = 0.8;
+    var top_k: usize = 50;
+    var seed: u64 = 42;
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -619,6 +623,18 @@ fn cmdTts(
         } else if (std.mem.eql(u8, args[i], "--threads") and i + 1 < args.len) {
             i += 1;
             threads = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--max-frames") and i + 1 < args.len) {
+            i += 1;
+            max_frames = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--temperature") and i + 1 < args.len) {
+            i += 1;
+            temperature = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, args[i], "--top-k") and i + 1 < args.len) {
+            i += 1;
+            top_k = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--seed") and i + 1 < args.len) {
+            i += 1;
+            seed = try std.fmt.parseInt(u64, args[i], 10);
         } else {
             try stderr.print("Unknown or incomplete flag: {s}\n", .{args[i]});
             try stderr.flush();
@@ -627,19 +643,10 @@ fn cmdTts(
     }
 
     if (model_path == null or text == null or out_path == null) {
-        try stderr.writeAll("tts requires --model <gguf>, --text <text>, and --out <wav>\n");
+        try stderr.writeAll("tts requires --model <gguf|dir>, --text <text>, and --out <wav>\n");
         try stderr.flush();
         std.process.exit(2);
     }
-
-    var g = try z_infer.gguf.GenericGguf.open(allocator, io, model_path.?);
-    defer g.deinit();
-
-    const arch = g.getString("general.architecture") orelse {
-        try stderr.writeAll("Missing required GGUF metadata key: general.architecture\n");
-        try stderr.flush();
-        std.process.exit(2);
-    };
 
     var text_audit = try z_infer.audio.sanitizeTtsText(allocator, text.?);
     defer text_audit.deinit(allocator);
@@ -650,6 +657,48 @@ fn cmdTts(
         );
         try stderr.flush();
     }
+
+    // Dispatch: directory (or safetensors) -> Higgs Audio v3 4B Safetensors; .gguf -> GenericGguf
+    if (!std.mem.endsWith(u8, model_path.?, ".gguf")) {
+        const dir_path = if (std.mem.endsWith(u8, model_path.?, ".safetensors"))
+            (std.fs.path.dirname(model_path.?) orelse ".")
+        else
+            model_path.?;
+
+        var model = try z_infer.higgs_tts_v3.HiggsTtsV3.initFromDir(allocator, io, dir_path, threads);
+        defer model.deinit();
+        var res = try model.synthesize(allocator, text_audit.clean_text, .{
+            .max_frames = max_frames,
+            .temperature = temperature,
+            .top_k = top_k,
+            .seed = seed,
+        });
+        defer res.deinit(allocator);
+        const q = z_infer.audio.analyzeAudioQuality(res.pcm, 0.35);
+        if (!q.isClean()) {
+            try stderr.print(
+                "Warning: TTS audio quality check failed (is_silent={}, clicks={}, clipped={}, full_scale={d:.4}, dc={d:.4}, non_finite={})\n",
+                .{ q.is_silent, q.click_count, q.clipped_samples, q.full_scale_fraction, q.dc_offset, q.non_finite_samples },
+            );
+            try stderr.flush();
+        }
+        try z_infer.audio.writeWavFile(allocator, io, out_path.?, res.pcm, res.sample_rate);
+        try stdout.print(
+            "{{\"out\":\"{s}\",\"frames\":{d},\"samples\":{d},\"sample_rate\":{d},\"is_clean\":{},\"click_count\":{d},\"clipped_samples\":{d},\"full_scale_fraction\":{d:.6},\"is_silent\":{}}}\n",
+            .{ out_path.?, res.n_frames, res.pcm.len, res.sample_rate, q.isClean(), q.click_count, q.clipped_samples, q.full_scale_fraction, q.is_silent },
+        );
+        try stdout.flush();
+        return;
+    }
+
+    var g = try z_infer.gguf.GenericGguf.open(allocator, io, model_path.?);
+    defer g.deinit();
+
+    const arch = g.getString("general.architecture") orelse {
+        try stderr.writeAll("Missing required GGUF metadata key: general.architecture\n");
+        try stderr.flush();
+        std.process.exit(2);
+    };
 
     if (std.mem.eql(u8, arch, "qwen3_tts")) {
         var model = try z_infer.qwen3_tts.Qwen3TtsModel.initFromGenericGguf(allocator, io, &g, threads);
