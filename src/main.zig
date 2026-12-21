@@ -610,6 +610,7 @@ fn cmdTts(
     var seed: u64 = 42;
     var ref_codes_path: ?[]const u8 = null;
     var ref_text_arg: ?[]const u8 = null;
+    var voice_cache_path: ?[]const u8 = null;
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -643,6 +644,9 @@ fn cmdTts(
         } else if (std.mem.eql(u8, args[i], "--ref-text") and i + 1 < args.len) {
             i += 1;
             ref_text_arg = args[i];
+        } else if (std.mem.eql(u8, args[i], "--voice-cache") and i + 1 < args.len) {
+            i += 1;
+            voice_cache_path = args[i];
         } else {
             try stderr.print("Unknown or incomplete flag: {s}\n", .{args[i]});
             try stderr.flush();
@@ -704,6 +708,7 @@ fn cmdTts(
             .seed = seed,
             .ref_text = ref_text_slice,
             .ref_codes = ref_codes,
+            .voice_cache_path = voice_cache_path,
         });
         defer res.deinit(allocator);
         const q = z_infer.audio.analyzeAudioQuality(res.pcm, 0.35);

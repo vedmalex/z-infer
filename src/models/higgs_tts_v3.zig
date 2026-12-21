@@ -106,6 +106,7 @@ pub const SynthesizeOptions = struct {
     seed: u64 = 42,
     ref_text: ?[]const u8 = null,
     ref_codes: ?[]const [NUM_CODEBOOKS]u32 = null,
+    voice_cache_path: ?[]const u8 = null,
 };
 
 /// Pure-Zig loader for NumPy `.npy` (v1/v2) 2D `[T, 8]` int32/uint32/int64 reference voice codes.
@@ -210,9 +211,13 @@ pub const MlxAffineLinear = struct {
             return error.UnexpectedTensorShape;
         }
         const packed_cols = w_info.dims[1];
-        const bits: u8 = if (expected_cols % 8 == 0 and packed_cols == expected_cols / 8)
+        const bits: u8 = if (expected_cols % 16 == 0 and packed_cols * 16 == expected_cols)
+            2
+        else if (expected_cols % 8 == 0 and packed_cols * 8 == expected_cols)
             4
-        else if (expected_cols % 4 == 0 and packed_cols == expected_cols / 4)
+        else if (packed_cols * 32 == expected_cols * 6)
+            6
+        else if (expected_cols % 4 == 0 and packed_cols * 4 == expected_cols)
             8
         else
             return error.UnexpectedTensorShape;
@@ -254,6 +259,19 @@ pub const MlxAffineLinear = struct {
         };
     }
 
+    inline fn unpack8x2(p: u32) @Vector(8, f32) {
+        return .{
+            @floatFromInt(p & 0x3),
+            @floatFromInt((p >> 2) & 0x3),
+            @floatFromInt((p >> 4) & 0x3),
+            @floatFromInt((p >> 6) & 0x3),
+            @floatFromInt((p >> 8) & 0x3),
+            @floatFromInt((p >> 10) & 0x3),
+            @floatFromInt((p >> 12) & 0x3),
+            @floatFromInt((p >> 14) & 0x3),
+        };
+    }
+
     inline fn unpack8x4(p: u32) @Vector(8, f32) {
         return .{
             @floatFromInt(p & 0xF),
@@ -264,6 +282,25 @@ pub const MlxAffineLinear = struct {
             @floatFromInt((p >> 20) & 0xF),
             @floatFromInt((p >> 24) & 0xF),
             @floatFromInt((p >> 28) & 0xF),
+        };
+    }
+
+    inline fn unpack8x6(bp: [*]const u8) @Vector(8, f32) {
+        const b0 = bp[0];
+        const b1 = bp[1];
+        const b2 = bp[2];
+        const b3 = bp[3];
+        const b4 = bp[4];
+        const b5 = bp[5];
+        return .{
+            @floatFromInt(b0 & 0x3F),
+            @floatFromInt(((b0 >> 6) | (b1 << 2)) & 0x3F),
+            @floatFromInt(((b1 >> 4) | (b2 << 4)) & 0x3F),
+            @floatFromInt((b2 >> 2) & 0x3F),
+            @floatFromInt(b3 & 0x3F),
+            @floatFromInt(((b3 >> 6) | (b4 << 2)) & 0x3F),
+            @floatFromInt(((b4 >> 4) | (b5 << 4)) & 0x3F),
+            @floatFromInt((b5 >> 2) & 0x3F),
         };
     }
 
@@ -293,7 +330,29 @@ pub const MlxAffineLinear = struct {
         var acc0: V8 = @splat(0.0);
         var acc1: V8 = @splat(0.0);
 
-        if (self.bits == 4) {
+        if (self.bits == 2) {
+            const packed_stride = self.cols / 16;
+            const w_row = self.weight_u32 + row * packed_stride;
+
+            for (0..n_groups) |g| {
+                const scale_v: V8 = @splat(safetensors.bf16ToF32(s_row[g]));
+                const bias_v: V8 = @splat(safetensors.bf16ToF32(b_row[g]));
+                const g_start = g * self.group_size;
+                const g_end = g_start + self.group_size;
+
+                var i = g_start;
+                while (i + 16 <= g_end) : (i += 16) {
+                    const word = w_row[i / 16];
+                    const w0 = @mulAdd(V8, unpack8x2(word), scale_v, bias_v);
+                    const x0: V8 = x[i..][0..8].*;
+                    acc0 = @mulAdd(V8, w0, x0, acc0);
+
+                    const w1 = @mulAdd(V8, unpack8x2(word >> 16), scale_v, bias_v);
+                    const x1: V8 = x[i + 8 ..][0..8].*;
+                    acc1 = @mulAdd(V8, w1, x1, acc1);
+                }
+            }
+        } else if (self.bits == 4) {
             const packed_stride = self.cols / 8;
             const w_row = self.weight_u32 + row * packed_stride;
 
@@ -315,6 +374,34 @@ pub const MlxAffineLinear = struct {
                 }
                 while (i + 8 <= g_end) : (i += 8) {
                     const w0 = @mulAdd(V8, unpack8x4(w_row[i / 8]), scale_v, bias_v);
+                    const x0: V8 = x[i..][0..8].*;
+                    acc0 = @mulAdd(V8, w0, x0, acc0);
+                }
+            }
+        } else if (self.bits == 6) {
+            const packed_stride = (self.cols * 6) / 32;
+            const w_bytes: [*]const u8 = @ptrCast(self.weight_u32 + row * packed_stride);
+
+            for (0..n_groups) |g| {
+                const scale_v: V8 = @splat(safetensors.bf16ToF32(s_row[g]));
+                const bias_v: V8 = @splat(safetensors.bf16ToF32(b_row[g]));
+                const g_start = g * self.group_size;
+                const g_end = g_start + self.group_size;
+
+                var i = g_start;
+                while (i + 16 <= g_end) : (i += 16) {
+                    const bp = w_bytes + (i * 3) / 4;
+                    const w0 = @mulAdd(V8, unpack8x6(bp), scale_v, bias_v);
+                    const x0: V8 = x[i..][0..8].*;
+                    acc0 = @mulAdd(V8, w0, x0, acc0);
+
+                    const w1 = @mulAdd(V8, unpack8x6(bp + 6), scale_v, bias_v);
+                    const x1: V8 = x[i + 8 ..][0..8].*;
+                    acc1 = @mulAdd(V8, w1, x1, acc1);
+                }
+                while (i + 8 <= g_end) : (i += 8) {
+                    const bp = w_bytes + (i * 3) / 4;
+                    const w0 = @mulAdd(V8, unpack8x6(bp), scale_v, bias_v);
                     const x0: V8 = x[i..][0..8].*;
                     acc0 = @mulAdd(V8, w0, x0, acc0);
                 }
@@ -373,7 +460,48 @@ pub const MlxAffineLinear = struct {
         var acc2: V8 = @splat(0.0);
         var acc3: V8 = @splat(0.0);
 
-        if (self.bits == 4) {
+        if (self.bits == 2) {
+            const packed_stride = self.cols / 16;
+            const w0 = self.weight_u32 + row0 * packed_stride;
+            const w1 = self.weight_u32 + (row0 + 1) * packed_stride;
+            const w2 = self.weight_u32 + (row0 + 2) * packed_stride;
+            const w3 = self.weight_u32 + (row0 + 3) * packed_stride;
+
+            for (0..n_groups) |g| {
+                const sv0: V8 = @splat(safetensors.bf16ToF32(s0[g]));
+                const sv1: V8 = @splat(safetensors.bf16ToF32(s1[g]));
+                const sv2: V8 = @splat(safetensors.bf16ToF32(s2[g]));
+                const sv3: V8 = @splat(safetensors.bf16ToF32(s3[g]));
+
+                const bv0: V8 = @splat(safetensors.bf16ToF32(b0[g]));
+                const bv1: V8 = @splat(safetensors.bf16ToF32(b1[g]));
+                const bv2: V8 = @splat(safetensors.bf16ToF32(b2[g]));
+                const bv3: V8 = @splat(safetensors.bf16ToF32(b3[g]));
+
+                const g_start = g * self.group_size;
+                const g_end = g_start + self.group_size;
+
+                var i = g_start;
+                while (i + 16 <= g_end) : (i += 16) {
+                    const x_lo: V8 = x[i..][0..8].*;
+                    const x_hi: V8 = x[i + 8 ..][0..8].*;
+                    const wi = i / 16;
+                    const p0 = w0[wi];
+                    const p1 = w1[wi];
+                    const p2 = w2[wi];
+                    const p3 = w3[wi];
+                    acc0 = @mulAdd(V8, @mulAdd(V8, unpack8x2(p0), sv0, bv0), x_lo, acc0);
+                    acc1 = @mulAdd(V8, @mulAdd(V8, unpack8x2(p1), sv1, bv1), x_lo, acc1);
+                    acc2 = @mulAdd(V8, @mulAdd(V8, unpack8x2(p2), sv2, bv2), x_lo, acc2);
+                    acc3 = @mulAdd(V8, @mulAdd(V8, unpack8x2(p3), sv3, bv3), x_lo, acc3);
+
+                    acc0 = @mulAdd(V8, @mulAdd(V8, unpack8x2(p0 >> 16), sv0, bv0), x_hi, acc0);
+                    acc1 = @mulAdd(V8, @mulAdd(V8, unpack8x2(p1 >> 16), sv1, bv1), x_hi, acc1);
+                    acc2 = @mulAdd(V8, @mulAdd(V8, unpack8x2(p2 >> 16), sv2, bv2), x_hi, acc2);
+                    acc3 = @mulAdd(V8, @mulAdd(V8, unpack8x2(p3 >> 16), sv3, bv3), x_hi, acc3);
+                }
+            }
+        } else if (self.bits == 4) {
             const packed_stride = self.cols / 8;
             const w0 = self.weight_u32 + row0 * packed_stride;
             const w1 = self.weight_u32 + (row0 + 1) * packed_stride;
@@ -402,6 +530,37 @@ pub const MlxAffineLinear = struct {
                     acc1 = @mulAdd(V8, @mulAdd(V8, unpack8x4(w1[wi]), sv1, bv1), xv, acc1);
                     acc2 = @mulAdd(V8, @mulAdd(V8, unpack8x4(w2[wi]), sv2, bv2), xv, acc2);
                     acc3 = @mulAdd(V8, @mulAdd(V8, unpack8x4(w3[wi]), sv3, bv3), xv, acc3);
+                }
+            }
+        } else if (self.bits == 6) {
+            const packed_stride = (self.cols * 6) / 32;
+            const w0: [*]const u8 = @ptrCast(self.weight_u32 + row0 * packed_stride);
+            const w1: [*]const u8 = @ptrCast(self.weight_u32 + (row0 + 1) * packed_stride);
+            const w2: [*]const u8 = @ptrCast(self.weight_u32 + (row0 + 2) * packed_stride);
+            const w3: [*]const u8 = @ptrCast(self.weight_u32 + (row0 + 3) * packed_stride);
+
+            for (0..n_groups) |g| {
+                const sv0: V8 = @splat(safetensors.bf16ToF32(s0[g]));
+                const sv1: V8 = @splat(safetensors.bf16ToF32(s1[g]));
+                const sv2: V8 = @splat(safetensors.bf16ToF32(s2[g]));
+                const sv3: V8 = @splat(safetensors.bf16ToF32(s3[g]));
+
+                const bv0: V8 = @splat(safetensors.bf16ToF32(b0[g]));
+                const bv1: V8 = @splat(safetensors.bf16ToF32(b1[g]));
+                const bv2: V8 = @splat(safetensors.bf16ToF32(b2[g]));
+                const bv3: V8 = @splat(safetensors.bf16ToF32(b3[g]));
+
+                const g_start = g * self.group_size;
+                const g_end = g_start + self.group_size;
+
+                var i = g_start;
+                while (i + 8 <= g_end) : (i += 8) {
+                    const xv: V8 = x[i..][0..8].*;
+                    const boff = (i * 3) / 4;
+                    acc0 = @mulAdd(V8, @mulAdd(V8, unpack8x6(w0 + boff), sv0, bv0), xv, acc0);
+                    acc1 = @mulAdd(V8, @mulAdd(V8, unpack8x6(w1 + boff), sv1, bv1), xv, acc1);
+                    acc2 = @mulAdd(V8, @mulAdd(V8, unpack8x6(w2 + boff), sv2, bv2), xv, acc2);
+                    acc3 = @mulAdd(V8, @mulAdd(V8, unpack8x6(w3 + boff), sv3, bv3), xv, acc3);
                 }
             }
         } else {
@@ -458,6 +617,38 @@ pub const MlxAffineLinear = struct {
         return @bitCast(interleaved);
     }
 
+    inline fn unpack32x2ToI8(bytes_ptr: [*]const u8) @Vector(32, i8) {
+        const raw: @Vector(8, u8) = bytes_ptr[0..8].*;
+        const mask2: @Vector(8, u8) = @splat(0x03);
+        const v0: @Vector(8, u8) = raw & mask2;
+        const v1: @Vector(8, u8) = (raw >> @as(@Vector(8, u3), @splat(2))) & mask2;
+        const v2: @Vector(8, u8) = (raw >> @as(@Vector(8, u3), @splat(4))) & mask2;
+        const v3: @Vector(8, u8) = raw >> @as(@Vector(8, u3), @splat(6));
+        const p01: @Vector(16, u8) = @shuffle(u8, v0, v1, [16]i32{ 0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5, -6, 6, -7, 7, -8 });
+        const p23: @Vector(16, u8) = @shuffle(u8, v2, v3, [16]i32{ 0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5, -6, 6, -7, 7, -8 });
+        const out: @Vector(32, u8) = @shuffle(u8, p01, p23, [32]i32{
+            0,  1,  -1,  -2,  2,  3,  -3,  -4,
+            4,  5,  -5,  -6,  6,  7,  -7,  -8,
+            8,  9,  -9,  -10, 10, 11, -11, -12,
+            12, 13, -13, -14, 14, 15, -15, -16,
+        });
+        return @bitCast(out);
+    }
+
+    inline fn unpack32x6ToI8(bp: [*]const u8) @Vector(32, i8) {
+        var out: [32]i8 = undefined;
+        inline for (0..8) |k| {
+            const b0 = bp[k * 3];
+            const b1 = bp[k * 3 + 1];
+            const b2 = bp[k * 3 + 2];
+            out[k * 4 + 0] = @intCast(b0 & 0x3F);
+            out[k * 4 + 1] = @intCast(((b0 >> 6) | (b1 << 2)) & 0x3F);
+            out[k * 4 + 2] = @intCast(((b1 >> 4) | (b2 << 4)) & 0x3F);
+            out[k * 4 + 3] = @intCast((b2 >> 2) & 0x3F);
+        }
+        return out;
+    }
+
     inline fn unpack32x8CenteredToI8(bytes_ptr: [*]const u8) @Vector(32, i8) {
         const raw: @Vector(32, u8) = bytes_ptr[0..32].*;
         const centered: @Vector(32, u8) = raw ^ @as(@Vector(32, u8), @splat(0x80));
@@ -474,7 +665,23 @@ pub const MlxAffineLinear = struct {
         const b_row = self.biases_bf16 + row * n_groups;
         var acc: f32 = 0.0;
 
-        if (self.bits == 4) {
+        if (self.bits == 2) {
+            const w_bytes: [*]const u8 = @ptrCast(self.weight_u32 + row * (self.cols / 16));
+            for (0..n_groups) |g| {
+                const sw = safetensors.bf16ToF32(s_row[g]);
+                const bw = safetensors.bf16ToF32(b_row[g]);
+                const xg = &x_q[g];
+                const wb = w_bytes + g * 16;
+
+                const w_lo = unpack32x2ToI8(wb);
+                const w_hi = unpack32x2ToI8(wb + 8);
+                const x_lo: @Vector(32, i8) = xg.qs[0..32].*;
+                const x_hi: @Vector(32, i8) = xg.qs[32..64].*;
+
+                const dot_i32 = kernels.dot32i8(w_lo, x_lo) + kernels.dot32i8(w_hi, x_hi);
+                acc += @as(f32, @floatFromInt(dot_i32)) * (sw * xg.scale) + bw * xg.sum;
+            }
+        } else if (self.bits == 4) {
             const w_bytes: [*]const u8 = @ptrCast(self.weight_u32 + row * (self.cols / 8));
             for (0..n_groups) |g| {
                 const sw = safetensors.bf16ToF32(s_row[g]);
@@ -489,6 +696,22 @@ pub const MlxAffineLinear = struct {
                 const x_odd: @Vector(32, i8) = xg.qs_odd;
 
                 const dot_i32 = kernels.dot32i8(w_even, x_even) + kernels.dot32i8(w_odd, x_odd);
+                acc += @as(f32, @floatFromInt(dot_i32)) * (sw * xg.scale) + bw * xg.sum;
+            }
+        } else if (self.bits == 6) {
+            const w_bytes: [*]const u8 = @ptrCast(self.weight_u32 + row * ((self.cols * 6) / 32));
+            for (0..n_groups) |g| {
+                const sw = safetensors.bf16ToF32(s_row[g]);
+                const bw = safetensors.bf16ToF32(b_row[g]);
+                const xg = &x_q[g];
+                const wb = w_bytes + g * 48;
+
+                const w_lo = unpack32x6ToI8(wb);
+                const w_hi = unpack32x6ToI8(wb + 24);
+                const x_lo: @Vector(32, i8) = xg.qs[0..32].*;
+                const x_hi: @Vector(32, i8) = xg.qs[32..64].*;
+
+                const dot_i32 = kernels.dot32i8(w_lo, x_lo) + kernels.dot32i8(w_hi, x_hi);
                 acc += @as(f32, @floatFromInt(dot_i32)) * (sw * xg.scale) + bw * xg.sum;
             }
         } else {
@@ -532,7 +755,32 @@ pub const MlxAffineLinear = struct {
         var acc2: f32 = 0.0;
         var acc3: f32 = 0.0;
 
-        if (self.bits == 4) {
+        if (self.bits == 2) {
+            const stride = self.cols / 16;
+            const w0: [*]const u8 = @ptrCast(self.weight_u32 + row0 * stride);
+            const w1: [*]const u8 = @ptrCast(self.weight_u32 + (row0 + 1) * stride);
+            const w2: [*]const u8 = @ptrCast(self.weight_u32 + (row0 + 2) * stride);
+            const w3: [*]const u8 = @ptrCast(self.weight_u32 + (row0 + 3) * stride);
+
+            for (0..n_groups) |g| {
+                const xg = &x_q[g];
+                const x_lo: @Vector(32, i8) = xg.qs[0..32].*;
+                const x_hi: @Vector(32, i8) = xg.qs[32..64].*;
+                const xs = xg.scale;
+                const xsum = xg.sum;
+                const off = g * 16;
+
+                const d0 = kernels.dot32i8(unpack32x2ToI8(w0 + off), x_lo) + kernels.dot32i8(unpack32x2ToI8(w0 + off + 8), x_hi);
+                const d1 = kernels.dot32i8(unpack32x2ToI8(w1 + off), x_lo) + kernels.dot32i8(unpack32x2ToI8(w1 + off + 8), x_hi);
+                const d2 = kernels.dot32i8(unpack32x2ToI8(w2 + off), x_lo) + kernels.dot32i8(unpack32x2ToI8(w2 + off + 8), x_hi);
+                const d3 = kernels.dot32i8(unpack32x2ToI8(w3 + off), x_lo) + kernels.dot32i8(unpack32x2ToI8(w3 + off + 8), x_hi);
+
+                acc0 += @as(f32, @floatFromInt(d0)) * (safetensors.bf16ToF32(s0[g]) * xs) + safetensors.bf16ToF32(b0[g]) * xsum;
+                acc1 += @as(f32, @floatFromInt(d1)) * (safetensors.bf16ToF32(s1[g]) * xs) + safetensors.bf16ToF32(b1[g]) * xsum;
+                acc2 += @as(f32, @floatFromInt(d2)) * (safetensors.bf16ToF32(s2[g]) * xs) + safetensors.bf16ToF32(b2[g]) * xsum;
+                acc3 += @as(f32, @floatFromInt(d3)) * (safetensors.bf16ToF32(s3[g]) * xs) + safetensors.bf16ToF32(b3[g]) * xsum;
+            }
+        } else if (self.bits == 4) {
             const stride = self.cols / 8;
             const w0: [*]const u8 = @ptrCast(self.weight_u32 + row0 * stride);
             const w1: [*]const u8 = @ptrCast(self.weight_u32 + (row0 + 1) * stride);
@@ -558,6 +806,31 @@ pub const MlxAffineLinear = struct {
                 const d1 = kernels.dot32i8(@bitCast(r1 & mask4), x_even) + kernels.dot32i8(@bitCast(r1 >> shift4), x_odd);
                 const d2 = kernels.dot32i8(@bitCast(r2 & mask4), x_even) + kernels.dot32i8(@bitCast(r2 >> shift4), x_odd);
                 const d3 = kernels.dot32i8(@bitCast(r3 & mask4), x_even) + kernels.dot32i8(@bitCast(r3 >> shift4), x_odd);
+
+                acc0 += @as(f32, @floatFromInt(d0)) * (safetensors.bf16ToF32(s0[g]) * xs) + safetensors.bf16ToF32(b0[g]) * xsum;
+                acc1 += @as(f32, @floatFromInt(d1)) * (safetensors.bf16ToF32(s1[g]) * xs) + safetensors.bf16ToF32(b1[g]) * xsum;
+                acc2 += @as(f32, @floatFromInt(d2)) * (safetensors.bf16ToF32(s2[g]) * xs) + safetensors.bf16ToF32(b2[g]) * xsum;
+                acc3 += @as(f32, @floatFromInt(d3)) * (safetensors.bf16ToF32(s3[g]) * xs) + safetensors.bf16ToF32(b3[g]) * xsum;
+            }
+        } else if (self.bits == 6) {
+            const stride = (self.cols * 6) / 32;
+            const w0: [*]const u8 = @ptrCast(self.weight_u32 + row0 * stride);
+            const w1: [*]const u8 = @ptrCast(self.weight_u32 + (row0 + 1) * stride);
+            const w2: [*]const u8 = @ptrCast(self.weight_u32 + (row0 + 2) * stride);
+            const w3: [*]const u8 = @ptrCast(self.weight_u32 + (row0 + 3) * stride);
+
+            for (0..n_groups) |g| {
+                const xg = &x_q[g];
+                const x_lo: @Vector(32, i8) = xg.qs[0..32].*;
+                const x_hi: @Vector(32, i8) = xg.qs[32..64].*;
+                const xs = xg.scale;
+                const xsum = xg.sum;
+                const off = g * 48;
+
+                const d0 = kernels.dot32i8(unpack32x6ToI8(w0 + off), x_lo) + kernels.dot32i8(unpack32x6ToI8(w0 + off + 24), x_hi);
+                const d1 = kernels.dot32i8(unpack32x6ToI8(w1 + off), x_lo) + kernels.dot32i8(unpack32x6ToI8(w1 + off + 24), x_hi);
+                const d2 = kernels.dot32i8(unpack32x6ToI8(w2 + off), x_lo) + kernels.dot32i8(unpack32x6ToI8(w2 + off + 24), x_hi);
+                const d3 = kernels.dot32i8(unpack32x6ToI8(w3 + off), x_lo) + kernels.dot32i8(unpack32x6ToI8(w3 + off + 24), x_hi);
 
                 acc0 += @as(f32, @floatFromInt(d0)) * (safetensors.bf16ToF32(s0[g]) * xs) + safetensors.bf16ToF32(b0[g]) * xsum;
                 acc1 += @as(f32, @floatFromInt(d1)) * (safetensors.bf16ToF32(s1[g]) * xs) + safetensors.bf16ToF32(b1[g]) * xsum;
@@ -832,7 +1105,34 @@ pub const MlxAffineLinear = struct {
             if (start >= rows) break;
             const end = @min(start + TILE_ROWS, rows);
 
-            if (linear.bits == 4) {
+            if (linear.bits == 2) {
+                const stride = linear.cols / 16;
+                for (start..end) |r| {
+                    const s_row = linear.scales_bf16 + r * n_groups;
+                    const b_row = linear.biases_bf16 + r * n_groups;
+                    const w_bytes: [*]const u8 = @ptrCast(linear.weight_u32 + r * stride);
+
+                    var acc: [PREFILL_CHUNK]f32 = @splat(0.0);
+                    for (0..n_groups) |g| {
+                        const sw = safetensors.bf16ToF32(s_row[g]);
+                        const bw = safetensors.bf16ToF32(b_row[g]);
+                        const wb = w_bytes + g * 16;
+                        const w_lo = unpack32x2ToI8(wb);
+                        const w_hi = unpack32x2ToI8(wb + 8);
+
+                        for (0..B) |b| {
+                            const xg = &ctx.x_q[b * n_groups + g];
+                            const x_lo: @Vector(32, i8) = xg.qs[0..32].*;
+                            const x_hi: @Vector(32, i8) = xg.qs[32..64].*;
+                            const dot_i32 = kernels.dot32i8(w_lo, x_lo) + kernels.dot32i8(w_hi, x_hi);
+                            acc[b] += @as(f32, @floatFromInt(dot_i32)) * (sw * xg.scale) + bw * xg.sum;
+                        }
+                    }
+                    for (0..B) |b| {
+                        ctx.out_batch[b * rows + r] = acc[b];
+                    }
+                }
+            } else if (linear.bits == 4) {
                 const stride = linear.cols / 8;
                 for (start..end) |r| {
                     const s_row = linear.scales_bf16 + r * n_groups;
@@ -853,6 +1153,33 @@ pub const MlxAffineLinear = struct {
                             const x_even: @Vector(32, i8) = xg.qs_even;
                             const x_odd: @Vector(32, i8) = xg.qs_odd;
                             const dot_i32 = kernels.dot32i8(w_even, x_even) + kernels.dot32i8(w_odd, x_odd);
+                            acc[b] += @as(f32, @floatFromInt(dot_i32)) * (sw * xg.scale) + bw * xg.sum;
+                        }
+                    }
+                    for (0..B) |b| {
+                        ctx.out_batch[b * rows + r] = acc[b];
+                    }
+                }
+            } else if (linear.bits == 6) {
+                const stride = (linear.cols * 6) / 32;
+                for (start..end) |r| {
+                    const s_row = linear.scales_bf16 + r * n_groups;
+                    const b_row = linear.biases_bf16 + r * n_groups;
+                    const w_bytes: [*]const u8 = @ptrCast(linear.weight_u32 + r * stride);
+
+                    var acc: [PREFILL_CHUNK]f32 = @splat(0.0);
+                    for (0..n_groups) |g| {
+                        const sw = safetensors.bf16ToF32(s_row[g]);
+                        const bw = safetensors.bf16ToF32(b_row[g]);
+                        const wb = w_bytes + g * 48;
+                        const w_lo = unpack32x6ToI8(wb);
+                        const w_hi = unpack32x6ToI8(wb + 24);
+
+                        for (0..B) |b| {
+                            const xg = &ctx.x_q[b * n_groups + g];
+                            const x_lo: @Vector(32, i8) = xg.qs[0..32].*;
+                            const x_hi: @Vector(32, i8) = xg.qs[32..64].*;
+                            const dot_i32 = kernels.dot32i8(w_lo, x_lo) + kernels.dot32i8(w_hi, x_hi);
                             acc[b] += @as(f32, @floatFromInt(dot_i32)) * (sw * xg.scale) + bw * xg.sum;
                         }
                     }
@@ -941,7 +1268,26 @@ pub const MlxAffineLinear = struct {
         std.debug.assert(out.len >= self.cols);
 
         const n_groups = self.cols / self.group_size;
-        if (self.bits == 4) {
+        if (self.bits == 2) {
+            const V8 = @Vector(8, f32);
+            const packed_stride = self.cols / 16;
+            const w_row = self.weight_u32 + token_id * packed_stride;
+            const s_row = self.scales_bf16 + token_id * n_groups;
+            const b_row = self.biases_bf16 + token_id * n_groups;
+
+            for (0..n_groups) |g| {
+                const scale_v: V8 = @splat(safetensors.bf16ToF32(s_row[g]));
+                const bias_v: V8 = @splat(safetensors.bf16ToF32(b_row[g]));
+                const g_start = g * self.group_size;
+                const g_end = g_start + self.group_size;
+                var i = g_start;
+                while (i + 16 <= g_end) : (i += 16) {
+                    const word = w_row[i / 16];
+                    out[i..][0..8].* = @mulAdd(V8, unpack8x2(word), scale_v, bias_v);
+                    out[i + 8 ..][0..8].* = @mulAdd(V8, unpack8x2(word >> 16), scale_v, bias_v);
+                }
+            }
+        } else if (self.bits == 4) {
             const V8 = @Vector(8, f32);
             const packed_stride = self.cols / 8;
             const w_row = self.weight_u32 + token_id * packed_stride;
@@ -956,6 +1302,23 @@ pub const MlxAffineLinear = struct {
                 var i = g_start;
                 while (i + 8 <= g_end) : (i += 8) {
                     out[i..][0..8].* = @mulAdd(V8, unpack8x4(w_row[i / 8]), scale_v, bias_v);
+                }
+            }
+        } else if (self.bits == 6) {
+            const V8 = @Vector(8, f32);
+            const packed_stride = (self.cols * 6) / 32;
+            const w_bytes: [*]const u8 = @ptrCast(self.weight_u32 + token_id * packed_stride);
+            const s_row = self.scales_bf16 + token_id * n_groups;
+            const b_row = self.biases_bf16 + token_id * n_groups;
+
+            for (0..n_groups) |g| {
+                const scale_v: V8 = @splat(safetensors.bf16ToF32(s_row[g]));
+                const bias_v: V8 = @splat(safetensors.bf16ToF32(b_row[g]));
+                const g_start = g * self.group_size;
+                const g_end = g_start + self.group_size;
+                var i = g_start;
+                while (i + 8 <= g_end) : (i += 8) {
+                    out[i..][0..8].* = @mulAdd(V8, unpack8x6(w_bytes + (i * 3) / 4), scale_v, bias_v);
                 }
             }
         } else {
@@ -1114,6 +1477,155 @@ const KvCache = struct {
     }
 };
 
+/// On-disk binary cache (`*.vcache`) for the prefilled reference-voice KV prefix.
+/// Format (little-endian):
+///   - `magic: [8]u8 = "ZINFVC01"`
+///   - `version: u32 = 1`
+///   - `bits: u32`
+///   - `n_layers: u32`, `n_kv_heads: u32`, `head_dim: u32`, `prefix_len: u32`
+///   - `k_data`: `n_layers * n_kv_heads * prefix_len * head_dim` `f16` values
+///   - `v_data`: `n_layers * n_kv_heads * prefix_len * head_dim` `f16` values
+pub const VoicePrefixCache = struct {
+    pub const MAGIC: [8]u8 = "ZINFVC01".*;
+    pub const VERSION: u32 = 1;
+    pub const HEADER_SIZE: usize = 32;
+
+    pub const Header = struct {
+        bits: u32,
+        n_layers: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        prefix_len: u32,
+    };
+
+    pub fn readHeader(
+        io: std.Io,
+        path: []const u8,
+        expected_bits: u32,
+        cfg: HiggsV3Config,
+    ) !Header {
+        const file = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only });
+        defer file.close(io);
+
+        const stat = try file.stat(io);
+        const file_size: usize = std.math.cast(usize, stat.size) orelse return error.InvalidVoiceCache;
+        if (file_size < HEADER_SIZE) return error.InvalidVoiceCache;
+
+        var hdr_buf: [HEADER_SIZE]u8 = undefined;
+        const n_read = try file.readPositionalAll(io, &hdr_buf, 0);
+        if (n_read != HEADER_SIZE) return error.InvalidVoiceCache;
+
+        if (!std.mem.eql(u8, hdr_buf[0..8], &MAGIC)) return error.InvalidVoiceCache;
+        const version = std.mem.readInt(u32, hdr_buf[8..12], .little);
+        if (version != VERSION) return error.InvalidVoiceCache;
+
+        const bits = std.mem.readInt(u32, hdr_buf[12..16], .little);
+        const n_layers = std.mem.readInt(u32, hdr_buf[16..20], .little);
+        const n_kv_heads = std.mem.readInt(u32, hdr_buf[20..24], .little);
+        const head_dim = std.mem.readInt(u32, hdr_buf[24..28], .little);
+        const prefix_len = std.mem.readInt(u32, hdr_buf[28..32], .little);
+
+        if (bits != expected_bits or
+            n_layers != cfg.n_layers or
+            n_kv_heads != cfg.n_kv_heads or
+            head_dim != cfg.head_dim or
+            prefix_len == 0)
+        {
+            return error.InvalidVoiceCache;
+        }
+
+        const kv_elems: usize = @as(usize, n_layers) * @as(usize, n_kv_heads) * @as(usize, prefix_len) * @as(usize, head_dim);
+        const expected_size: usize = HEADER_SIZE + 2 * kv_elems * @sizeOf(f16);
+        if (file_size != expected_size) return error.InvalidVoiceCache;
+
+        return .{
+            .bits = bits,
+            .n_layers = n_layers,
+            .n_kv_heads = n_kv_heads,
+            .head_dim = head_dim,
+            .prefix_len = prefix_len,
+        };
+    }
+
+    pub fn loadIntoKv(
+        io: std.Io,
+        path: []const u8,
+        kv: *KvCache,
+        prefix_len: usize,
+    ) !void {
+        std.debug.assert(prefix_len <= kv.max_seq);
+        const file = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only });
+        defer file.close(io);
+
+        const slice_elems = prefix_len * kv.head_dim;
+        const slice_bytes = slice_elems * @sizeOf(f16);
+        var offset: u64 = HEADER_SIZE;
+
+        for (0..kv.n_layers) |l| {
+            for (0..kv.n_kv_heads) |kvh| {
+                const base = kv.headBase(l, kvh);
+                const dst = std.mem.sliceAsBytes(kv.k[base .. base + slice_elems]);
+                const n = try file.readPositionalAll(io, dst, offset);
+                if (n != slice_bytes) return error.InvalidVoiceCache;
+                offset += slice_bytes;
+            }
+        }
+        for (0..kv.n_layers) |l| {
+            for (0..kv.n_kv_heads) |kvh| {
+                const base = kv.headBase(l, kvh);
+                const dst = std.mem.sliceAsBytes(kv.v[base .. base + slice_elems]);
+                const n = try file.readPositionalAll(io, dst, offset);
+                if (n != slice_bytes) return error.InvalidVoiceCache;
+                offset += slice_bytes;
+            }
+        }
+    }
+
+    pub fn saveFromKv(
+        io: std.Io,
+        path: []const u8,
+        bits: u32,
+        kv: *const KvCache,
+        prefix_len: usize,
+    ) !void {
+        std.debug.assert(prefix_len <= kv.max_seq);
+        const file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
+        defer file.close(io);
+
+        var hdr_buf: [HEADER_SIZE]u8 = undefined;
+        @memcpy(hdr_buf[0..8], &MAGIC);
+        std.mem.writeInt(u32, hdr_buf[8..12], VERSION, .little);
+        std.mem.writeInt(u32, hdr_buf[12..16], bits, .little);
+        std.mem.writeInt(u32, hdr_buf[16..20], @intCast(kv.n_layers), .little);
+        std.mem.writeInt(u32, hdr_buf[20..24], @intCast(kv.n_kv_heads), .little);
+        std.mem.writeInt(u32, hdr_buf[24..28], @intCast(kv.head_dim), .little);
+        std.mem.writeInt(u32, hdr_buf[28..32], @intCast(prefix_len), .little);
+
+        var offset: u64 = 0;
+        try file.writePositionalAll(io, &hdr_buf, offset);
+        offset += HEADER_SIZE;
+
+        const slice_elems = prefix_len * kv.head_dim;
+        const slice_bytes = slice_elems * @sizeOf(f16);
+        for (0..kv.n_layers) |l| {
+            for (0..kv.n_kv_heads) |kvh| {
+                const base = kv.headBase(l, kvh);
+                const src = std.mem.sliceAsBytes(kv.k[base .. base + slice_elems]);
+                try file.writePositionalAll(io, src, offset);
+                offset += slice_bytes;
+            }
+        }
+        for (0..kv.n_layers) |l| {
+            for (0..kv.n_kv_heads) |kvh| {
+                const base = kv.headBase(l, kvh);
+                const src = std.mem.sliceAsBytes(kv.v[base .. base + slice_elems]);
+                try file.writePositionalAll(io, src, offset);
+                offset += slice_bytes;
+            }
+        }
+    }
+};
+
 const ScratchBuffers = struct {
     hidden: []f32,
     norm_buf: []f32,
@@ -1255,6 +1767,7 @@ const PrefillBatchScratch = struct {
 
 pub const HiggsTtsV3 = struct {
     allocator: std.mem.Allocator,
+    io: std.Io,
     config: HiggsV3Config,
     sf: safetensors.SafetensorsFile,
     tokenizer: hf_tokenizer.HfTokenizer,
@@ -1331,6 +1844,7 @@ pub const HiggsTtsV3 = struct {
 
         return .{
             .allocator = allocator,
+            .io = io,
             .config = cfg,
             .sf = sf,
             .tokenizer = tokenizer,
@@ -1696,7 +2210,21 @@ pub const HiggsTtsV3 = struct {
         text: []const u8,
         opts: SynthesizeOptions,
     ) !SynthesizeResult {
-        const use_ref = (opts.ref_text != null and opts.ref_codes != null and opts.ref_codes.?.len > 0);
+        const model_bits: u32 = self.layers[0].q_proj.bits;
+        var cache_hit = false;
+        var cached_prefix_len: usize = 0;
+
+        if (opts.voice_cache_path) |cache_path| {
+            if (VoicePrefixCache.readHeader(self.io, cache_path, model_bits, self.config)) |hdr| {
+                cache_hit = true;
+                cached_prefix_len = hdr.prefix_len;
+            } else |err| switch (err) {
+                error.FileNotFound => {},
+                else => return err,
+            }
+        }
+
+        const use_ref = (!cache_hit) and (opts.ref_text != null and opts.ref_codes != null and opts.ref_codes.?.len > 0);
         const ref_already_delayed = if (use_ref) (opts.ref_codes.?[0][1] == BOC_ID) else false;
 
         var prefix_tokens: []u32 = &.{};
@@ -1705,7 +2233,15 @@ pub const HiggsTtsV3 = struct {
         defer if (suffix_tokens.len > 0) allocator.free(suffix_tokens);
 
         var ref_delayed_len: usize = 0;
-        if (use_ref) {
+        if (cache_hit) {
+            const suffix_str = try std.fmt.allocPrint(
+                allocator,
+                "<|text|>{s}<|audio|>",
+                .{text},
+            );
+            defer allocator.free(suffix_str);
+            suffix_tokens = try self.tokenizer.encode(allocator, suffix_str);
+        } else if (use_ref) {
             const prefix_str = try std.fmt.allocPrint(
                 allocator,
                 "<|tts|><|ref_text|>{s}<|ref_audio|>",
@@ -1735,7 +2271,8 @@ pub const HiggsTtsV3 = struct {
             suffix_tokens = try self.tokenizer.encode(allocator, prompt);
         }
 
-        const total_prompt_len = prefix_tokens.len + ref_delayed_len + suffix_tokens.len;
+        const prefix_len = if (cache_hit) cached_prefix_len else (prefix_tokens.len + ref_delayed_len);
+        const total_prompt_len = prefix_len + suffix_tokens.len;
         if (total_prompt_len == 0) return error.EmptyPrompt;
 
         const max_decode_steps = opts.max_frames + NUM_CODEBOOKS;
@@ -1760,35 +2297,55 @@ pub const HiggsTtsV3 = struct {
         const hidden_size = self.config.hidden_size;
         var pos: usize = 0;
         var last_chunk: usize = 0;
+
+        if (cache_hit) {
+            try VoicePrefixCache.loadIntoKv(self.io, opts.voice_cache_path.?, &kv, prefix_len);
+            pos = prefix_len;
+        } else if (use_ref) {
+            // Prefill reference voice prefix (`prefix_tokens + ref_codes`) first
+            while (pos < prefix_len) {
+                const chunk = @min(PREFILL_CHUNK, prefix_len - pos);
+                for (0..chunk) |b| {
+                    const g_idx = pos + b;
+                    const dst = batch_scratch.hidden_batch[b * hidden_size ..][0..hidden_size];
+                    if (g_idx < prefix_tokens.len) {
+                        self.embed_tokens.lookupRow(@as(usize, prefix_tokens[g_idx]), dst);
+                    } else {
+                        const rc = opts.ref_codes.?;
+                        const t = g_idx - prefix_tokens.len;
+                        if (ref_already_delayed) {
+                            self.accumulateAudioFeedback(rc[t], dst);
+                        } else {
+                            var delayed_frame: [NUM_CODEBOOKS]u32 = undefined;
+                            for (0..NUM_CODEBOOKS) |cb| {
+                                if (t < cb) {
+                                    delayed_frame[cb] = BOC_ID;
+                                } else if (t - cb < rc.len) {
+                                    delayed_frame[cb] = rc[t - cb][cb];
+                                } else {
+                                    delayed_frame[cb] = EOC_ID;
+                                }
+                            }
+                            self.accumulateAudioFeedback(delayed_frame, dst);
+                        }
+                    }
+                }
+                self.forwardPrefillBatch(pos, chunk, &rope, &kv, &batch_scratch, scratch.scores);
+                last_chunk = chunk;
+                pos += chunk;
+            }
+            if (opts.voice_cache_path) |cache_path| {
+                try VoicePrefixCache.saveFromKv(self.io, cache_path, model_bits, &kv, prefix_len);
+            }
+        }
+
+        // Prefill suffix tokens (`<|text|>{text}<|audio|>`)
         while (pos < total_prompt_len) {
             const chunk = @min(PREFILL_CHUNK, total_prompt_len - pos);
             for (0..chunk) |b| {
-                const g_idx = pos + b;
+                const s_idx = (pos + b) - prefix_len;
                 const dst = batch_scratch.hidden_batch[b * hidden_size ..][0..hidden_size];
-                if (g_idx < prefix_tokens.len) {
-                    self.embed_tokens.lookupRow(@as(usize, prefix_tokens[g_idx]), dst);
-                } else if (g_idx < prefix_tokens.len + ref_delayed_len) {
-                    const rc = opts.ref_codes.?;
-                    const t = g_idx - prefix_tokens.len;
-                    if (ref_already_delayed) {
-                        self.accumulateAudioFeedback(rc[t], dst);
-                    } else {
-                        var delayed_frame: [NUM_CODEBOOKS]u32 = undefined;
-                        for (0..NUM_CODEBOOKS) |cb| {
-                            if (t < cb) {
-                                delayed_frame[cb] = BOC_ID;
-                            } else if (t - cb < rc.len) {
-                                delayed_frame[cb] = rc[t - cb][cb];
-                            } else {
-                                delayed_frame[cb] = EOC_ID;
-                            }
-                        }
-                        self.accumulateAudioFeedback(delayed_frame, dst);
-                    }
-                } else {
-                    const s_idx = g_idx - prefix_tokens.len - ref_delayed_len;
-                    self.embed_tokens.lookupRow(@as(usize, suffix_tokens[s_idx]), dst);
-                }
+                self.embed_tokens.lookupRow(@as(usize, suffix_tokens[s_idx]), dst);
             }
             self.forwardPrefillBatch(pos, chunk, &rope, &kv, &batch_scratch, scratch.scores);
             last_chunk = chunk;
@@ -2171,7 +2728,7 @@ fn cosineSim(a: []const f32, b: []const f32) f64 {
     return dot / (@sqrt(na) * @sqrt(nb));
 }
 
-test "higgs_tts_v3: MlxAffineLinear quantized i8 sdot vs f32 reference (4-bit and 8-bit) and matMulBatch" {
+test "higgs_tts_v3: MlxAffineLinear quantized i8 sdot vs f32 reference (2/4/6/8-bit) and matMulBatch" {
     const alloc = std.testing.allocator;
     const rows: usize = 66;
     const cols: usize = 256;
@@ -2184,8 +2741,8 @@ test "higgs_tts_v3: MlxAffineLinear quantized i8 sdot vs f32 reference (4-bit an
     try pool.init(std.testing.io, 2);
     defer pool.deinit();
 
-    inline for ([_]u8{ 4, 8 }) |bits| {
-        const packed_cols = if (bits == 4) cols / 8 else cols / 4;
+    inline for ([_]u8{ 2, 4, 6, 8 }) |bits| {
+        const packed_cols = (cols * bits) / 32;
         const weights = try alloc.alloc(u32, rows * packed_cols);
         defer alloc.free(weights);
         const scales = try alloc.alloc(u16, rows * n_groups);
@@ -2204,7 +2761,7 @@ test "higgs_tts_v3: MlxAffineLinear quantized i8 sdot vs f32 reference (4-bit an
         const x_quant = try alloc.alloc(QuantizedGroup64, B * n_groups);
         defer alloc.free(x_quant);
 
-        var prng = std.Random.DefaultPrng.init(if (bits == 4) 11111 else 22222);
+        var prng = std.Random.DefaultPrng.init(10000 + @as(u64, bits) * 1111);
         const rng = prng.random();
 
         for (weights) |*w| w.* = rng.int(u32);
@@ -2246,6 +2803,73 @@ test "higgs_tts_v3: MlxAffineLinear quantized i8 sdot vs f32 reference (4-bit an
         }
         try std.testing.expect(max_diff < 1e-4);
     }
+}
+
+test "higgs_tts_v3: VoicePrefixCache save/load roundtrip and bits validation" {
+    const alloc = std.testing.allocator;
+    const cfg = HiggsV3Config{
+        .n_layers = 2,
+        .n_kv_heads = 2,
+        .head_dim = 16,
+    };
+    const max_seq: usize = 8;
+    const prefix_len: usize = 5;
+
+    var kv_src = try KvCache.init(alloc, cfg, max_seq);
+    defer kv_src.deinit(alloc);
+    for (kv_src.k, 0..) |*v, i| v.* = @floatFromInt(@as(i32, @intCast(i % 97)) - 48);
+    for (kv_src.v, 0..) |*v, i| v.* = @floatFromInt(@as(i32, @intCast((i * 3) % 89)) - 44);
+
+    const cache_path = "/tmp/z_infer_test_voice_prefix_cache.vcache";
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, cache_path) catch {};
+
+    try VoicePrefixCache.saveFromKv(std.testing.io, cache_path, 6, &kv_src, prefix_len);
+
+    // Mismatched bits must fail
+    try std.testing.expectError(
+        error.InvalidVoiceCache,
+        VoicePrefixCache.readHeader(std.testing.io, cache_path, 4, cfg),
+    );
+
+    const hdr = try VoicePrefixCache.readHeader(std.testing.io, cache_path, 6, cfg);
+    try std.testing.expectEqual(@as(u32, 6), hdr.bits);
+    try std.testing.expectEqual(@as(u32, prefix_len), hdr.prefix_len);
+
+    var kv_dst = try KvCache.init(alloc, cfg, max_seq);
+    defer kv_dst.deinit(alloc);
+    @memset(kv_dst.k, 0);
+    @memset(kv_dst.v, 0);
+
+    try VoicePrefixCache.loadIntoKv(std.testing.io, cache_path, &kv_dst, prefix_len);
+
+    for (0..cfg.n_layers) |l| {
+        for (0..cfg.n_kv_heads) |kvh| {
+            for (0..prefix_len) |p| {
+                try std.testing.expectEqualSlices(f16, kv_src.kAt(l, kvh, p), kv_dst.kAt(l, kvh, p));
+                try std.testing.expectEqualSlices(f16, kv_src.vAt(l, kvh, p), kv_dst.vAt(l, kvh, p));
+            }
+        }
+    }
+}
+
+test "higgs_tts_v3: initFromDir on real Higgs Audio v3 4B 6-bit checkpoint" {
+    const model_dir = "/Users/vedmalex/work/audiobook-studio/models/higgs-tts-3-4b-6bit";
+    const model_path = model_dir ++ "/model.safetensors";
+
+    // Skip gracefully if checkpoint is not present on disk
+    const file = std.Io.Dir.cwd().openFile(std.testing.io, model_path, .{ .mode = .read_only }) catch |err| switch (err) {
+        error.FileNotFound => return error.SkipZigTest,
+        else => return err,
+    };
+    file.close(std.testing.io);
+
+    var model = try HiggsTtsV3.initFromDir(std.testing.allocator, std.testing.io, model_dir, 4);
+    defer model.deinit();
+
+    try std.testing.expectEqual(@as(u8, 6), model.embed_tokens.bits);
+    try std.testing.expectEqual(@as(usize, 36), model.layers.len);
+    try std.testing.expectEqual(@as(u8, 6), model.layers[0].q_proj.bits);
+    try std.testing.expectEqual(@as(usize, 2560), model.final_norm.len);
 }
 
 test "higgs_tts_v3: initFromDir on real Higgs Audio v3 4B 4-bit checkpoint" {
