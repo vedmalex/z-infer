@@ -12,7 +12,8 @@ const usage =
     \\  z-infer stt     --model <ggml.bin|gguf> --audio <wav> [--lang <code>] [--threads <n>]
     \\  z-infer turn    --model <gguf> --audio <wav> [--threads <n>]
     \\  z-infer langid  --model <gguf> --audio <wav> [--top-k <n>] [--threads <n>]
-    \\  z-infer tts      --model <gguf|dir> --text <text> --out <wav> [--ref-codes <npy>] [--ref-text <txt>] [--voice-cache <vcache>] [--threads <n>]
+    \\  z-infer tts      --model <gguf|dir> --text <text> --out <wav> [--voice-cache <vcache> [--ref-codes <npy> --ref-text <txt>]] [--threads <n>]
+    \\                   (Note: --voice-cache is REQUIRED whenever --ref-codes or --ref-text is used)
     \\  z-infer quantize --src <model_dir> --dst <out_dir> [--bits 2|3]
     \\  z-infer --help
     \\
@@ -659,6 +660,16 @@ fn cmdTts(
 
     if (model_path == null or text == null or out_path == null) {
         try stderr.writeAll("tts requires --model <gguf|dir>, --text <text>, and --out <wav>\n");
+        try stderr.flush();
+        std.process.exit(2);
+    }
+
+    if ((ref_codes_path != null or ref_text_arg != null) and voice_cache_path == null) {
+        try stderr.writeAll(
+            "Error: --voice-cache <file.vcache> is REQUIRED for voice cloning (--ref-codes / --ref-text).\n" ++
+                "Example:\n" ++
+                "  z-infer tts --model <dir> --ref-codes voice.npy --ref-text voice.txt --voice-cache voice.vcache --text \"...\" --out out.wav\n",
+        );
         try stderr.flush();
         std.process.exit(2);
     }
