@@ -104,6 +104,8 @@ pub fn main(init: std.process.Init) !void {
     var warmup: usize = 1;
     var repeats: usize = 5;
     var out_wav_dir: ?[]const u8 = null;
+    var mlp_reuse_stride: u32 = 1;
+    var mlp_reuse_mask: u64 = 0;
 
     var texts = std.ArrayList([]const u8).empty;
     defer texts.deinit(gpa);
@@ -157,6 +159,13 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--out-wav-dir") and i + 1 < args.len) {
             i += 1;
             out_wav_dir = args[i];
+        } else if (std.mem.eql(u8, arg, "--mlp-reuse-stride") and i + 1 < args.len) {
+            i += 1;
+            mlp_reuse_stride = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--mlp-reuse-mask") and i + 1 < args.len) {
+            i += 1;
+            const s = if (std.mem.startsWith(u8, args[i], "0x")) args[i][2..] else args[i];
+            mlp_reuse_mask = try std.fmt.parseInt(u64, s, 16);
         } else {
             try stderr.print("Unknown or incomplete argument: {s}\n", .{arg});
             try stderr.flush();
@@ -204,6 +213,10 @@ pub fn main(init: std.process.Init) !void {
         .ref_codes = if (ref_codes_owned) |rc| rc else null,
         .voice_cache_path = if (no_voice_cache) null else voice_cache,
         .use_gpu = use_gpu,
+        .mlp_reuse = .{
+            .reuse_layer_mask = mlp_reuse_mask,
+            .stride = mlp_reuse_stride,
+        },
     };
 
     try stdout.print(
