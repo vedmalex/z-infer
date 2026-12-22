@@ -363,3 +363,6 @@ HEAD `daf19d6cb76b4dcb3cf548c5a6562db5b86acb44`. Оба ревью провер�
   - `src/models/higgs_tts_analyze.zig`: проверка `collector.oom` после первичного прогона.
   - `src/core/prune_safetensors.zig`: fail-closed `error.TooManyLayers` при `parsed.layer_idx >= 64`.
   - **Quality Gates:** `zig build dst` (4/4, 0 violations), `zig build test --summary all` (`141/141 passed`), `zig build release` (exit 0), `zig build -Doptimize=ReleaseFast` (exit 0).
+- **Wave 11 Metal Sub-Realtime Pass (`src/core/metal.zig`):**
+  - Добавлены zero-barrier `half4`/`float4` GQA-ядра (`gqa_attention_f16kv_d128` / `gqa_attention_f16kv_batch_d128`, ~6× быстрее, `cos = 1.00000000`) и TG-tiled `16 rows/TG` (`128` потоков, `4.1 KB` TG SRAM) для `mlx_affine{2,4}_matvec_batch4`.
+  - E2E `B=4 awq-4bit` (4 фразы набора A, `24.0 s` PCM): **`30.69 s` min (`RTF_agg = 1.28`) / `32.90 s` median (`RTF_agg = 1.37`)** — **7.3×–7.8× быстрее `cd6fdae`**.

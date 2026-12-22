@@ -679,6 +679,77 @@ const msl_source: [:0]const u8 =
     \\    attn_out[h * head_dim + tid] = acc / l;
     \\}
     \\
+    \\kernel void gqa_attention_f16kv_d128(
+    \\    device const float* q        [[buffer(0)]],
+    \\    device const half*  kv_k     [[buffer(1)]],
+    \\    device const half*  kv_v     [[buffer(2)]],
+    \\    device float*       attn_out [[buffer(3)]],
+    \\    constant GqaAttnParams& params [[buffer(4)]],
+    \\    uint tgid [[threadgroup_position_in_grid]],
+    \\    uint lane [[thread_index_in_simdgroup]]
+    \\) {
+    \\    uint h = tgid;
+    \\    if (h >= params.n_heads) return;
+    \\    uint gqa_ratio = params.n_heads / params.n_kv_heads;
+    \\    uint kvh = h / gqa_ratio;
+    \\
+    \\    device const float4* q4_ptr = (device const float4*)(q + (size_t)h * 128u);
+    \\    device float4* out4_ptr = (device float4*)(attn_out + (size_t)h * 128u);
+    \\
+    \\    uint seq_len = params.seq_len;
+    \\    if (seq_len == 0u) {
+    \\        out4_ptr[lane] = float4(0.0f);
+    \\        return;
+    \\    }
+    \\
+    \\    float4 q4 = q4_ptr[lane];
+    \\    float scale_log2e = params.attn_scale * 1.4426950408889634f;
+    \\    size_t kv_base = ((size_t)params.layer_idx * params.n_kv_heads + kvh) * params.max_seq * 128u;
+    \\    device const half4* k_ptr = (device const half4*)(kv_k + kv_base) + lane;
+    \\    device const half4* v_ptr = (device const half4*)(kv_v + kv_base) + lane;
+    \\
+    \\    half4 k0 = *k_ptr;
+    \\    half4 v0 = *v_ptr;
+    \\    k_ptr += 32u;
+    \\    v_ptr += 32u;
+    \\    float m = simd_sum(dot(q4, float4(k0))) * scale_log2e;
+    \\    float l = 1.0f;
+    \\    float4 acc4 = float4(v0);
+    \\
+    \\    uint t = 1u;
+    \\    for (; t + 1u < seq_len; t += 2u) {
+    \\        half4 k4_0 = *k_ptr;
+    \\        half4 v4_0 = *v_ptr;
+    \\        half4 k4_1 = *(k_ptr + 32u);
+    \\        half4 v4_1 = *(v_ptr + 32u);
+    \\        k_ptr += 64u;
+    \\        v_ptr += 64u;
+    \\
+    \\        float s0 = simd_sum(dot(q4, float4(k4_0))) * scale_log2e;
+    \\        float s1 = simd_sum(dot(q4, float4(k4_1))) * scale_log2e;
+    \\
+    \\        float m_new = max(m, max(s0, s1));
+    \\        float alpha = exp2(m - m_new);
+    \\        float b0 = exp2(s0 - m_new);
+    \\        float b1 = exp2(s1 - m_new);
+    \\        l = fma(l, alpha, b0 + b1);
+    \\        acc4 = fma(acc4, float4(alpha), fma(float4(b0), float4(v4_0), float4(b1) * float4(v4_1)));
+    \\        m = m_new;
+    \\    }
+    \\    if (t < seq_len) {
+    \\        half4 k4 = *k_ptr;
+    \\        half4 v4 = *v_ptr;
+    \\        float score = simd_sum(dot(q4, float4(k4))) * scale_log2e;
+    \\        float m_new = max(m, score);
+    \\        float alpha = exp2(m - m_new);
+    \\        float beta = exp2(score - m_new);
+    \\        l = fma(l, alpha, beta);
+    \\        acc4 = fma(acc4, float4(alpha), float4(beta) * float4(v4));
+    \\    }
+    \\
+    \\    out4_ptr[lane] = acc4 * (1.0f / l);
+    \\}
+    \\
     \\struct ElemParams {
     \\    uint n;
     \\};
@@ -815,127 +886,227 @@ const msl_source: [:0]const u8 =
     \\    device const float*  x       [[buffer(3)]],
     \\    device float*        out     [[buffer(4)]],
     \\    constant MatVecBatchParams& params [[buffer(5)]],
-    \\    uint tgid [[threadgroup_position_in_grid]],
-    \\    uint lane [[thread_index_in_simdgroup]]
+    \\    uint tgid  [[threadgroup_position_in_grid]],
+    \\    uint sg_id [[simdgroup_index_in_threadgroup]],
+    \\    uint lane  [[thread_index_in_simdgroup]]
     \\) {
-    \\    uint r0 = tgid * 4u;
-    \\    if (r0 >= params.rows) return;
+    \\    uint tg_r0 = tgid * 16u;
+    \\    uint B = params.batch_size;
+    \\    if (tg_r0 >= params.rows || B == 0u) return;
     \\
     \\    uint cols = params.cols;
-    \\    uint B = params.batch_size;
-    \\    if (B == 0u) return;
     \\    uint words_per_row = (cols + 15u) >> 4u;
     \\    uint groups_per_row = (cols + 63u) >> 6u;
     \\
-    \\    uint r1 = min(r0 + 1u, params.rows - 1u);
-    \\    uint r2 = min(r0 + 2u, params.rows - 1u);
-    \\    uint r3 = min(r0 + 3u, params.rows - 1u);
+    \\    uint r0 = tg_r0 + sg_id * 4u;
+    \\    uint row0 = min(r0,      params.rows - 1u);
+    \\    uint row1 = min(r0 + 1u, params.rows - 1u);
+    \\    uint row2 = min(r0 + 2u, params.rows - 1u);
+    \\    uint row3 = min(r0 + 3u, params.rows - 1u);
     \\
-    \\    device const uint*   rw0 = weights + (size_t)r0 * words_per_row;
-    \\    device const uint*   rw1 = weights + (size_t)r1 * words_per_row;
-    \\    device const uint*   rw2 = weights + (size_t)r2 * words_per_row;
-    \\    device const uint*   rw3 = weights + (size_t)r3 * words_per_row;
-    \\    device const ushort* rs0 = scales  + (size_t)r0 * groups_per_row;
-    \\    device const ushort* rs1 = scales  + (size_t)r1 * groups_per_row;
-    \\    device const ushort* rs2 = scales  + (size_t)r2 * groups_per_row;
-    \\    device const ushort* rs3 = scales  + (size_t)r3 * groups_per_row;
-    \\    device const ushort* rb0 = biases  + (size_t)r0 * groups_per_row;
-    \\    device const ushort* rb1 = biases  + (size_t)r1 * groups_per_row;
-    \\    device const ushort* rb2 = biases  + (size_t)r2 * groups_per_row;
-    \\    device const ushort* rb3 = biases  + (size_t)r3 * groups_per_row;
+    \\    uint w_step1 = (row1 - row0) * words_per_row;
+    \\    uint w_step2 = (row2 - row0) * words_per_row;
+    \\    uint w_step3 = (row3 - row0) * words_per_row;
+    \\    device const uint* rw0 = weights + (size_t)row0 * words_per_row;
     \\
-    \\    device const float* x_ptrs[4] = {
-    \\        x,
-    \\        x + min(1u, B - 1u) * cols,
-    \\        x + min(2u, B - 1u) * cols,
-    \\        x + min(3u, B - 1u) * cols
-    \\    };
+    \\    uint sb_off0 = row0 * groups_per_row;
+    \\    uint sb_step1 = (row1 - row0) * groups_per_row;
+    \\    uint sb_step2 = (row2 - row0) * groups_per_row;
+    \\    uint sb_step3 = (row3 - row0) * groups_per_row;
+    \\
+    \\    device const float* x_my = x + (size_t)min(sg_id, B - 1u) * cols;
+    \\    bool aligned4 = ((cols & 3u) == 0u);
+    \\
+    \\    // TG SRAM: 4 * 4 * 32 * 8 + 8 * 4 * 4 = 4096 + 128 = 4224 B (~4.125 KB <= 4.5 KB)
+    \\    threadgroup half4 x_sh[4][4][32];
+    \\    threadgroup float sx_sh[8][4];
     \\
     \\    float4 acc0 = float4(0.0f);
     \\    float4 acc1 = float4(0.0f);
     \\    float4 acc2 = float4(0.0f);
     \\    float4 acc3 = float4(0.0f);
-    \\    bool aligned4 = ((cols & 3u) == 0u);
     \\
-    \\    for (uint w_idx = lane; w_idx < words_per_row; w_idx += 32u) {
-    \\        uint w0 = rw0[w_idx];
-    \\        uint w1 = rw1[w_idx];
-    \\        uint w2 = rw2[w_idx];
-    \\        uint w3 = rw3[w_idx];
-    \\        uint col_base = w_idx << 4u;
-    \\        uint g = w_idx >> 2u;
-    \\        float s0 = as_type<float>(uint(rs0[g]) << 16u);
-    \\        float s1 = as_type<float>(uint(rs1[g]) << 16u);
-    \\        float s2 = as_type<float>(uint(rs2[g]) << 16u);
-    \\        float s3 = as_type<float>(uint(rs3[g]) << 16u);
-    \\        float b0 = as_type<float>(uint(rb0[g]) << 16u);
-    \\        float b1 = as_type<float>(uint(rb1[g]) << 16u);
-    \\        float b2 = as_type<float>(uint(rb2[g]) << 16u);
-    \\        float b3 = as_type<float>(uint(rb3[g]) << 16u);
+    \\    uint g_local = lane >> 2u;
     \\
-    \\        float4 sum_qx0 = float4(0.0f);
-    \\        float4 sum_qx1 = float4(0.0f);
-    \\        float4 sum_qx2 = float4(0.0f);
-    \\        float4 sum_qx3 = float4(0.0f);
-    \\        float4 sum_x = float4(0.0f);
+    \\    for (uint tile_col = 0u; tile_col < cols; tile_col += 512u) {
+    \\        float4 v0, v1, v2, v3;
+    \\        if (aligned4 && tile_col + 512u <= cols) {
+    \\            device const float4* xp = (device const float4*)(x_my + tile_col);
+    \\            v0 = xp[lane * 4u];
+    \\            v1 = xp[lane * 4u + 1u];
+    \\            v2 = xp[lane * 4u + 2u];
+    \\            v3 = xp[lane * 4u + 3u];
+    \\        } else {
+    \\            uint c0 = tile_col + (lane << 4u);
+    \\            v0 = float4(
+    \\                (c0       < cols) ? x_my[c0]       : 0.0f,
+    \\                (c0 + 1u  < cols) ? x_my[c0 + 1u]  : 0.0f,
+    \\                (c0 + 2u  < cols) ? x_my[c0 + 2u]  : 0.0f,
+    \\                (c0 + 3u  < cols) ? x_my[c0 + 3u]  : 0.0f
+    \\            );
+    \\            v1 = float4(
+    \\                (c0 + 4u  < cols) ? x_my[c0 + 4u]  : 0.0f,
+    \\                (c0 + 5u  < cols) ? x_my[c0 + 5u]  : 0.0f,
+    \\                (c0 + 6u  < cols) ? x_my[c0 + 6u]  : 0.0f,
+    \\                (c0 + 7u  < cols) ? x_my[c0 + 7u]  : 0.0f
+    \\            );
+    \\            v2 = float4(
+    \\                (c0 + 8u  < cols) ? x_my[c0 + 8u]  : 0.0f,
+    \\                (c0 + 9u  < cols) ? x_my[c0 + 9u]  : 0.0f,
+    \\                (c0 + 10u < cols) ? x_my[c0 + 10u] : 0.0f,
+    \\                (c0 + 11u < cols) ? x_my[c0 + 11u] : 0.0f
+    \\            );
+    \\            v3 = float4(
+    \\                (c0 + 12u < cols) ? x_my[c0 + 12u] : 0.0f,
+    \\                (c0 + 13u < cols) ? x_my[c0 + 13u] : 0.0f,
+    \\                (c0 + 14u < cols) ? x_my[c0 + 14u] : 0.0f,
+    \\                (c0 + 15u < cols) ? x_my[c0 + 15u] : 0.0f
+    \\            );
+    \\        }
+    \\        x_sh[0][sg_id][lane] = half4(v0);
+    \\        x_sh[1][sg_id][lane] = half4(v1);
+    \\        x_sh[2][sg_id][lane] = half4(v2);
+    \\        x_sh[3][sg_id][lane] = half4(v3);
     \\
-    \\        if (aligned4 && col_base + 16u <= cols) {
-    \\            #pragma unroll
-    \\            for (uint b = 0u; b < 4u; ++b) {
-    \\                device const float4* xp = (device const float4*)(x_ptrs[b] + col_base);
-    \\                float4 xv0 = xp[0];
-    \\                float4 xv1 = xp[1];
-    \\                float4 xv2 = xp[2];
-    \\                float4 xv3 = xp[3];
-    \\                float4 sx_v = xv0 + xv1 + xv2 + xv3;
-    \\                sum_x[b] = sx_v.x + sx_v.y + sx_v.z + sx_v.w;
+    \\        float4 s4 = (v0 + v1) + (v2 + v3);
+    \\        float gs = (s4.x + s4.y) + (s4.z + s4.w);
+    \\        gs += simd_shuffle_xor(gs, 2u);
+    \\        gs += simd_shuffle_xor(gs, 1u);
+    \\        if ((lane & 3u) == 0u) sx_sh[g_local][sg_id] = gs;
+    \\
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\
+    \\        uint col_base = tile_col + (lane << 4u);
+    \\        if (col_base < cols) {
+    \\            uint w_idx = (tile_col >> 4u) + lane;
+    \\            uint g = (tile_col >> 6u) + g_local;
+    \\            uint sb0 = sb_off0 + g;
+    \\
+    \\            uint w0 = rw0[w_idx];
+    \\            uint w1 = rw0[w_idx + w_step1];
+    \\            uint w2 = rw0[w_idx + w_step2];
+    \\            uint w3 = rw0[w_idx + w_step3];
+    \\
+    \\            float s0 = as_type<float>(uint(scales[sb0]) << 16u);
+    \\            float s1 = as_type<float>(uint(scales[sb0 + sb_step1]) << 16u);
+    \\            float s2 = as_type<float>(uint(scales[sb0 + sb_step2]) << 16u);
+    \\            float s3 = as_type<float>(uint(scales[sb0 + sb_step3]) << 16u);
+    \\
+    \\            // Low 8 weights (bits 0..15)
+    \\            {
+    \\                half4 xv0_0 = x_sh[0][0][lane]; half4 xv0_1 = x_sh[1][0][lane];
+    \\                half4 xv1_0 = x_sh[0][1][lane]; half4 xv1_1 = x_sh[1][1][lane];
+    \\                half4 xv2_0 = x_sh[0][2][lane]; half4 xv2_1 = x_sh[1][2][lane];
+    \\                half4 xv3_0 = x_sh[0][3][lane]; half4 xv3_1 = x_sh[1][3][lane];
     \\                {
-    \\                    float4 q0 = float4(float(w0 & 3u), float((w0 >> 2u) & 3u), float((w0 >> 4u) & 3u), float((w0 >> 6u) & 3u));
-    \\                    float4 q1 = float4(float((w0 >> 8u) & 3u), float((w0 >> 10u) & 3u), float((w0 >> 12u) & 3u), float((w0 >> 14u) & 3u));
-    \\                    float4 q2 = float4(float((w0 >> 16u) & 3u), float((w0 >> 18u) & 3u), float((w0 >> 20u) & 3u), float((w0 >> 22u) & 3u));
-    \\                    float4 q3 = float4(float((w0 >> 24u) & 3u), float((w0 >> 26u) & 3u), float((w0 >> 28u) & 3u), float((w0 >> 30u) & 3u));
-    \\                    sum_qx0[b] = dot(q0, xv0) + dot(q1, xv1) + dot(q2, xv2) + dot(q3, xv3);
+    \\                    ushort hw = ushort(w0);
+    \\                    float4 ql = float4(half4(hw & 3u, (hw >> 2u) & 3u, (hw >> 4u) & 3u, (hw >> 6u) & 3u));
+    \\                    float4 qh = float4(half4((hw >> 8u) & 3u, (hw >> 10u) & 3u, (hw >> 12u) & 3u, hw >> 14u));
+    \\                    acc0 = fma(float4(s0), float4(
+    \\                        dot(ql, float4(xv0_0)) + dot(qh, float4(xv0_1)),
+    \\                        dot(ql, float4(xv1_0)) + dot(qh, float4(xv1_1)),
+    \\                        dot(ql, float4(xv2_0)) + dot(qh, float4(xv2_1)),
+    \\                        dot(ql, float4(xv3_0)) + dot(qh, float4(xv3_1))
+    \\                    ), acc0);
     \\                }
     \\                {
-    \\                    float4 q0 = float4(float(w1 & 3u), float((w1 >> 2u) & 3u), float((w1 >> 4u) & 3u), float((w1 >> 6u) & 3u));
-    \\                    float4 q1 = float4(float((w1 >> 8u) & 3u), float((w1 >> 10u) & 3u), float((w1 >> 12u) & 3u), float((w1 >> 14u) & 3u));
-    \\                    float4 q2 = float4(float((w1 >> 16u) & 3u), float((w1 >> 18u) & 3u), float((w1 >> 20u) & 3u), float((w1 >> 22u) & 3u));
-    \\                    float4 q3 = float4(float((w1 >> 24u) & 3u), float((w1 >> 26u) & 3u), float((w1 >> 28u) & 3u), float((w1 >> 30u) & 3u));
-    \\                    sum_qx1[b] = dot(q0, xv0) + dot(q1, xv1) + dot(q2, xv2) + dot(q3, xv3);
+    \\                    ushort hw = ushort(w1);
+    \\                    float4 ql = float4(half4(hw & 3u, (hw >> 2u) & 3u, (hw >> 4u) & 3u, (hw >> 6u) & 3u));
+    \\                    float4 qh = float4(half4((hw >> 8u) & 3u, (hw >> 10u) & 3u, (hw >> 12u) & 3u, hw >> 14u));
+    \\                    acc1 = fma(float4(s1), float4(
+    \\                        dot(ql, float4(xv0_0)) + dot(qh, float4(xv0_1)),
+    \\                        dot(ql, float4(xv1_0)) + dot(qh, float4(xv1_1)),
+    \\                        dot(ql, float4(xv2_0)) + dot(qh, float4(xv2_1)),
+    \\                        dot(ql, float4(xv3_0)) + dot(qh, float4(xv3_1))
+    \\                    ), acc1);
     \\                }
     \\                {
-    \\                    float4 q0 = float4(float(w2 & 3u), float((w2 >> 2u) & 3u), float((w2 >> 4u) & 3u), float((w2 >> 6u) & 3u));
-    \\                    float4 q1 = float4(float((w2 >> 8u) & 3u), float((w2 >> 10u) & 3u), float((w2 >> 12u) & 3u), float((w2 >> 14u) & 3u));
-    \\                    float4 q2 = float4(float((w2 >> 16u) & 3u), float((w2 >> 18u) & 3u), float((w2 >> 20u) & 3u), float((w2 >> 22u) & 3u));
-    \\                    float4 q3 = float4(float((w2 >> 24u) & 3u), float((w2 >> 26u) & 3u), float((w2 >> 28u) & 3u), float((w2 >> 30u) & 3u));
-    \\                    sum_qx2[b] = dot(q0, xv0) + dot(q1, xv1) + dot(q2, xv2) + dot(q3, xv3);
+    \\                    ushort hw = ushort(w2);
+    \\                    float4 ql = float4(half4(hw & 3u, (hw >> 2u) & 3u, (hw >> 4u) & 3u, (hw >> 6u) & 3u));
+    \\                    float4 qh = float4(half4((hw >> 8u) & 3u, (hw >> 10u) & 3u, (hw >> 12u) & 3u, hw >> 14u));
+    \\                    acc2 = fma(float4(s2), float4(
+    \\                        dot(ql, float4(xv0_0)) + dot(qh, float4(xv0_1)),
+    \\                        dot(ql, float4(xv1_0)) + dot(qh, float4(xv1_1)),
+    \\                        dot(ql, float4(xv2_0)) + dot(qh, float4(xv2_1)),
+    \\                        dot(ql, float4(xv3_0)) + dot(qh, float4(xv3_1))
+    \\                    ), acc2);
     \\                }
     \\                {
-    \\                    float4 q0 = float4(float(w3 & 3u), float((w3 >> 2u) & 3u), float((w3 >> 4u) & 3u), float((w3 >> 6u) & 3u));
-    \\                    float4 q1 = float4(float((w3 >> 8u) & 3u), float((w3 >> 10u) & 3u), float((w3 >> 12u) & 3u), float((w3 >> 14u) & 3u));
-    \\                    float4 q2 = float4(float((w3 >> 16u) & 3u), float((w3 >> 18u) & 3u), float((w3 >> 20u) & 3u), float((w3 >> 22u) & 3u));
-    \\                    float4 q3 = float4(float((w3 >> 24u) & 3u), float((w3 >> 26u) & 3u), float((w3 >> 28u) & 3u), float((w3 >> 30u) & 3u));
-    \\                    sum_qx3[b] = dot(q0, xv0) + dot(q1, xv1) + dot(q2, xv2) + dot(q3, xv3);
+    \\                    ushort hw = ushort(w3);
+    \\                    float4 ql = float4(half4(hw & 3u, (hw >> 2u) & 3u, (hw >> 4u) & 3u, (hw >> 6u) & 3u));
+    \\                    float4 qh = float4(half4((hw >> 8u) & 3u, (hw >> 10u) & 3u, (hw >> 12u) & 3u, hw >> 14u));
+    \\                    acc3 = fma(float4(s3), float4(
+    \\                        dot(ql, float4(xv0_0)) + dot(qh, float4(xv0_1)),
+    \\                        dot(ql, float4(xv1_0)) + dot(qh, float4(xv1_1)),
+    \\                        dot(ql, float4(xv2_0)) + dot(qh, float4(xv2_1)),
+    \\                        dot(ql, float4(xv3_0)) + dot(qh, float4(xv3_1))
+    \\                    ), acc3);
     \\                }
     \\            }
-    \\        } else {
-    \\            for (uint k = 0u; k < 16u; ++k) {
-    \\                uint col = col_base + k;
-    \\                if (col < cols) {
-    \\                    uint sh = k * 2u;
-    \\                    float4 xv = float4(x_ptrs[0][col], x_ptrs[1][col], x_ptrs[2][col], x_ptrs[3][col]);
-    \\                    sum_x += xv;
-    \\                    sum_qx0 = fma(float4(float((w0 >> sh) & 3u)), xv, sum_qx0);
-    \\                    sum_qx1 = fma(float4(float((w1 >> sh) & 3u)), xv, sum_qx1);
-    \\                    sum_qx2 = fma(float4(float((w2 >> sh) & 3u)), xv, sum_qx2);
-    \\                    sum_qx3 = fma(float4(float((w3 >> sh) & 3u)), xv, sum_qx3);
+    \\            // High 8 weights (bits 16..31)
+    \\            {
+    \\                half4 xv0_0 = x_sh[2][0][lane]; half4 xv0_1 = x_sh[3][0][lane];
+    \\                half4 xv1_0 = x_sh[2][1][lane]; half4 xv1_1 = x_sh[3][1][lane];
+    \\                half4 xv2_0 = x_sh[2][2][lane]; half4 xv2_1 = x_sh[3][2][lane];
+    \\                half4 xv3_0 = x_sh[2][3][lane]; half4 xv3_1 = x_sh[3][3][lane];
+    \\                {
+    \\                    ushort hw = ushort(w0 >> 16u);
+    \\                    float4 ql = float4(half4(hw & 3u, (hw >> 2u) & 3u, (hw >> 4u) & 3u, (hw >> 6u) & 3u));
+    \\                    float4 qh = float4(half4((hw >> 8u) & 3u, (hw >> 10u) & 3u, (hw >> 12u) & 3u, hw >> 14u));
+    \\                    acc0 = fma(float4(s0), float4(
+    \\                        dot(ql, float4(xv0_0)) + dot(qh, float4(xv0_1)),
+    \\                        dot(ql, float4(xv1_0)) + dot(qh, float4(xv1_1)),
+    \\                        dot(ql, float4(xv2_0)) + dot(qh, float4(xv2_1)),
+    \\                        dot(ql, float4(xv3_0)) + dot(qh, float4(xv3_1))
+    \\                    ), acc0);
     \\                }
+    \\                {
+    \\                    ushort hw = ushort(w1 >> 16u);
+    \\                    float4 ql = float4(half4(hw & 3u, (hw >> 2u) & 3u, (hw >> 4u) & 3u, (hw >> 6u) & 3u));
+    \\                    float4 qh = float4(half4((hw >> 8u) & 3u, (hw >> 10u) & 3u, (hw >> 12u) & 3u, hw >> 14u));
+    \\                    acc1 = fma(float4(s1), float4(
+    \\                        dot(ql, float4(xv0_0)) + dot(qh, float4(xv0_1)),
+    \\                        dot(ql, float4(xv1_0)) + dot(qh, float4(xv1_1)),
+    \\                        dot(ql, float4(xv2_0)) + dot(qh, float4(xv2_1)),
+    \\                        dot(ql, float4(xv3_0)) + dot(qh, float4(xv3_1))
+    \\                    ), acc1);
+    \\                }
+    \\                {
+    \\                    ushort hw = ushort(w2 >> 16u);
+    \\                    float4 ql = float4(half4(hw & 3u, (hw >> 2u) & 3u, (hw >> 4u) & 3u, (hw >> 6u) & 3u));
+    \\                    float4 qh = float4(half4((hw >> 8u) & 3u, (hw >> 10u) & 3u, (hw >> 12u) & 3u, hw >> 14u));
+    \\                    acc2 = fma(float4(s2), float4(
+    \\                        dot(ql, float4(xv0_0)) + dot(qh, float4(xv0_1)),
+    \\                        dot(ql, float4(xv1_0)) + dot(qh, float4(xv1_1)),
+    \\                        dot(ql, float4(xv2_0)) + dot(qh, float4(xv2_1)),
+    \\                        dot(ql, float4(xv3_0)) + dot(qh, float4(xv3_1))
+    \\                    ), acc2);
+    \\                }
+    \\                {
+    \\                    ushort hw = ushort(w3 >> 16u);
+    \\                    float4 ql = float4(half4(hw & 3u, (hw >> 2u) & 3u, (hw >> 4u) & 3u, (hw >> 6u) & 3u));
+    \\                    float4 qh = float4(half4((hw >> 8u) & 3u, (hw >> 10u) & 3u, (hw >> 12u) & 3u, hw >> 14u));
+    \\                    acc3 = fma(float4(s3), float4(
+    \\                        dot(ql, float4(xv0_0)) + dot(qh, float4(xv0_1)),
+    \\                        dot(ql, float4(xv1_0)) + dot(qh, float4(xv1_1)),
+    \\                        dot(ql, float4(xv2_0)) + dot(qh, float4(xv2_1)),
+    \\                        dot(ql, float4(xv3_0)) + dot(qh, float4(xv3_1))
+    \\                    ), acc3);
+    \\                }
+    \\            }
+    \\
+    \\            if ((lane & 3u) == 0u) {
+    \\                float4 sx = float4(sx_sh[g_local][0], sx_sh[g_local][1], sx_sh[g_local][2], sx_sh[g_local][3]);
+    \\                acc0 = fma(float4(as_type<float>(uint(biases[sb0]) << 16u)), sx, acc0);
+    \\                acc1 = fma(float4(as_type<float>(uint(biases[sb0 + sb_step1]) << 16u)), sx, acc1);
+    \\                acc2 = fma(float4(as_type<float>(uint(biases[sb0 + sb_step2]) << 16u)), sx, acc2);
+    \\                acc3 = fma(float4(as_type<float>(uint(biases[sb0 + sb_step3]) << 16u)), sx, acc3);
     \\            }
     \\        }
-    \\        acc0 = fma(float4(s0), sum_qx0, fma(float4(b0), sum_x, acc0));
-    \\        acc1 = fma(float4(s1), sum_qx1, fma(float4(b1), sum_x, acc1));
-    \\        acc2 = fma(float4(s2), sum_qx2, fma(float4(b2), sum_x, acc2));
-    \\        acc3 = fma(float4(s3), sum_qx3, fma(float4(b3), sum_x, acc3));
+    \\
+    \\        if (tile_col + 512u < cols) {
+    \\            threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\        }
     \\    }
     \\
     \\    float4 t0 = float4(simd_sum(acc0.x), simd_sum(acc0.y), simd_sum(acc0.z), simd_sum(acc0.w));
@@ -945,7 +1116,7 @@ const msl_source: [:0]const u8 =
     \\    if (lane == 0u) {
     \\        for (uint b = 0u; b < B; ++b) {
     \\            size_t base = (size_t)b * params.rows;
-    \\            out[base + r0] = t0[b];
+    \\            if (r0      < params.rows) out[base + r0]      = t0[b];
     \\            if (r0 + 1u < params.rows) out[base + r0 + 1u] = t1[b];
     \\            if (r0 + 2u < params.rows) out[base + r0 + 2u] = t2[b];
     \\            if (r0 + 3u < params.rows) out[base + r0 + 3u] = t3[b];
@@ -1132,117 +1303,233 @@ const msl_source: [:0]const u8 =
     \\    device const float*  x       [[buffer(3)]],
     \\    device float*        out     [[buffer(4)]],
     \\    constant MatVecBatchParams& params [[buffer(5)]],
-    \\    uint tgid [[threadgroup_position_in_grid]],
-    \\    uint lane [[thread_index_in_simdgroup]]
+    \\    uint tgid  [[threadgroup_position_in_grid]],
+    \\    uint sg_id [[simdgroup_index_in_threadgroup]],
+    \\    uint lane  [[thread_index_in_simdgroup]]
     \\) {
-    \\    uint r0 = tgid * 4u;
-    \\    if (r0 >= params.rows) return;
+    \\    uint tg_r0 = tgid * 16u;
+    \\    uint B = params.batch_size;
+    \\    if (tg_r0 >= params.rows || B == 0u) return;
     \\
     \\    uint cols = params.cols;
-    \\    uint B = params.batch_size;
-    \\    if (B == 0u) return;
     \\    uint words_per_row = (cols + 7u) >> 3u;
     \\    uint groups_per_row = (cols + 63u) >> 6u;
     \\
-    \\    uint r1 = min(r0 + 1u, params.rows - 1u);
-    \\    uint r2 = min(r0 + 2u, params.rows - 1u);
-    \\    uint r3 = min(r0 + 3u, params.rows - 1u);
+    \\    uint r0 = tg_r0 + sg_id * 4u;
+    \\    uint row0 = min(r0,      params.rows - 1u);
+    \\    uint row1 = min(r0 + 1u, params.rows - 1u);
+    \\    uint row2 = min(r0 + 2u, params.rows - 1u);
+    \\    uint row3 = min(r0 + 3u, params.rows - 1u);
     \\
-    \\    device const uint*   rw0 = weights + (size_t)r0 * words_per_row;
-    \\    device const uint*   rw1 = weights + (size_t)r1 * words_per_row;
-    \\    device const uint*   rw2 = weights + (size_t)r2 * words_per_row;
-    \\    device const uint*   rw3 = weights + (size_t)r3 * words_per_row;
-    \\    device const ushort* rs0 = scales  + (size_t)r0 * groups_per_row;
-    \\    device const ushort* rs1 = scales  + (size_t)r1 * groups_per_row;
-    \\    device const ushort* rs2 = scales  + (size_t)r2 * groups_per_row;
-    \\    device const ushort* rs3 = scales  + (size_t)r3 * groups_per_row;
-    \\    device const ushort* rb0 = biases  + (size_t)r0 * groups_per_row;
-    \\    device const ushort* rb1 = biases  + (size_t)r1 * groups_per_row;
-    \\    device const ushort* rb2 = biases  + (size_t)r2 * groups_per_row;
-    \\    device const ushort* rb3 = biases  + (size_t)r3 * groups_per_row;
+    \\    uint w_step1 = (row1 - row0) * words_per_row;
+    \\    uint w_step2 = (row2 - row0) * words_per_row;
+    \\    uint w_step3 = (row3 - row0) * words_per_row;
+    \\    device const uint* rw0 = weights + (size_t)row0 * words_per_row;
     \\
-    \\    device const float* x_ptrs[4] = {
-    \\        x,
-    \\        x + min(1u, B - 1u) * cols,
-    \\        x + min(2u, B - 1u) * cols,
-    \\        x + min(3u, B - 1u) * cols
-    \\    };
+    \\    uint sb_off0 = row0 * groups_per_row;
+    \\    uint sb_step1 = (row1 - row0) * groups_per_row;
+    \\    uint sb_step2 = (row2 - row0) * groups_per_row;
+    \\    uint sb_step3 = (row3 - row0) * groups_per_row;
+    \\
+    \\    device const float* x_my = x + (size_t)min(sg_id, B - 1u) * cols;
+    \\    bool aligned4 = ((cols & 3u) == 0u);
+    \\
+    \\    // TG SRAM: 4 * 4 * 32 * 8 + 8 * 4 * 4 = 4096 + 128 = 4224 B (~4.125 KB <= 4.5 KB)
+    \\    threadgroup half4 x_sh[4][4][32];
+    \\    threadgroup float sx_sh[8][4];
     \\
     \\    float4 acc0 = float4(0.0f);
     \\    float4 acc1 = float4(0.0f);
     \\    float4 acc2 = float4(0.0f);
     \\    float4 acc3 = float4(0.0f);
-    \\    bool aligned4 = ((cols & 3u) == 0u);
     \\
-    \\    for (uint w_idx = lane; w_idx < words_per_row; w_idx += 32u) {
-    \\        uint w0 = rw0[w_idx];
-    \\        uint w1 = rw1[w_idx];
-    \\        uint w2 = rw2[w_idx];
-    \\        uint w3 = rw3[w_idx];
-    \\        uint col_base = w_idx << 3u;
-    \\        uint g = w_idx >> 3u;
-    \\        float s0 = as_type<float>(uint(rs0[g]) << 16u);
-    \\        float s1 = as_type<float>(uint(rs1[g]) << 16u);
-    \\        float s2 = as_type<float>(uint(rs2[g]) << 16u);
-    \\        float s3 = as_type<float>(uint(rs3[g]) << 16u);
-    \\        float b0 = as_type<float>(uint(rb0[g]) << 16u);
-    \\        float b1 = as_type<float>(uint(rb1[g]) << 16u);
-    \\        float b2 = as_type<float>(uint(rb2[g]) << 16u);
-    \\        float b3 = as_type<float>(uint(rb3[g]) << 16u);
+    \\    uint g_local = lane >> 2u;
     \\
-    \\        float4 sum_qx0 = float4(0.0f);
-    \\        float4 sum_qx1 = float4(0.0f);
-    \\        float4 sum_qx2 = float4(0.0f);
-    \\        float4 sum_qx3 = float4(0.0f);
-    \\        float4 sum_x = float4(0.0f);
+    \\    for (uint tile_col = 0u; tile_col < cols; tile_col += 512u) {
+    \\        float4 v0, v1, v2, v3;
+    \\        if (aligned4 && tile_col + 512u <= cols) {
+    \\            device const float4* xp = (device const float4*)(x_my + tile_col);
+    \\            v0 = xp[lane * 4u];
+    \\            v1 = xp[lane * 4u + 1u];
+    \\            v2 = xp[lane * 4u + 2u];
+    \\            v3 = xp[lane * 4u + 3u];
+    \\        } else {
+    \\            uint c0 = tile_col + (lane << 4u);
+    \\            v0 = float4(
+    \\                (c0       < cols) ? x_my[c0]       : 0.0f,
+    \\                (c0 + 1u  < cols) ? x_my[c0 + 1u]  : 0.0f,
+    \\                (c0 + 2u  < cols) ? x_my[c0 + 2u]  : 0.0f,
+    \\                (c0 + 3u  < cols) ? x_my[c0 + 3u]  : 0.0f
+    \\            );
+    \\            v1 = float4(
+    \\                (c0 + 4u  < cols) ? x_my[c0 + 4u]  : 0.0f,
+    \\                (c0 + 5u  < cols) ? x_my[c0 + 5u]  : 0.0f,
+    \\                (c0 + 6u  < cols) ? x_my[c0 + 6u]  : 0.0f,
+    \\                (c0 + 7u  < cols) ? x_my[c0 + 7u]  : 0.0f
+    \\            );
+    \\            v2 = float4(
+    \\                (c0 + 8u  < cols) ? x_my[c0 + 8u]  : 0.0f,
+    \\                (c0 + 9u  < cols) ? x_my[c0 + 9u]  : 0.0f,
+    \\                (c0 + 10u < cols) ? x_my[c0 + 10u] : 0.0f,
+    \\                (c0 + 11u < cols) ? x_my[c0 + 11u] : 0.0f
+    \\            );
+    \\            v3 = float4(
+    \\                (c0 + 12u < cols) ? x_my[c0 + 12u] : 0.0f,
+    \\                (c0 + 13u < cols) ? x_my[c0 + 13u] : 0.0f,
+    \\                (c0 + 14u < cols) ? x_my[c0 + 14u] : 0.0f,
+    \\                (c0 + 15u < cols) ? x_my[c0 + 15u] : 0.0f
+    \\            );
+    \\        }
+    \\        x_sh[0][sg_id][lane] = half4(v0);
+    \\        x_sh[1][sg_id][lane] = half4(v1);
+    \\        x_sh[2][sg_id][lane] = half4(v2);
+    \\        x_sh[3][sg_id][lane] = half4(v3);
     \\
-    \\        if (aligned4 && col_base + 8u <= cols) {
-    \\            #pragma unroll
-    \\            for (uint b = 0u; b < 4u; ++b) {
-    \\                device const float4* xp = (device const float4*)(x_ptrs[b] + col_base);
-    \\                float4 xv0 = xp[0];
-    \\                float4 xv1 = xp[1];
-    \\                float4 sx_v = xv0 + xv1;
-    \\                sum_x[b] = sx_v.x + sx_v.y + sx_v.z + sx_v.w;
+    \\        float4 s4 = (v0 + v1) + (v2 + v3);
+    \\        float gs = (s4.x + s4.y) + (s4.z + s4.w);
+    \\        gs += simd_shuffle_xor(gs, 2u);
+    \\        gs += simd_shuffle_xor(gs, 1u);
+    \\        if ((lane & 3u) == 0u) sx_sh[g_local][sg_id] = gs;
+    \\
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\
+    \\        uint col_base = tile_col + (lane << 4u);
+    \\        if (col_base < cols) {
+    \\            uint w_idx0 = (tile_col >> 3u) + (lane << 1u);
+    \\            uint g = (tile_col >> 6u) + g_local;
+    \\            uint sb0 = sb_off0 + g;
+    \\
+    \\            float s0 = as_type<float>(uint(scales[sb0]) << 16u);
+    \\            float s1 = as_type<float>(uint(scales[sb0 + sb_step1]) << 16u);
+    \\            float s2 = as_type<float>(uint(scales[sb0 + sb_step2]) << 16u);
+    \\            float s3 = as_type<float>(uint(scales[sb0 + sb_step3]) << 16u);
+    \\
+    \\            // Word A (cols 0..7 of lane)
+    \\            {
+    \\                uint w0 = rw0[w_idx0];
+    \\                uint w1 = rw0[w_idx0 + w_step1];
+    \\                uint w2 = rw0[w_idx0 + w_step2];
+    \\                uint w3 = rw0[w_idx0 + w_step3];
+    \\
+    \\                half4 xv0_0 = x_sh[0][0][lane]; half4 xv0_1 = x_sh[1][0][lane];
+    \\                half4 xv1_0 = x_sh[0][1][lane]; half4 xv1_1 = x_sh[1][1][lane];
+    \\                half4 xv2_0 = x_sh[0][2][lane]; half4 xv2_1 = x_sh[1][2][lane];
+    \\                half4 xv3_0 = x_sh[0][3][lane]; half4 xv3_1 = x_sh[1][3][lane];
     \\                {
-    \\                    float4 q0 = float4(float(w0 & 0xFu), float((w0 >> 4u) & 0xFu), float((w0 >> 8u) & 0xFu), float((w0 >> 12u) & 0xFu));
-    \\                    float4 q1 = float4(float((w0 >> 16u) & 0xFu), float((w0 >> 20u) & 0xFu), float((w0 >> 24u) & 0xFu), float((w0 >> 28u) & 0xFu));
-    \\                    sum_qx0[b] = dot(q0, xv0) + dot(q1, xv1);
+    \\                    ushort lo = ushort(w0); ushort hi = ushort(w0 >> 16u);
+    \\                    float4 ql = float4(half4(lo & 0xFu, (lo >> 4u) & 0xFu, (lo >> 8u) & 0xFu, lo >> 12u));
+    \\                    float4 qh = float4(half4(hi & 0xFu, (hi >> 4u) & 0xFu, (hi >> 8u) & 0xFu, hi >> 12u));
+    \\                    acc0 = fma(float4(s0), float4(
+    \\                        dot(ql, float4(xv0_0)) + dot(qh, float4(xv0_1)),
+    \\                        dot(ql, float4(xv1_0)) + dot(qh, float4(xv1_1)),
+    \\                        dot(ql, float4(xv2_0)) + dot(qh, float4(xv2_1)),
+    \\                        dot(ql, float4(xv3_0)) + dot(qh, float4(xv3_1))
+    \\                    ), acc0);
     \\                }
     \\                {
-    \\                    float4 q0 = float4(float(w1 & 0xFu), float((w1 >> 4u) & 0xFu), float((w1 >> 8u) & 0xFu), float((w1 >> 12u) & 0xFu));
-    \\                    float4 q1 = float4(float((w1 >> 16u) & 0xFu), float((w1 >> 20u) & 0xFu), float((w1 >> 24u) & 0xFu), float((w1 >> 28u) & 0xFu));
-    \\                    sum_qx1[b] = dot(q0, xv0) + dot(q1, xv1);
+    \\                    ushort lo = ushort(w1); ushort hi = ushort(w1 >> 16u);
+    \\                    float4 ql = float4(half4(lo & 0xFu, (lo >> 4u) & 0xFu, (lo >> 8u) & 0xFu, lo >> 12u));
+    \\                    float4 qh = float4(half4(hi & 0xFu, (hi >> 4u) & 0xFu, (hi >> 8u) & 0xFu, hi >> 12u));
+    \\                    acc1 = fma(float4(s1), float4(
+    \\                        dot(ql, float4(xv0_0)) + dot(qh, float4(xv0_1)),
+    \\                        dot(ql, float4(xv1_0)) + dot(qh, float4(xv1_1)),
+    \\                        dot(ql, float4(xv2_0)) + dot(qh, float4(xv2_1)),
+    \\                        dot(ql, float4(xv3_0)) + dot(qh, float4(xv3_1))
+    \\                    ), acc1);
     \\                }
     \\                {
-    \\                    float4 q0 = float4(float(w2 & 0xFu), float((w2 >> 4u) & 0xFu), float((w2 >> 8u) & 0xFu), float((w2 >> 12u) & 0xFu));
-    \\                    float4 q1 = float4(float((w2 >> 16u) & 0xFu), float((w2 >> 20u) & 0xFu), float((w2 >> 24u) & 0xFu), float((w2 >> 28u) & 0xFu));
-    \\                    sum_qx2[b] = dot(q0, xv0) + dot(q1, xv1);
+    \\                    ushort lo = ushort(w2); ushort hi = ushort(w2 >> 16u);
+    \\                    float4 ql = float4(half4(lo & 0xFu, (lo >> 4u) & 0xFu, (lo >> 8u) & 0xFu, lo >> 12u));
+    \\                    float4 qh = float4(half4(hi & 0xFu, (hi >> 4u) & 0xFu, (hi >> 8u) & 0xFu, hi >> 12u));
+    \\                    acc2 = fma(float4(s2), float4(
+    \\                        dot(ql, float4(xv0_0)) + dot(qh, float4(xv0_1)),
+    \\                        dot(ql, float4(xv1_0)) + dot(qh, float4(xv1_1)),
+    \\                        dot(ql, float4(xv2_0)) + dot(qh, float4(xv2_1)),
+    \\                        dot(ql, float4(xv3_0)) + dot(qh, float4(xv3_1))
+    \\                    ), acc2);
     \\                }
     \\                {
-    \\                    float4 q0 = float4(float(w3 & 0xFu), float((w3 >> 4u) & 0xFu), float((w3 >> 8u) & 0xFu), float((w3 >> 12u) & 0xFu));
-    \\                    float4 q1 = float4(float((w3 >> 16u) & 0xFu), float((w3 >> 20u) & 0xFu), float((w3 >> 24u) & 0xFu), float((w3 >> 28u) & 0xFu));
-    \\                    sum_qx3[b] = dot(q0, xv0) + dot(q1, xv1);
+    \\                    ushort lo = ushort(w3); ushort hi = ushort(w3 >> 16u);
+    \\                    float4 ql = float4(half4(lo & 0xFu, (lo >> 4u) & 0xFu, (lo >> 8u) & 0xFu, lo >> 12u));
+    \\                    float4 qh = float4(half4(hi & 0xFu, (hi >> 4u) & 0xFu, (hi >> 8u) & 0xFu, hi >> 12u));
+    \\                    acc3 = fma(float4(s3), float4(
+    \\                        dot(ql, float4(xv0_0)) + dot(qh, float4(xv0_1)),
+    \\                        dot(ql, float4(xv1_0)) + dot(qh, float4(xv1_1)),
+    \\                        dot(ql, float4(xv2_0)) + dot(qh, float4(xv2_1)),
+    \\                        dot(ql, float4(xv3_0)) + dot(qh, float4(xv3_1))
+    \\                    ), acc3);
     \\                }
     \\            }
-    \\        } else {
-    \\            for (uint k = 0u; k < 8u; ++k) {
-    \\                uint col = col_base + k;
-    \\                if (col < cols) {
-    \\                    uint sh = k * 4u;
-    \\                    float4 xv = float4(x_ptrs[0][col], x_ptrs[1][col], x_ptrs[2][col], x_ptrs[3][col]);
-    \\                    sum_x += xv;
-    \\                    sum_qx0 = fma(float4(float((w0 >> sh) & 0xFu)), xv, sum_qx0);
-    \\                    sum_qx1 = fma(float4(float((w1 >> sh) & 0xFu)), xv, sum_qx1);
-    \\                    sum_qx2 = fma(float4(float((w2 >> sh) & 0xFu)), xv, sum_qx2);
-    \\                    sum_qx3 = fma(float4(float((w3 >> sh) & 0xFu)), xv, sum_qx3);
+    \\            // Word B (cols 8..15 of lane)
+    \\            if (col_base + 8u < cols) {
+    \\                uint w_idx1 = w_idx0 + 1u;
+    \\                uint w0 = rw0[w_idx1];
+    \\                uint w1 = rw0[w_idx1 + w_step1];
+    \\                uint w2 = rw0[w_idx1 + w_step2];
+    \\                uint w3 = rw0[w_idx1 + w_step3];
+    \\
+    \\                half4 xv0_0 = x_sh[2][0][lane]; half4 xv0_1 = x_sh[3][0][lane];
+    \\                half4 xv1_0 = x_sh[2][1][lane]; half4 xv1_1 = x_sh[3][1][lane];
+    \\                half4 xv2_0 = x_sh[2][2][lane]; half4 xv2_1 = x_sh[3][2][lane];
+    \\                half4 xv3_0 = x_sh[2][3][lane]; half4 xv3_1 = x_sh[3][3][lane];
+    \\                {
+    \\                    ushort lo = ushort(w0); ushort hi = ushort(w0 >> 16u);
+    \\                    float4 ql = float4(half4(lo & 0xFu, (lo >> 4u) & 0xFu, (lo >> 8u) & 0xFu, lo >> 12u));
+    \\                    float4 qh = float4(half4(hi & 0xFu, (hi >> 4u) & 0xFu, (hi >> 8u) & 0xFu, hi >> 12u));
+    \\                    acc0 = fma(float4(s0), float4(
+    \\                        dot(ql, float4(xv0_0)) + dot(qh, float4(xv0_1)),
+    \\                        dot(ql, float4(xv1_0)) + dot(qh, float4(xv1_1)),
+    \\                        dot(ql, float4(xv2_0)) + dot(qh, float4(xv2_1)),
+    \\                        dot(ql, float4(xv3_0)) + dot(qh, float4(xv3_1))
+    \\                    ), acc0);
     \\                }
+    \\                {
+    \\                    ushort lo = ushort(w1); ushort hi = ushort(w1 >> 16u);
+    \\                    float4 ql = float4(half4(lo & 0xFu, (lo >> 4u) & 0xFu, (lo >> 8u) & 0xFu, lo >> 12u));
+    \\                    float4 qh = float4(half4(hi & 0xFu, (hi >> 4u) & 0xFu, (hi >> 8u) & 0xFu, hi >> 12u));
+    \\                    acc1 = fma(float4(s1), float4(
+    \\                        dot(ql, float4(xv0_0)) + dot(qh, float4(xv0_1)),
+    \\                        dot(ql, float4(xv1_0)) + dot(qh, float4(xv1_1)),
+    \\                        dot(ql, float4(xv2_0)) + dot(qh, float4(xv2_1)),
+    \\                        dot(ql, float4(xv3_0)) + dot(qh, float4(xv3_1))
+    \\                    ), acc1);
+    \\                }
+    \\                {
+    \\                    ushort lo = ushort(w2); ushort hi = ushort(w2 >> 16u);
+    \\                    float4 ql = float4(half4(lo & 0xFu, (lo >> 4u) & 0xFu, (lo >> 8u) & 0xFu, lo >> 12u));
+    \\                    float4 qh = float4(half4(hi & 0xFu, (hi >> 4u) & 0xFu, (hi >> 8u) & 0xFu, hi >> 12u));
+    \\                    acc2 = fma(float4(s2), float4(
+    \\                        dot(ql, float4(xv0_0)) + dot(qh, float4(xv0_1)),
+    \\                        dot(ql, float4(xv1_0)) + dot(qh, float4(xv1_1)),
+    \\                        dot(ql, float4(xv2_0)) + dot(qh, float4(xv2_1)),
+    \\                        dot(ql, float4(xv3_0)) + dot(qh, float4(xv3_1))
+    \\                    ), acc2);
+    \\                }
+    \\                {
+    \\                    ushort lo = ushort(w3); ushort hi = ushort(w3 >> 16u);
+    \\                    float4 ql = float4(half4(lo & 0xFu, (lo >> 4u) & 0xFu, (lo >> 8u) & 0xFu, lo >> 12u));
+    \\                    float4 qh = float4(half4(hi & 0xFu, (hi >> 4u) & 0xFu, (hi >> 8u) & 0xFu, hi >> 12u));
+    \\                    acc3 = fma(float4(s3), float4(
+    \\                        dot(ql, float4(xv0_0)) + dot(qh, float4(xv0_1)),
+    \\                        dot(ql, float4(xv1_0)) + dot(qh, float4(xv1_1)),
+    \\                        dot(ql, float4(xv2_0)) + dot(qh, float4(xv2_1)),
+    \\                        dot(ql, float4(xv3_0)) + dot(qh, float4(xv3_1))
+    \\                    ), acc3);
+    \\                }
+    \\            }
+    \\
+    \\            if ((lane & 3u) == 0u) {
+    \\                float4 sx = float4(sx_sh[g_local][0], sx_sh[g_local][1], sx_sh[g_local][2], sx_sh[g_local][3]);
+    \\                acc0 = fma(float4(as_type<float>(uint(biases[sb0]) << 16u)), sx, acc0);
+    \\                acc1 = fma(float4(as_type<float>(uint(biases[sb0 + sb_step1]) << 16u)), sx, acc1);
+    \\                acc2 = fma(float4(as_type<float>(uint(biases[sb0 + sb_step2]) << 16u)), sx, acc2);
+    \\                acc3 = fma(float4(as_type<float>(uint(biases[sb0 + sb_step3]) << 16u)), sx, acc3);
     \\            }
     \\        }
-    \\        acc0 = fma(float4(s0), sum_qx0, fma(float4(b0), sum_x, acc0));
-    \\        acc1 = fma(float4(s1), sum_qx1, fma(float4(b1), sum_x, acc1));
-    \\        acc2 = fma(float4(s2), sum_qx2, fma(float4(b2), sum_x, acc2));
-    \\        acc3 = fma(float4(s3), sum_qx3, fma(float4(b3), sum_x, acc3));
+    \\
+    \\        if (tile_col + 512u < cols) {
+    \\            threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\        }
     \\    }
     \\
     \\    float4 t0 = float4(simd_sum(acc0.x), simd_sum(acc0.y), simd_sum(acc0.z), simd_sum(acc0.w));
@@ -1252,7 +1539,7 @@ const msl_source: [:0]const u8 =
     \\    if (lane == 0u) {
     \\        for (uint b = 0u; b < B; ++b) {
     \\            size_t base = (size_t)b * params.rows;
-    \\            out[base + r0] = t0[b];
+    \\            if (r0      < params.rows) out[base + r0]      = t0[b];
     \\            if (r0 + 1u < params.rows) out[base + r0 + 1u] = t1[b];
     \\            if (r0 + 2u < params.rows) out[base + r0 + 2u] = t2[b];
     \\            if (r0 + 3u < params.rows) out[base + r0 + 3u] = t3[b];
@@ -1724,6 +2011,79 @@ const msl_source: [:0]const u8 =
     \\    attn_out[(b * params.n_heads + h) * head_dim + tid] = acc / l;
     \\}
     \\
+    \\kernel void gqa_attention_f16kv_batch_d128(
+    \\    device const float* q        [[buffer(0)]],
+    \\    device const half*  kv_k     [[buffer(1)]],
+    \\    device const half*  kv_v     [[buffer(2)]],
+    \\    device float*       attn_out [[buffer(3)]],
+    \\    constant GqaAttnBatchParams& params [[buffer(4)]],
+    \\    uint tgid [[threadgroup_position_in_grid]],
+    \\    uint lane [[thread_index_in_simdgroup]]
+    \\) {
+    \\    uint b = tgid / params.n_heads;
+    \\    if (b >= params.batch_size) return;
+    \\    uint h = tgid % params.n_heads;
+    \\    uint gqa_ratio = params.n_heads / params.n_kv_heads;
+    \\    uint kvh = h / gqa_ratio;
+    \\
+    \\    size_t q_off = ((size_t)b * params.n_heads + h) * 128u;
+    \\    device const float4* q4_ptr = (device const float4*)(q + q_off);
+    \\    device float4* out4_ptr = (device float4*)(attn_out + q_off);
+    \\
+    \\    uint seq_len_b = params.seq_len[b];
+    \\    if (seq_len_b == 0u) {
+    \\        out4_ptr[lane] = float4(0.0f);
+    \\        return;
+    \\    }
+    \\
+    \\    float4 q4 = q4_ptr[lane];
+    \\    float scale_log2e = params.attn_scale * 1.4426950408889634f;
+    \\    size_t kv_base = (size_t)b * params.kv_slot_stride + ((size_t)params.layer_idx * params.n_kv_heads + kvh) * params.max_seq * 128u;
+    \\    device const half4* k_ptr = (device const half4*)(kv_k + kv_base) + lane;
+    \\    device const half4* v_ptr = (device const half4*)(kv_v + kv_base) + lane;
+    \\
+    \\    half4 k0 = *k_ptr;
+    \\    half4 v0 = *v_ptr;
+    \\    k_ptr += 32u;
+    \\    v_ptr += 32u;
+    \\    float m = simd_sum(dot(q4, float4(k0))) * scale_log2e;
+    \\    float l = 1.0f;
+    \\    float4 acc4 = float4(v0);
+    \\
+    \\    uint t = 1u;
+    \\    for (; t + 1u < seq_len_b; t += 2u) {
+    \\        half4 k4_0 = *k_ptr;
+    \\        half4 v4_0 = *v_ptr;
+    \\        half4 k4_1 = *(k_ptr + 32u);
+    \\        half4 v4_1 = *(v_ptr + 32u);
+    \\        k_ptr += 64u;
+    \\        v_ptr += 64u;
+    \\
+    \\        float s0 = simd_sum(dot(q4, float4(k4_0))) * scale_log2e;
+    \\        float s1 = simd_sum(dot(q4, float4(k4_1))) * scale_log2e;
+    \\
+    \\        float m_new = max(m, max(s0, s1));
+    \\        float alpha = exp2(m - m_new);
+    \\        float b0 = exp2(s0 - m_new);
+    \\        float b1 = exp2(s1 - m_new);
+    \\        l = fma(l, alpha, b0 + b1);
+    \\        acc4 = fma(acc4, float4(alpha), fma(float4(b0), float4(v4_0), float4(b1) * float4(v4_1)));
+    \\        m = m_new;
+    \\    }
+    \\    if (t < seq_len_b) {
+    \\        half4 k4 = *k_ptr;
+    \\        half4 v4 = *v_ptr;
+    \\        float score = simd_sum(dot(q4, float4(k4))) * scale_log2e;
+    \\        float m_new = max(m, score);
+    \\        float alpha = exp2(m - m_new);
+    \\        float beta = exp2(score - m_new);
+    \\        l = fma(l, alpha, beta);
+    \\        acc4 = fma(acc4, float4(alpha), float4(beta) * float4(v4));
+    \\    }
+    \\
+    \\    out4_ptr[lane] = acc4 * (1.0f / l);
+    \\}
+    \\
     \\// W11-B microbench: isolated 4-bit dequantization (group_size = 64) with anti-DCE row reduction.
     \\kernel void micro_dequant_4bit(
     \\    device const uint32_t* w [[buffer(0)]],
@@ -1982,6 +2342,7 @@ pub const MetalContext = if (builtin.os.tag == .macos) struct {
     pipeline_rms_norm: *anyopaque,
     pipeline_qk_norm_rope_kv: *anyopaque,
     pipeline_gqa_attn: *anyopaque,
+    pipeline_gqa_attn_d128: *anyopaque,
     pipeline_add_residual: *anyopaque,
     pipeline_copy_f32: *anyopaque,
     pipeline_swiglu: *anyopaque,
@@ -1997,6 +2358,7 @@ pub const MetalContext = if (builtin.os.tag == .macos) struct {
     pipeline_rms_norm_batch: *anyopaque,
     pipeline_qk_norm_rope_kv_batch: *anyopaque,
     pipeline_gqa_attn_batch: *anyopaque,
+    pipeline_gqa_attn_batch_d128: *anyopaque,
     pipeline_micro_dequant_2bit: *anyopaque,
     pipeline_micro_dequant_4bit: *anyopaque,
     pipeline_micro_control_read: *anyopaque,
@@ -2052,6 +2414,8 @@ pub const MetalContext = if (builtin.os.tag == .macos) struct {
         errdefer objc.release(pipeline_qk_norm_rope_kv);
         const pipeline_gqa_attn = try makePipeline(&objc, device, library, "gqa_attention_f16kv");
         errdefer objc.release(pipeline_gqa_attn);
+        const pipeline_gqa_attn_d128 = try makePipeline(&objc, device, library, "gqa_attention_f16kv_d128");
+        errdefer objc.release(pipeline_gqa_attn_d128);
         const pipeline_add_residual = try makePipeline(&objc, device, library, "add_residual_f32");
         errdefer objc.release(pipeline_add_residual);
         const pipeline_copy_f32 = try makePipeline(&objc, device, library, "copy_f32");
@@ -2082,6 +2446,8 @@ pub const MetalContext = if (builtin.os.tag == .macos) struct {
         errdefer objc.release(pipeline_qk_norm_rope_kv_batch);
         const pipeline_gqa_attn_batch = try makePipeline(&objc, device, library, "gqa_attention_f16kv_batch");
         errdefer objc.release(pipeline_gqa_attn_batch);
+        const pipeline_gqa_attn_batch_d128 = try makePipeline(&objc, device, library, "gqa_attention_f16kv_batch_d128");
+        errdefer objc.release(pipeline_gqa_attn_batch_d128);
         const pipeline_micro_dequant_2bit = try makePipeline(&objc, device, library, "micro_dequant_2bit");
         errdefer objc.release(pipeline_micro_dequant_2bit);
         const pipeline_micro_dequant_4bit = try makePipeline(&objc, device, library, "micro_dequant_4bit");
@@ -2103,6 +2469,7 @@ pub const MetalContext = if (builtin.os.tag == .macos) struct {
             .pipeline_rms_norm = pipeline_rms_norm,
             .pipeline_qk_norm_rope_kv = pipeline_qk_norm_rope_kv,
             .pipeline_gqa_attn = pipeline_gqa_attn,
+            .pipeline_gqa_attn_d128 = pipeline_gqa_attn_d128,
             .pipeline_add_residual = pipeline_add_residual,
             .pipeline_copy_f32 = pipeline_copy_f32,
             .pipeline_swiglu = pipeline_swiglu,
@@ -2118,6 +2485,7 @@ pub const MetalContext = if (builtin.os.tag == .macos) struct {
             .pipeline_rms_norm_batch = pipeline_rms_norm_batch,
             .pipeline_qk_norm_rope_kv_batch = pipeline_qk_norm_rope_kv_batch,
             .pipeline_gqa_attn_batch = pipeline_gqa_attn_batch,
+            .pipeline_gqa_attn_batch_d128 = pipeline_gqa_attn_batch_d128,
             .pipeline_micro_dequant_2bit = pipeline_micro_dequant_2bit,
             .pipeline_micro_dequant_4bit = pipeline_micro_dequant_4bit,
             .pipeline_micro_control_read = pipeline_micro_control_read,
@@ -2128,6 +2496,7 @@ pub const MetalContext = if (builtin.os.tag == .macos) struct {
         self.objc.release(self.pipeline_micro_control_read);
         self.objc.release(self.pipeline_micro_dequant_4bit);
         self.objc.release(self.pipeline_micro_dequant_2bit);
+        self.objc.release(self.pipeline_gqa_attn_batch_d128);
         self.objc.release(self.pipeline_gqa_attn_batch);
         self.objc.release(self.pipeline_qk_norm_rope_kv_batch);
         self.objc.release(self.pipeline_rms_norm_batch);
@@ -2143,6 +2512,7 @@ pub const MetalContext = if (builtin.os.tag == .macos) struct {
         self.objc.release(self.pipeline_swiglu);
         self.objc.release(self.pipeline_copy_f32);
         self.objc.release(self.pipeline_add_residual);
+        self.objc.release(self.pipeline_gqa_attn_d128);
         self.objc.release(self.pipeline_gqa_attn);
         self.objc.release(self.pipeline_qk_norm_rope_kv);
         self.objc.release(self.pipeline_rms_norm);
@@ -2523,7 +2893,9 @@ pub const MetalContext = if (builtin.os.tag == .macos) struct {
         seq_len: u32,
         attn_scale: f32,
     ) void {
-        self.objc.msgSendVoidId(encoder, self.objc.sel_setComputePipelineState, self.pipeline_gqa_attn);
+        const use_d128 = (head_dim == 128);
+        const pipeline = if (use_d128) self.pipeline_gqa_attn_d128 else self.pipeline_gqa_attn;
+        self.objc.msgSendVoidId(encoder, self.objc.sel_setComputePipelineState, pipeline);
 
         const setBufFn: *const fn (*anyopaque, ObjCRuntime.Sel, *anyopaque, usize, usize) callconv(.c) void =
             @ptrCast(@alignCast(self.objc.objc_msgSend));
@@ -2551,7 +2923,7 @@ pub const MetalContext = if (builtin.os.tag == .macos) struct {
             encoder,
             self.objc.sel_dispatchThreadgroups,
             .{ .width = n_heads, .height = 1, .depth = 1 },
-            .{ .width = head_dim, .height = 1, .depth = 1 },
+            .{ .width = if (use_d128) 32 else head_dim, .height = 1, .depth = 1 },
         );
     }
 
@@ -2781,8 +3153,9 @@ pub const MetalContext = if (builtin.os.tag == .macos) struct {
 
         const dispatchFn: *const fn (*anyopaque, ObjCRuntime.Sel, MTLSize, MTLSize) callconv(.c) void =
             @ptrCast(@alignCast(self.objc.objc_msgSend));
-        const grid_w: usize = if (is_multi_row) (@as(usize, rows) + 3) / 4 else rows;
-        dispatchFn(encoder, self.objc.sel_dispatchThreadgroups, .{ .width = grid_w, .height = 1, .depth = 1 }, .{ .width = 32, .height = 1, .depth = 1 });
+        const grid_w: usize = if (is_multi_row) (@as(usize, rows) + 15) / 16 else rows;
+        const tg_w: usize = if (is_multi_row) 128 else 32;
+        dispatchFn(encoder, self.objc.sel_dispatchThreadgroups, .{ .width = grid_w, .height = 1, .depth = 1 }, .{ .width = tg_w, .height = 1, .depth = 1 });
     }
 
     /// Encodes `bf16_matvec_batch` (`B ∈ 1..8`) into an active compute encoder.
@@ -2935,7 +3308,9 @@ pub const MetalContext = if (builtin.os.tag == .macos) struct {
     ) void {
         if (batch_size == 0) return;
         std.debug.assert(batch_size >= 1 and batch_size <= 8);
-        self.objc.msgSendVoidId(encoder, self.objc.sel_setComputePipelineState, self.pipeline_gqa_attn_batch);
+        const use_d128 = (head_dim == 128) and ((kv_slot_stride & 3) == 0);
+        const pipeline = if (use_d128) self.pipeline_gqa_attn_batch_d128 else self.pipeline_gqa_attn_batch;
+        self.objc.msgSendVoidId(encoder, self.objc.sel_setComputePipelineState, pipeline);
 
         const setBufFn: *const fn (*anyopaque, ObjCRuntime.Sel, *anyopaque, usize, usize) callconv(.c) void =
             @ptrCast(@alignCast(self.objc.objc_msgSend));
@@ -2965,7 +3340,7 @@ pub const MetalContext = if (builtin.os.tag == .macos) struct {
             encoder,
             self.objc.sel_dispatchThreadgroups,
             .{ .width = @as(usize, batch_size) * @as(usize, n_heads), .height = 1, .depth = 1 },
-            .{ .width = head_dim, .height = 1, .depth = 1 },
+            .{ .width = if (use_d128) 32 else head_dim, .height = 1, .depth = 1 },
         );
     }
 
@@ -3852,5 +4227,283 @@ test "metal: multi-row mlx_affine2_matvec (B=1) and batch4/batch8 (rows=1023, co
         computeOracle(4, w4, scales, biases, x_all, cpu_ref, rows, cols, bsz);
         try ctx.dispatchMatVecBatch(4, w4_buf, 0, s_buf, 0, b_buf, 0, x_buf, out_buf, @intCast(rows), @intCast(cols), @intCast(bsz));
         _ = try checkParity(out_ptr[0 .. bsz * rows], cpu_ref[0 .. bsz * rows]);
+    }
+
+    // 4. Tail & unaligned geometry checks for TG-tiled 16 rows/TG batch4 (rows not % 16, cols not % 512 / % 64 / % 4)
+    const tail_geoms = [_]struct { r: usize, c: usize }{
+        .{ .r = 1, .c = 1 },
+        .{ .r = 17, .c = 511 },
+        .{ .r = 33, .c = 2559 },
+    };
+    for (tail_geoms) |tg| {
+        const gpr = (tg.c + 63) / 64;
+        const w2pr = (tg.c + 15) / 16;
+        const w4pr = (tg.c + 7) / 8;
+
+        const tw2 = try alloc.alloc(u32, tg.r * w2pr);
+        defer alloc.free(tw2);
+        const tw4 = try alloc.alloc(u32, tg.r * w4pr);
+        defer alloc.free(tw4);
+        const tsc = try alloc.alloc(u16, tg.r * gpr);
+        defer alloc.free(tsc);
+        const tbi = try alloc.alloc(u16, tg.r * gpr);
+        defer alloc.free(tbi);
+        const tx = try alloc.alloc(f32, 4 * tg.c);
+        defer alloc.free(tx);
+        const tref = try alloc.alloc(f32, 4 * tg.r);
+        defer alloc.free(tref);
+
+        for (tw2) |*v| v.* = nextU32(&state);
+        for (tw4) |*v| v.* = nextU32(&state);
+        for (tsc) |*s| {
+            const f: f32 = 0.02 + 0.08 * (@as(f32, @floatFromInt(nextU32(&state) & 0xFFFF)) / 65535.0);
+            s.* = @truncate(@as(u32, @bitCast(f)) >> 16);
+        }
+        for (tbi) |*b| {
+            const f: f32 = -0.05 + 0.10 * (@as(f32, @floatFromInt(nextU32(&state) & 0xFFFF)) / 65535.0);
+            b.* = @truncate(@as(u32, @bitCast(f)) >> 16);
+        }
+        for (tx) |*xv| {
+            xv.* = -0.5 + (@as(f32, @floatFromInt(nextU32(&state) & 0xFFFF)) / 65535.0);
+        }
+
+        const tw2_b = try ctx.createSharedBufferWithBytes(tw2.ptr, std.mem.sliceAsBytes(tw2).len);
+        defer ctx.releaseBuffer(tw2_b);
+        const tw4_b = try ctx.createSharedBufferWithBytes(tw4.ptr, std.mem.sliceAsBytes(tw4).len);
+        defer ctx.releaseBuffer(tw4_b);
+        const tsc_b = try ctx.createSharedBufferWithBytes(tsc.ptr, std.mem.sliceAsBytes(tsc).len);
+        defer ctx.releaseBuffer(tsc_b);
+        const tbi_b = try ctx.createSharedBufferWithBytes(tbi.ptr, std.mem.sliceAsBytes(tbi).len);
+        defer ctx.releaseBuffer(tbi_b);
+        const tx_b = try ctx.createSharedBufferWithBytes(tx.ptr, std.mem.sliceAsBytes(tx).len);
+        defer ctx.releaseBuffer(tx_b);
+        const tout_b = try ctx.createSharedBuffer((4 * tg.r + 16) * @sizeOf(f32));
+        defer ctx.releaseBuffer(tout_b);
+        const tout_ptr: [*]f32 = @ptrCast(@alignCast(ctx.bufferContents(tout_b).?));
+
+        const sentinel: f32 = -99999.25;
+        for ([_]usize{ 1, 2, 3, 4 }) |bsz| {
+            for (0..(4 * tg.r + 16)) |i| tout_ptr[i] = sentinel;
+            computeOracle(2, tw2, tsc, tbi, tx, tref, tg.r, tg.c, bsz);
+            try ctx.dispatchMatVecBatch(2, tw2_b, 0, tsc_b, 0, tbi_b, 0, tx_b, tout_b, @intCast(tg.r), @intCast(tg.c), @intCast(bsz));
+            if (tg.r * bsz >= 4) {
+                _ = try checkParity(tout_ptr[0 .. bsz * tg.r], tref[0 .. bsz * tg.r]);
+            } else {
+                for (0..(bsz * tg.r)) |i| try std.testing.expect(@abs(tout_ptr[i] - tref[i]) <= 1e-2);
+            }
+            for ((bsz * tg.r)..(4 * tg.r + 16)) |i| try std.testing.expectEqual(sentinel, tout_ptr[i]);
+
+            for (0..(4 * tg.r + 16)) |i| tout_ptr[i] = sentinel;
+            computeOracle(4, tw4, tsc, tbi, tx, tref, tg.r, tg.c, bsz);
+            try ctx.dispatchMatVecBatch(4, tw4_b, 0, tsc_b, 0, tbi_b, 0, tx_b, tout_b, @intCast(tg.r), @intCast(tg.c), @intCast(bsz));
+            if (tg.r * bsz >= 4) {
+                _ = try checkParity(tout_ptr[0 .. bsz * tg.r], tref[0 .. bsz * tg.r]);
+            } else {
+                for (0..(bsz * tg.r)) |i| try std.testing.expect(@abs(tout_ptr[i] - tref[i]) <= 1e-2);
+            }
+            for ((bsz * tg.r)..(4 * tg.r + 16)) |i| try std.testing.expectEqual(sentinel, tout_ptr[i]);
+        }
+    }
+}
+
+test "metal: gqa_attention_f16kv and gqa_attention_f16kv_batch (B=1,4, seq_len=524, head_dim=128) parity vs CPU" {
+    if (builtin.os.tag != .macos) return;
+    const alloc = std.testing.allocator;
+    var ctx = try MetalContext.init(alloc);
+    defer ctx.deinit();
+
+    const n_heads: usize = 32;
+    const n_kv_heads: usize = 8;
+    const head_dim: usize = 128;
+    const n_layers: usize = 2;
+    const layer_idx: usize = 1;
+    const max_seq: usize = 540;
+    const seq_len: usize = 524;
+    const max_b: usize = 4;
+    const kv_slot_stride: usize = n_layers * n_kv_heads * max_seq * head_dim;
+    const attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
+
+    const q_all = try alloc.alloc(f32, max_b * n_heads * head_dim);
+    defer alloc.free(q_all);
+    const kv_k = try alloc.alloc(f16, max_b * kv_slot_stride);
+    defer alloc.free(kv_k);
+    const kv_v = try alloc.alloc(f16, max_b * kv_slot_stride);
+    defer alloc.free(kv_v);
+
+    var prng = std.Random.DefaultPrng.init(0x6CA0_0524);
+    const rand = prng.random();
+    for (q_all) |*v| v.* = (rand.float(f32) * 2.0) - 1.0;
+    for (kv_k) |*v| v.* = @floatCast((rand.float(f32) * 2.0) - 1.0);
+    for (kv_v) |*v| v.* = @floatCast((rand.float(f32) * 2.0) - 1.0);
+
+    const q_buf = try ctx.createSharedBufferWithBytes(q_all.ptr, q_all.len * @sizeOf(f32));
+    defer ctx.releaseBuffer(q_buf);
+    const k_buf = try ctx.createSharedBufferWithBytes(kv_k.ptr, kv_k.len * @sizeOf(f16));
+    defer ctx.releaseBuffer(k_buf);
+    const v_buf = try ctx.createSharedBufferWithBytes(kv_v.ptr, kv_v.len * @sizeOf(f16));
+    defer ctx.releaseBuffer(v_buf);
+    const out_buf = try ctx.createSharedBuffer(max_b * n_heads * head_dim * @sizeOf(f32));
+    defer ctx.releaseBuffer(out_buf);
+    const out_ptr: [*]const f32 = @ptrCast(@alignCast(ctx.bufferContents(out_buf).?));
+
+    const cpu_out = try alloc.alloc(f32, max_b * n_heads * head_dim);
+    defer alloc.free(cpu_out);
+    const scores = try alloc.alloc(f64, max_seq);
+    defer alloc.free(scores);
+
+    const computeCpuGqa = struct {
+        fn run(
+            q: []const f32,
+            k: []const f16,
+            v: []const f16,
+            dst: []f32,
+            scr: []f64,
+            bsz: usize,
+            nh: usize,
+            nkvh: usize,
+            hd: usize,
+            l_idx: usize,
+            m_seq: usize,
+            slot_stride: usize,
+            seq_lens: [8]u32,
+            scale: f32,
+        ) void {
+            const gqa_ratio = nh / nkvh;
+            for (0..bsz) |b| {
+                const sl: usize = seq_lens[b];
+                for (0..nh) |h| {
+                    const kvh = h / gqa_ratio;
+                    const q_vec = q[(b * nh + h) * hd ..][0..hd];
+                    const kv_base = b * slot_stride + (l_idx * nkvh + kvh) * m_seq * hd;
+                    var max_s: f64 = -std.math.inf(f64);
+                    for (0..sl) |t| {
+                        var dot_v: f64 = 0.0;
+                        const k_vec = k[kv_base + t * hd ..][0..hd];
+                        for (0..hd) |d| {
+                            dot_v += @as(f64, q_vec[d]) * @as(f64, @floatCast(k_vec[d]));
+                        }
+                        const s = dot_v * @as(f64, scale);
+                        scr[t] = s;
+                        if (s > max_s) max_s = s;
+                    }
+                    var l_sum: f64 = 0.0;
+                    for (0..sl) |t| {
+                        const w = @exp(scr[t] - max_s);
+                        scr[t] = w;
+                        l_sum += w;
+                    }
+                    const dst_vec = dst[(b * nh + h) * hd ..][0..hd];
+                    for (0..hd) |d| {
+                        var acc: f64 = 0.0;
+                        for (0..sl) |t| {
+                            acc += scr[t] * @as(f64, @floatCast(v[kv_base + t * hd + d]));
+                        }
+                        dst_vec[d] = @floatCast(acc / l_sum);
+                    }
+                }
+            }
+        }
+    }.run;
+
+    const verify = struct {
+        fn check(gpu: []const f32, ref: []const f32) !struct { cos: f64, max_abs: f32 } {
+            var dot_p: f64 = 0.0;
+            var n_g: f64 = 0.0;
+            var n_r: f64 = 0.0;
+            var max_abs: f32 = 0.0;
+            for (gpu, ref) |g, r| {
+                try std.testing.expect(std.math.isFinite(g));
+                const diff = @abs(g - r);
+                if (diff > max_abs) max_abs = diff;
+                dot_p += @as(f64, g) * @as(f64, r);
+                n_g += @as(f64, g) * @as(f64, g);
+                n_r += @as(f64, r) * @as(f64, r);
+            }
+            const cos = dot_p / (@sqrt(n_g) * @sqrt(n_r));
+            try std.testing.expect(cos >= 0.9999);
+            try std.testing.expect(max_abs <= 1e-3);
+            return .{ .cos = cos, .max_abs = max_abs };
+        }
+    }.check;
+
+    ctx.profile_enabled = true;
+
+    // 1. Single-sequence gqa_attention_f16kv (B=1, seq_len=524, head_dim=128)
+    {
+        const sl_arr = [8]u32{ seq_len, 0, 0, 0, 0, 0, 0, 0 };
+        computeCpuGqa(q_all, kv_k, kv_v, cpu_out, scores, 1, n_heads, n_kv_heads, head_dim, layer_idx, max_seq, kv_slot_stride, sl_arr, attn_scale);
+
+        // Warmup + timed run
+        for (0..2) |_| {
+            const pass = try ctx.beginCommandPass();
+            ctx.encodeGqaAttention(pass.encoder, q_buf, k_buf, v_buf, out_buf, n_heads, n_kv_heads, head_dim, layer_idx, max_seq, seq_len, attn_scale);
+            ctx.endCommandPass(pass);
+        }
+        const m = try verify(out_ptr[0 .. n_heads * head_dim], cpu_out[0 .. n_heads * head_dim]);
+        std.debug.print("[gqa_f16kv B=1 seq=524 d=128] gpu={d:.4}ms cos={d:.8} max_abs={e:.3}\n", .{ ctx.last_cb_timings.gpu_exec_ms, m.cos, m.max_abs });
+    }
+
+    // 2. Batched gqa_attention_f16kv_batch (B=1, seq_len=524, head_dim=128)
+    {
+        const sl_arr = [8]u32{ seq_len, 0, 0, 0, 0, 0, 0, 0 };
+        computeCpuGqa(q_all, kv_k, kv_v, cpu_out, scores, 1, n_heads, n_kv_heads, head_dim, layer_idx, max_seq, kv_slot_stride, sl_arr, attn_scale);
+
+        for (0..2) |_| {
+            const pass = try ctx.beginCommandPass();
+            ctx.encodeGqaAttentionBatch(pass.encoder, q_buf, k_buf, v_buf, out_buf, n_heads, n_kv_heads, head_dim, layer_idx, max_seq, 1, kv_slot_stride, sl_arr, attn_scale);
+            ctx.endCommandPass(pass);
+        }
+        const m = try verify(out_ptr[0 .. n_heads * head_dim], cpu_out[0 .. n_heads * head_dim]);
+        std.debug.print("[gqa_f16kv_batch B=1 seq=524 d=128] gpu={d:.4}ms cos={d:.8} max_abs={e:.3}\n", .{ ctx.last_cb_timings.gpu_exec_ms, m.cos, m.max_abs });
+    }
+
+    // 3. Batched gqa_attention_f16kv_batch (B=4, seq_len=524, head_dim=128)
+    {
+        const sl_arr = [8]u32{ seq_len, seq_len, seq_len, seq_len, 0, 0, 0, 0 };
+        computeCpuGqa(q_all, kv_k, kv_v, cpu_out, scores, 4, n_heads, n_kv_heads, head_dim, layer_idx, max_seq, kv_slot_stride, sl_arr, attn_scale);
+
+        for (0..2) |_| {
+            const pass = try ctx.beginCommandPass();
+            ctx.encodeGqaAttentionBatch(pass.encoder, q_buf, k_buf, v_buf, out_buf, n_heads, n_kv_heads, head_dim, layer_idx, max_seq, 4, kv_slot_stride, sl_arr, attn_scale);
+            ctx.endCommandPass(pass);
+        }
+        const m = try verify(out_ptr[0 .. 4 * n_heads * head_dim], cpu_out[0 .. 4 * n_heads * head_dim]);
+        std.debug.print("[gqa_f16kv_batch B=4 seq=524 d=128] gpu={d:.4}ms cos={d:.8} max_abs={e:.3}\n", .{ ctx.last_cb_timings.gpu_exec_ms, m.cos, m.max_abs });
+    }
+
+    // 4. Batched gqa_attention_f16kv_batch (B=4, heterogeneous seq_lens: 1, 2, 137, 523)
+    {
+        const sl_arr = [8]u32{ 1, 2, 137, 523, 0, 0, 0, 0 };
+        computeCpuGqa(q_all, kv_k, kv_v, cpu_out, scores, 4, n_heads, n_kv_heads, head_dim, layer_idx, max_seq, kv_slot_stride, sl_arr, attn_scale);
+
+        const pass = try ctx.beginCommandPass();
+        ctx.encodeGqaAttentionBatch(pass.encoder, q_buf, k_buf, v_buf, out_buf, n_heads, n_kv_heads, head_dim, layer_idx, max_seq, 4, kv_slot_stride, sl_arr, attn_scale);
+        ctx.endCommandPass(pass);
+        _ = try verify(out_ptr[0 .. 4 * n_heads * head_dim], cpu_out[0 .. 4 * n_heads * head_dim]);
+    }
+
+    // 5. Fallback path check (head_dim = 64 != 128) for both single and batched GQA
+    {
+        const hd64: usize = 64;
+        const sl64: usize = 64;
+        const stride64: usize = n_layers * n_kv_heads * max_seq * hd64;
+        const scale64: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd64)));
+        const sl_arr = [8]u32{ sl64, sl64 - 1, sl64 - 7, sl64, 0, 0, 0, 0 };
+
+        computeCpuGqa(q_all, kv_k, kv_v, cpu_out, scores, 1, n_heads, n_kv_heads, hd64, layer_idx, max_seq, stride64, sl_arr, scale64);
+        {
+            const pass = try ctx.beginCommandPass();
+            ctx.encodeGqaAttention(pass.encoder, q_buf, k_buf, v_buf, out_buf, n_heads, n_kv_heads, hd64, layer_idx, max_seq, sl64, scale64);
+            ctx.endCommandPass(pass);
+        }
+        _ = try verify(out_ptr[0 .. n_heads * hd64], cpu_out[0 .. n_heads * hd64]);
+
+        computeCpuGqa(q_all, kv_k, kv_v, cpu_out, scores, 4, n_heads, n_kv_heads, hd64, layer_idx, max_seq, stride64, sl_arr, scale64);
+        {
+            const pass = try ctx.beginCommandPass();
+            ctx.encodeGqaAttentionBatch(pass.encoder, q_buf, k_buf, v_buf, out_buf, n_heads, n_kv_heads, hd64, layer_idx, max_seq, 4, stride64, sl_arr, scale64);
+            ctx.endCommandPass(pass);
+        }
+        _ = try verify(out_ptr[0 .. 4 * n_heads * hd64], cpu_out[0 .. 4 * n_heads * hd64]);
     }
 }
