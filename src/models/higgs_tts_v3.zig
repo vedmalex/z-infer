@@ -5,6 +5,8 @@ const dac_decoder = @import("../core/dac_decoder.zig");
 const kernels = @import("../core/kernels.zig");
 const conformer = @import("../core/conformer.zig");
 const metal = @import("../core/metal.zig");
+pub const higgs_tts_ablation = @import("higgs_tts_ablation.zig");
+pub const higgs_tts_mlp_reuse = @import("higgs_tts_mlp_reuse.zig");
 
 pub const NUM_CODEBOOKS: usize = 8;
 pub const AUDIO_VOCAB_SIZE: usize = 1026;
@@ -123,6 +125,10 @@ pub const SynthesizeOptions = struct {
     ref_codes: ?[]const [NUM_CODEBOOKS]u32 = null,
     voice_cache_path: ?[]const u8 = null,
     use_gpu: bool = false,
+    stage_timings: ?*metal.profile.StageTimings = null,
+    ablation: higgs_tts_ablation.AblationConfig = .{},
+    mlp_reuse: higgs_tts_mlp_reuse.MlpReuseConfig = .{},
+    fresh_only: bool = false,
 };
 
 /// Pure-Zig loader for NumPy `.npy` (v1/v2) 2D `[T, 8]` int32/uint32/int64 reference voice codes.
@@ -191,6 +197,48 @@ pub const SynthesizeResult = struct {
         self.pcm = &.{};
         self.n_frames = 0;
     }
+};
+
+/// Optional zero-overhead observer for real forward pass telemetry and teacher-forcing
+/// code injection (`higgs_tts_analyze.zig`, Wave 11 W11-C).
+/// When `observer == null`, hot paths incur zero extra copies or GPU synchronizations.
+pub const ForwardObserver = struct {
+    ctx: *anyopaque,
+    on_prompt_ready: ?*const fn (ctx: *anyopaque, prefix_len: usize, total_prompt_len: usize) void = null,
+    on_layer_attn: ?*const fn (ctx: *anyopaque, layer_idx: usize, h_in: []const f32, delta_attn: []const f32) void = null,
+    on_layer_mlp: ?*const fn (
+        ctx: *anyopaque,
+        layer_idx: usize,
+        h_mid: []const f32,
+        x_post_ln: []const f32,
+        ffn_act: []const f32,
+        delta_mlp: []const f32,
+    ) void = null,
+    on_layer_out: ?*const fn (ctx: *anyopaque, layer_idx: usize, h_out: []const f32) void = null,
+    on_step_logits: ?*const fn (
+        ctx: *anyopaque,
+        step: usize,
+        logits: []const f32,
+        eos_seen: bool,
+        tail_steps_left: usize,
+    ) void = null,
+    /// Optional code injection for teacher forcing.
+    /// Called at each decode step after `on_step_logits`.
+    /// Returns the `[8]u32` delayed codes to feed into `accumulateAudioFeedback` (and record),
+    /// or `null` to stop decoding immediately.
+    inject_codes: ?*const fn (
+        ctx: *anyopaque,
+        step: usize,
+        sampled: [NUM_CODEBOOKS]u32,
+    ) ?[NUM_CODEBOOKS]u32 = null,
+    on_step_codes: ?*const fn (
+        ctx: *anyopaque,
+        step: usize,
+        codes: [NUM_CODEBOOKS]u32,
+        eos_seen: bool,
+    ) void = null,
+    /// Skip DAC audio decoding (returns empty PCM) when only telemetry/codes are needed.
+    skip_dac: bool = false,
 };
 
 /// Zero-copy MLX affine 4-bit / 8-bit quantized linear layer.
@@ -1704,7 +1752,7 @@ pub const MlxAffineLinear = struct {
     }
 };
 
-const TransformerLayer = struct {
+pub const TransformerLayer = struct {
     input_layernorm: []f32, // [2560]
     q_proj: MlxAffineLinear, // [4096, 2560]
     k_proj: MlxAffineLinear, // [1024, 2560]
@@ -1713,9 +1761,10 @@ const TransformerLayer = struct {
     q_norm: []f32, // [128]
     k_norm: []f32, // [128]
     post_attention_layernorm: []f32, // [2560]
-    gate_proj: MlxAffineLinear, // [9728, 2560]
-    up_proj: MlxAffineLinear, // [9728, 2560]
-    down_proj: MlxAffineLinear, // [2560, 9728]
+    gate_proj: MlxAffineLinear, // [d_ff_l, 2560]
+    up_proj: MlxAffineLinear, // [d_ff_l, 2560]
+    down_proj: MlxAffineLinear, // [2560, d_ff_l]
+    intermediate_size: usize,
 
     fn loadTensorF32(
         sf: *const safetensors.SafetensorsFile,
@@ -1768,14 +1817,22 @@ const TransformerLayer = struct {
         const o_proj_name = try std.fmt.bufPrint(&name_buf, "backbone.layers.{d}.self_attn.o_proj", .{layer_idx});
         const o_proj = try MlxAffineLinear.initFromSafetensors(sf, o_proj_name, cfg.hidden_size, q_dim, cfg.group_size);
 
+        const gate_w_name = try std.fmt.bufPrint(&name_buf, "backbone.layers.{d}.mlp.gate_proj.weight", .{layer_idx});
+        const gate_w_info = try sf.requireTensor(gate_w_name);
+        if (gate_w_info.n_dims != 2) return error.UnexpectedTensorShape;
+        const d_ff_l = gate_w_info.dims[0];
+        if (d_ff_l == 0 or d_ff_l > cfg.intermediate_size or (d_ff_l % cfg.group_size) != 0) {
+            return error.UnexpectedTensorShape;
+        }
+
         const gate_proj_name = try std.fmt.bufPrint(&name_buf, "backbone.layers.{d}.mlp.gate_proj", .{layer_idx});
-        const gate_proj = try MlxAffineLinear.initFromSafetensors(sf, gate_proj_name, cfg.intermediate_size, cfg.hidden_size, cfg.group_size);
+        const gate_proj = try MlxAffineLinear.initFromSafetensors(sf, gate_proj_name, d_ff_l, cfg.hidden_size, cfg.group_size);
 
         const up_proj_name = try std.fmt.bufPrint(&name_buf, "backbone.layers.{d}.mlp.up_proj", .{layer_idx});
-        const up_proj = try MlxAffineLinear.initFromSafetensors(sf, up_proj_name, cfg.intermediate_size, cfg.hidden_size, cfg.group_size);
+        const up_proj = try MlxAffineLinear.initFromSafetensors(sf, up_proj_name, d_ff_l, cfg.hidden_size, cfg.group_size);
 
         const down_proj_name = try std.fmt.bufPrint(&name_buf, "backbone.layers.{d}.mlp.down_proj", .{layer_idx});
-        const down_proj = try MlxAffineLinear.initFromSafetensors(sf, down_proj_name, cfg.hidden_size, cfg.intermediate_size, cfg.group_size);
+        const down_proj = try MlxAffineLinear.initFromSafetensors(sf, down_proj_name, cfg.hidden_size, d_ff_l, cfg.group_size);
 
         return .{
             .input_layernorm = input_layernorm,
@@ -1789,6 +1846,7 @@ const TransformerLayer = struct {
             .gate_proj = gate_proj,
             .up_proj = up_proj,
             .down_proj = down_proj,
+            .intermediate_size = d_ff_l,
         };
     }
 
@@ -1801,7 +1859,7 @@ const TransformerLayer = struct {
 };
 
 /// KV cache laid out as `[n_layers][n_kv_heads][max_seq][head_dim]` in `f16` for -50% RAM/bandwidth.
-const KvCache = struct {
+pub const KvCache = struct {
     k: []f16,
     v: []f16,
     n_layers: usize,
@@ -1810,7 +1868,7 @@ const KvCache = struct {
     head_dim: usize,
     owned: bool = true,
 
-    fn init(allocator: std.mem.Allocator, cfg: HiggsV3Config, max_seq: usize) !KvCache {
+    pub fn init(allocator: std.mem.Allocator, cfg: HiggsV3Config, max_seq: usize) !KvCache {
         const total = cfg.n_layers * cfg.n_kv_heads * max_seq * cfg.head_dim;
         const k = try allocator.alloc(f16, total);
         errdefer allocator.free(k);
@@ -1839,7 +1897,7 @@ const KvCache = struct {
         };
     }
 
-    fn deinit(self: *KvCache, allocator: std.mem.Allocator) void {
+    pub fn deinit(self: *KvCache, allocator: std.mem.Allocator) void {
         if (self.owned) {
             allocator.free(self.k);
             allocator.free(self.v);
@@ -1851,12 +1909,12 @@ const KvCache = struct {
         return ((layer * self.n_kv_heads + kv_head) * self.max_seq) * self.head_dim;
     }
 
-    inline fn kAt(self: *KvCache, layer: usize, kv_head: usize, pos: usize) []f16 {
+    pub inline fn kAt(self: *KvCache, layer: usize, kv_head: usize, pos: usize) []f16 {
         const off = self.headBase(layer, kv_head) + pos * self.head_dim;
         return self.k[off .. off + self.head_dim];
     }
 
-    inline fn vAt(self: *KvCache, layer: usize, kv_head: usize, pos: usize) []f16 {
+    pub inline fn vAt(self: *KvCache, layer: usize, kv_head: usize, pos: usize) []f16 {
         const off = self.headBase(layer, kv_head) + pos * self.head_dim;
         return self.v[off .. off + self.head_dim];
     }
@@ -1872,8 +1930,8 @@ const KvCache = struct {
 ///   - `v_data`: `n_layers * n_kv_heads * prefix_len * head_dim` `f16` values
 pub const VoicePrefixCache = struct {
     pub const MAGIC: [8]u8 = "ZINFVC01".*;
-    pub const VERSION: u32 = 1;
-    pub const HEADER_SIZE: usize = 32;
+    pub const VERSION: u32 = 2;
+    pub const HEADER_SIZE: usize = 40;
 
     pub const Header = struct {
         bits: u32,
@@ -1881,13 +1939,45 @@ pub const VoicePrefixCache = struct {
         n_kv_heads: u32,
         head_dim: u32,
         prefix_len: u32,
+        geom_hash: u64,
     };
+
+    /// Compute deterministic FNV-1a 64-bit signature of model config + ordered per-layer FFN geometry.
+    pub fn computeGeomHash(cfg: HiggsV3Config, layer_inter_sizes: []const usize) u64 {
+        var h: u64 = 14695981039346656037;
+        const fields = [_]u64{
+            cfg.n_layers,
+            cfg.hidden_size,
+            cfg.n_heads,
+            cfg.n_kv_heads,
+            cfg.head_dim,
+            cfg.group_size,
+            layer_inter_sizes.len,
+        };
+        for (fields) |v| {
+            const bytes: [8]u8 = @bitCast(v);
+            for (bytes) |b| {
+                h ^= b;
+                h *%= 1099511628211;
+            }
+        }
+        for (layer_inter_sizes) |d_ff| {
+            const v: u64 = @intCast(d_ff);
+            const bytes: [8]u8 = @bitCast(v);
+            for (bytes) |b| {
+                h ^= b;
+                h *%= 1099511628211;
+            }
+        }
+        return h;
+    }
 
     pub fn readHeader(
         io: std.Io,
         path: []const u8,
         expected_bits: u32,
         cfg: HiggsV3Config,
+        expected_geom_hash: u64,
     ) !Header {
         const file = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only });
         defer file.close(io);
@@ -1909,12 +1999,14 @@ pub const VoicePrefixCache = struct {
         const n_kv_heads = std.mem.readInt(u32, hdr_buf[20..24], .little);
         const head_dim = std.mem.readInt(u32, hdr_buf[24..28], .little);
         const prefix_len = std.mem.readInt(u32, hdr_buf[28..32], .little);
+        const geom_hash = std.mem.readInt(u64, hdr_buf[32..40], .little);
 
         if (bits != expected_bits or
             n_layers != cfg.n_layers or
             n_kv_heads != cfg.n_kv_heads or
             head_dim != cfg.head_dim or
-            prefix_len == 0)
+            prefix_len == 0 or
+            geom_hash != expected_geom_hash)
         {
             return error.InvalidVoiceCache;
         }
@@ -1929,6 +2021,7 @@ pub const VoicePrefixCache = struct {
             .n_kv_heads = n_kv_heads,
             .head_dim = head_dim,
             .prefix_len = prefix_len,
+            .geom_hash = geom_hash,
         };
     }
 
@@ -1970,6 +2063,7 @@ pub const VoicePrefixCache = struct {
         io: std.Io,
         path: []const u8,
         bits: u32,
+        geom_hash: u64,
         kv: *const KvCache,
         prefix_len: usize,
     ) !void {
@@ -1985,6 +2079,7 @@ pub const VoicePrefixCache = struct {
         std.mem.writeInt(u32, hdr_buf[20..24], @intCast(kv.n_kv_heads), .little);
         std.mem.writeInt(u32, hdr_buf[24..28], @intCast(kv.head_dim), .little);
         std.mem.writeInt(u32, hdr_buf[28..32], @intCast(prefix_len), .little);
+        std.mem.writeInt(u64, hdr_buf[32..40], geom_hash, .little);
 
         var offset: u64 = 0;
         try file.writePositionalAll(io, &hdr_buf, offset);
@@ -2011,7 +2106,7 @@ pub const VoicePrefixCache = struct {
     }
 };
 
-const ScratchBuffers = struct {
+pub const ScratchBuffers = struct {
     hidden: []f32,
     norm_buf: []f32,
     q_buf: []f32,
@@ -2024,7 +2119,16 @@ const ScratchBuffers = struct {
     scores: []f32,
     logits: []f32,
 
-    fn init(allocator: std.mem.Allocator, cfg: HiggsV3Config, max_seq: usize) !ScratchBuffers {
+    pub fn init(allocator: std.mem.Allocator, cfg: HiggsV3Config, max_seq: usize) !ScratchBuffers {
+        return initWithMaxIntermediate(allocator, cfg, cfg.intermediate_size, max_seq);
+    }
+
+    pub fn initWithMaxIntermediate(
+        allocator: std.mem.Allocator,
+        cfg: HiggsV3Config,
+        max_intermediate_size: usize,
+        max_seq: usize,
+    ) !ScratchBuffers {
         const q_dim = cfg.n_heads * cfg.head_dim;
         const kv_dim = cfg.n_kv_heads * cfg.head_dim;
 
@@ -2042,9 +2146,9 @@ const ScratchBuffers = struct {
         errdefer allocator.free(attn_out);
         const proj_out = try allocator.alloc(f32, cfg.hidden_size);
         errdefer allocator.free(proj_out);
-        const gate_buf = try allocator.alloc(f32, cfg.intermediate_size);
+        const gate_buf = try allocator.alloc(f32, max_intermediate_size);
         errdefer allocator.free(gate_buf);
-        const up_buf = try allocator.alloc(f32, cfg.intermediate_size);
+        const up_buf = try allocator.alloc(f32, max_intermediate_size);
         errdefer allocator.free(up_buf);
         const scores = try allocator.alloc(f32, max_seq);
         errdefer allocator.free(scores);
@@ -2066,7 +2170,7 @@ const ScratchBuffers = struct {
         };
     }
 
-    fn deinit(self: *ScratchBuffers, allocator: std.mem.Allocator) void {
+    pub fn deinit(self: *ScratchBuffers, allocator: std.mem.Allocator) void {
         allocator.free(self.hidden);
         allocator.free(self.norm_buf);
         allocator.free(self.q_buf);
@@ -2094,10 +2198,10 @@ const PrefillBatchScratch = struct {
     up_batch: []f32, // [PREFILL_CHUNK * intermediate_size]
     x_quant: []QuantizedGroup64, // [PREFILL_CHUNK * max_groups]
 
-    fn init(allocator: std.mem.Allocator, cfg: HiggsV3Config) !PrefillBatchScratch {
+    fn init(allocator: std.mem.Allocator, cfg: HiggsV3Config, max_intermediate_size: usize) !PrefillBatchScratch {
         const q_dim = cfg.n_heads * cfg.head_dim;
         const kv_dim = cfg.n_kv_heads * cfg.head_dim;
-        const max_cols = @max(@max(cfg.hidden_size, q_dim), cfg.intermediate_size);
+        const max_cols = @max(@max(cfg.hidden_size, q_dim), max_intermediate_size);
         const max_groups = max_cols / 64;
 
         const hidden_batch = try allocator.alloc(f32, PREFILL_CHUNK * cfg.hidden_size);
@@ -2114,9 +2218,9 @@ const PrefillBatchScratch = struct {
         errdefer allocator.free(attn_batch);
         const proj_batch = try allocator.alloc(f32, PREFILL_CHUNK * cfg.hidden_size);
         errdefer allocator.free(proj_batch);
-        const gate_batch = try allocator.alloc(f32, PREFILL_CHUNK * cfg.intermediate_size);
+        const gate_batch = try allocator.alloc(f32, PREFILL_CHUNK * max_intermediate_size);
         errdefer allocator.free(gate_batch);
-        const up_batch = try allocator.alloc(f32, PREFILL_CHUNK * cfg.intermediate_size);
+        const up_batch = try allocator.alloc(f32, PREFILL_CHUNK * max_intermediate_size);
         errdefer allocator.free(up_batch);
         const x_quant = try allocator.alloc(QuantizedGroup64, PREFILL_CHUNK * max_groups);
         errdefer allocator.free(x_quant);
@@ -2151,7 +2255,9 @@ const PrefillBatchScratch = struct {
 };
 
 const MetalRuntime = struct {
-    ctx: metal.MetalContext,
+    ctx: *metal.MetalContext,
+    owns_ctx: bool = false,
+    ctx_allocator: ?std.mem.Allocator = null,
     weights_buf: *anyopaque,
     base_addr: usize,
     mm_embed_off: usize,
@@ -2172,6 +2278,7 @@ const MetalRuntime = struct {
     cos_buf: *anyopaque,
     sin_buf: *anyopaque,
     norms_buf: *anyopaque,
+    mlp_cache_buf: ?*anyopaque = null,
 
     hidden_slice: []f32,
     logits_slice: []f32,
@@ -2202,9 +2309,25 @@ const MetalRuntime = struct {
         rope: *const conformer.RopeTable,
         max_seq: usize,
     ) !MetalRuntime {
-        const cfg = model.config;
-        var ctx = try metal.MetalContext.init(allocator);
+        const ctx = try allocator.create(metal.MetalContext);
+        errdefer allocator.destroy(ctx);
+        ctx.* = try metal.MetalContext.init(allocator);
         errdefer ctx.deinit();
+
+        var rt = try initWithCtx(ctx, model, rope, max_seq, false);
+        rt.owns_ctx = true;
+        rt.ctx_allocator = allocator;
+        return rt;
+    }
+
+    fn initWithCtx(
+        ctx: *metal.MetalContext,
+        model: *const HiggsTtsV3,
+        rope: *const conformer.RopeTable,
+        max_seq: usize,
+        enable_mlp_reuse: bool,
+    ) !MetalRuntime {
+        const cfg = model.config;
 
         const mapped = model.sf.mapped orelse return error.BufferCreationFailed;
         const page_size = std.heap.pageSize();
@@ -2235,9 +2358,9 @@ const MetalRuntime = struct {
         errdefer ctx.releaseBuffer(attn_buf);
         const proj_buf = try ctx.createSharedBuffer(cfg.hidden_size * @sizeOf(f32));
         errdefer ctx.releaseBuffer(proj_buf);
-        const gate_buf = try ctx.createSharedBuffer(cfg.intermediate_size * @sizeOf(f32));
+        const gate_buf = try ctx.createSharedBuffer(model.max_intermediate_size * @sizeOf(f32));
         errdefer ctx.releaseBuffer(gate_buf);
-        const up_buf = try ctx.createSharedBuffer(cfg.intermediate_size * @sizeOf(f32));
+        const up_buf = try ctx.createSharedBuffer(model.max_intermediate_size * @sizeOf(f32));
         errdefer ctx.releaseBuffer(up_buf);
         const logits_buf = try ctx.createSharedBuffer(logits_len * @sizeOf(f32));
         errdefer ctx.releaseBuffer(logits_buf);
@@ -2256,7 +2379,7 @@ const MetalRuntime = struct {
         const norms_buf = try ctx.createSharedBuffer(total_norm_elems * @sizeOf(f32));
         errdefer ctx.releaseBuffer(norms_buf);
 
-        const norms_slice = try sliceF32(&ctx, norms_buf, total_norm_elems);
+        const norms_slice = try sliceF32(ctx, norms_buf, total_norm_elems);
         for (model.layers, 0..) |*layer, l| {
             var off = l * layer_norm_elems;
             @memcpy(norms_slice[off .. off + cfg.hidden_size], layer.input_layernorm);
@@ -2270,8 +2393,16 @@ const MetalRuntime = struct {
         const final_norm_start = cfg.n_layers * layer_norm_elems;
         @memcpy(norms_slice[final_norm_start .. final_norm_start + cfg.hidden_size], model.final_norm);
 
+        const mlp_cache_buf: ?*anyopaque = if (enable_mlp_reuse)
+            try ctx.createSharedBuffer(cfg.n_layers * cfg.hidden_size * @sizeOf(f32))
+        else
+            null;
+        errdefer if (mlp_cache_buf) |b| ctx.releaseBuffer(b);
+
         return .{
             .ctx = ctx,
+            .owns_ctx = false,
+            .ctx_allocator = null,
             .weights_buf = weights_buf,
             .base_addr = base_addr,
             .mm_embed_off = mm_embed_off,
@@ -2291,10 +2422,11 @@ const MetalRuntime = struct {
             .cos_buf = cos_buf,
             .sin_buf = sin_buf,
             .norms_buf = norms_buf,
-            .hidden_slice = try sliceF32(&ctx, hidden_buf, cfg.hidden_size),
-            .logits_slice = try sliceF32(&ctx, logits_buf, logits_len),
-            .kv_k_slice = try sliceF16(&ctx, kv_k_buf, kv_total),
-            .kv_v_slice = try sliceF16(&ctx, kv_v_buf, kv_total),
+            .mlp_cache_buf = mlp_cache_buf,
+            .hidden_slice = try sliceF32(ctx, hidden_buf, cfg.hidden_size),
+            .logits_slice = try sliceF32(ctx, logits_buf, logits_len),
+            .kv_k_slice = try sliceF16(ctx, kv_k_buf, kv_total),
+            .kv_v_slice = try sliceF16(ctx, kv_v_buf, kv_total),
             .layer_norm_stride_bytes = layer_norm_elems * @sizeOf(f32),
             .q_norm_rel_bytes = cfg.hidden_size * @sizeOf(f32),
             .k_norm_rel_bytes = (cfg.hidden_size + cfg.head_dim) * @sizeOf(f32),
@@ -2304,6 +2436,7 @@ const MetalRuntime = struct {
     }
 
     fn deinit(self: *MetalRuntime) void {
+        if (self.mlp_cache_buf) |b| self.ctx.releaseBuffer(b);
         self.ctx.releaseBuffer(self.norms_buf);
         self.ctx.releaseBuffer(self.sin_buf);
         self.ctx.releaseBuffer(self.cos_buf);
@@ -2320,7 +2453,10 @@ const MetalRuntime = struct {
         self.ctx.releaseBuffer(self.norm_buf);
         self.ctx.releaseBuffer(self.hidden_buf);
         self.ctx.releaseBuffer(self.weights_buf);
-        self.ctx.deinit();
+        if (self.owns_ctx) {
+            self.ctx.deinit();
+            self.ctx_allocator.?.destroy(self.ctx);
+        }
         self.* = undefined;
     }
 
@@ -2334,7 +2470,9 @@ const MetalRuntime = struct {
 };
 
 const MetalBatchRuntime = struct {
-    ctx: metal.MetalContext,
+    ctx: *metal.MetalContext,
+    owns_ctx: bool = false,
+    ctx_allocator: ?std.mem.Allocator = null,
     weights_buf: *anyopaque,
     base_addr: usize,
     mm_embed_off: usize,
@@ -2359,6 +2497,7 @@ const MetalBatchRuntime = struct {
     cos_buf: *anyopaque,
     sin_buf: *anyopaque,
     norms_buf: *anyopaque,
+    mlp_cache_buf: ?*anyopaque = null,
 
     hidden_slice: []f32,
     logits_slice: []f32,
@@ -2378,10 +2517,27 @@ const MetalBatchRuntime = struct {
         max_seq: usize,
         batch_size: usize,
     ) !MetalBatchRuntime {
+        const ctx = try allocator.create(metal.MetalContext);
+        errdefer allocator.destroy(ctx);
+        ctx.* = try metal.MetalContext.init(allocator);
+        errdefer ctx.deinit();
+
+        var rt = try initWithCtx(ctx, model, rope, max_seq, batch_size, false);
+        rt.owns_ctx = true;
+        rt.ctx_allocator = allocator;
+        return rt;
+    }
+
+    fn initWithCtx(
+        ctx: *metal.MetalContext,
+        model: *const HiggsTtsV3,
+        rope: *const conformer.RopeTable,
+        max_seq: usize,
+        batch_size: usize,
+        enable_mlp_reuse: bool,
+    ) !MetalBatchRuntime {
         std.debug.assert(batch_size >= 1 and batch_size <= MAX_BATCH);
         const cfg = model.config;
-        var ctx = try metal.MetalContext.init(allocator);
-        errdefer ctx.deinit();
 
         const mapped = model.sf.mapped orelse return error.BufferCreationFailed;
         const page_size = std.heap.pageSize();
@@ -2412,9 +2568,9 @@ const MetalBatchRuntime = struct {
         errdefer ctx.releaseBuffer(attn_buf);
         const proj_buf = try ctx.createSharedBuffer(batch_size * cfg.hidden_size * @sizeOf(f32));
         errdefer ctx.releaseBuffer(proj_buf);
-        const gate_buf = try ctx.createSharedBuffer(batch_size * cfg.intermediate_size * @sizeOf(f32));
+        const gate_buf = try ctx.createSharedBuffer(batch_size * model.max_intermediate_size * @sizeOf(f32));
         errdefer ctx.releaseBuffer(gate_buf);
-        const up_buf = try ctx.createSharedBuffer(batch_size * cfg.intermediate_size * @sizeOf(f32));
+        const up_buf = try ctx.createSharedBuffer(batch_size * model.max_intermediate_size * @sizeOf(f32));
         errdefer ctx.releaseBuffer(up_buf);
         const logits_buf = try ctx.createSharedBuffer(batch_size * logits_len * @sizeOf(f32));
         errdefer ctx.releaseBuffer(logits_buf);
@@ -2432,7 +2588,7 @@ const MetalBatchRuntime = struct {
         const norms_buf = try ctx.createSharedBuffer(total_norm_elems * @sizeOf(f32));
         errdefer ctx.releaseBuffer(norms_buf);
 
-        const norms_slice = try MetalRuntime.sliceF32(&ctx, norms_buf, total_norm_elems);
+        const norms_slice = try MetalRuntime.sliceF32(ctx, norms_buf, total_norm_elems);
         for (model.layers, 0..) |*layer, l| {
             var off = l * layer_norm_elems;
             @memcpy(norms_slice[off .. off + cfg.hidden_size], layer.input_layernorm);
@@ -2446,8 +2602,16 @@ const MetalBatchRuntime = struct {
         const final_norm_start = cfg.n_layers * layer_norm_elems;
         @memcpy(norms_slice[final_norm_start .. final_norm_start + cfg.hidden_size], model.final_norm);
 
+        const mlp_cache_buf: ?*anyopaque = if (enable_mlp_reuse)
+            try ctx.createSharedBuffer(cfg.n_layers * batch_size * cfg.hidden_size * @sizeOf(f32))
+        else
+            null;
+        errdefer if (mlp_cache_buf) |b| ctx.releaseBuffer(b);
+
         return .{
             .ctx = ctx,
+            .owns_ctx = false,
+            .ctx_allocator = null,
             .weights_buf = weights_buf,
             .base_addr = base_addr,
             .mm_embed_off = mm_embed_off,
@@ -2471,10 +2635,11 @@ const MetalBatchRuntime = struct {
             .cos_buf = cos_buf,
             .sin_buf = sin_buf,
             .norms_buf = norms_buf,
-            .hidden_slice = try MetalRuntime.sliceF32(&ctx, hidden_buf, batch_size * cfg.hidden_size),
-            .logits_slice = try MetalRuntime.sliceF32(&ctx, logits_buf, batch_size * logits_len),
-            .kv_k_slice = try MetalRuntime.sliceF16(&ctx, kv_k_buf, batch_size * kv_slot_stride),
-            .kv_v_slice = try MetalRuntime.sliceF16(&ctx, kv_v_buf, batch_size * kv_slot_stride),
+            .mlp_cache_buf = mlp_cache_buf,
+            .hidden_slice = try MetalRuntime.sliceF32(ctx, hidden_buf, batch_size * cfg.hidden_size),
+            .logits_slice = try MetalRuntime.sliceF32(ctx, logits_buf, batch_size * logits_len),
+            .kv_k_slice = try MetalRuntime.sliceF16(ctx, kv_k_buf, batch_size * kv_slot_stride),
+            .kv_v_slice = try MetalRuntime.sliceF16(ctx, kv_v_buf, batch_size * kv_slot_stride),
             .layer_norm_stride_bytes = layer_norm_elems * @sizeOf(f32),
             .q_norm_rel_bytes = cfg.hidden_size * @sizeOf(f32),
             .k_norm_rel_bytes = (cfg.hidden_size + cfg.head_dim) * @sizeOf(f32),
@@ -2484,6 +2649,7 @@ const MetalBatchRuntime = struct {
     }
 
     fn deinit(self: *MetalBatchRuntime) void {
+        if (self.mlp_cache_buf) |b| self.ctx.releaseBuffer(b);
         self.ctx.releaseBuffer(self.norms_buf);
         self.ctx.releaseBuffer(self.sin_buf);
         self.ctx.releaseBuffer(self.cos_buf);
@@ -2500,7 +2666,10 @@ const MetalBatchRuntime = struct {
         self.ctx.releaseBuffer(self.norm_buf);
         self.ctx.releaseBuffer(self.hidden_buf);
         self.ctx.releaseBuffer(self.weights_buf);
-        self.ctx.deinit();
+        if (self.owns_ctx) {
+            self.ctx.deinit();
+            self.ctx_allocator.?.destroy(self.ctx);
+        }
         self.* = undefined;
     }
 
@@ -2540,8 +2709,43 @@ pub const HiggsTtsV3 = struct {
 
     embed_tokens: MlxAffineLinear,
     layers: []TransformerLayer,
+    max_intermediate_size: usize,
     final_norm: []f32, // [2560]
     multimodal_embed_bf16: [*]align(1) const u16, // [8208, 2560]
+    cached_metal_ctx: ?*metal.MetalContext = null,
+    metal_ctx_state: std.atomic.Value(u8) = std.atomic.Value(u8).init(0), // 0=uninit, 1=initing, 2=ready
+
+    fn getOrInitMetalCtx(self: *HiggsTtsV3) !*metal.MetalContext {
+        if (self.metal_ctx_state.load(.acquire) == 2) {
+            return self.cached_metal_ctx.?;
+        }
+        while (true) {
+            if (self.metal_ctx_state.cmpxchgStrong(0, 1, .acq_rel, .acquire)) |prev| {
+                if (prev == 2) return self.cached_metal_ctx.?;
+                std.atomic.spinLoopHint();
+            } else {
+                const c = self.allocator.create(metal.MetalContext) catch |err| {
+                    self.metal_ctx_state.store(0, .release);
+                    return err;
+                };
+                c.* = metal.MetalContext.init(self.allocator) catch |err| {
+                    self.allocator.destroy(c);
+                    self.metal_ctx_state.store(0, .release);
+                    return err;
+                };
+                self.cached_metal_ctx = c;
+                self.metal_ctx_state.store(2, .release);
+                return c;
+            }
+        }
+    }
+
+    pub fn computeGeomHash(self: *const HiggsTtsV3) u64 {
+        var inter_sizes: [64]usize = undefined;
+        const n = @min(self.layers.len, inter_sizes.len);
+        for (0..n) |i| inter_sizes[i] = self.layers[i].intermediate_size;
+        return VoicePrefixCache.computeGeomHash(self.config, inter_sizes[0..n]);
+    }
 
     pub fn initFromDir(
         allocator: std.mem.Allocator,
@@ -2581,8 +2785,10 @@ pub const HiggsTtsV3 = struct {
             allocator.free(layers);
         }
 
+        var max_inter: usize = 0;
         for (0..cfg.n_layers) |i| {
             layers[i] = try TransformerLayer.init(allocator, &sf, i, cfg);
+            if (layers[i].intermediate_size > max_inter) max_inter = layers[i].intermediate_size;
             loaded_layers += 1;
         }
 
@@ -2617,12 +2823,20 @@ pub const HiggsTtsV3 = struct {
             .pool = pool,
             .embed_tokens = embed_tokens,
             .layers = layers,
+            .max_intermediate_size = max_inter,
             .final_norm = final_norm,
             .multimodal_embed_bf16 = multimodal_embed_bf16,
+            .cached_metal_ctx = null,
         };
     }
 
     pub fn deinit(self: *HiggsTtsV3) void {
+        if (self.cached_metal_ctx) |c| {
+            c.deinit();
+            self.allocator.destroy(c);
+            self.cached_metal_ctx = null;
+        }
+        self.metal_ctx_state.store(0, .release);
         self.pool.deinit();
         self.allocator.destroy(self.pool);
         self.allocator.free(self.final_norm);
@@ -2641,6 +2855,45 @@ pub const HiggsTtsV3 = struct {
         kv: *KvCache,
         s: *ScratchBuffers,
     ) void {
+        self.forwardStepObservedWithAblation(pos, rope, kv, s, null, .{});
+    }
+
+    pub fn forwardStepObserved(
+        self: *HiggsTtsV3,
+        pos: usize,
+        rope: *const conformer.RopeTable,
+        kv: *KvCache,
+        s: *ScratchBuffers,
+        observer: ?*ForwardObserver,
+    ) void {
+        self.forwardStepObservedWithAblation(pos, rope, kv, s, observer, .{});
+    }
+
+    pub fn forwardStepObservedWithAblation(
+        self: *HiggsTtsV3,
+        pos: usize,
+        rope: *const conformer.RopeTable,
+        kv: *KvCache,
+        s: *ScratchBuffers,
+        observer: ?*ForwardObserver,
+        ablation: higgs_tts_ablation.AblationConfig,
+    ) void {
+        self.forwardStepObservedWithMlpReuse(pos, rope, kv, s, observer, ablation, null, null, 0, false);
+    }
+
+    pub fn forwardStepObservedWithMlpReuse(
+        self: *HiggsTtsV3,
+        pos: usize,
+        rope: *const conformer.RopeTable,
+        kv: *KvCache,
+        s: *ScratchBuffers,
+        observer: ?*ForwardObserver,
+        ablation: higgs_tts_ablation.AblationConfig,
+        mlp_reuse_state: ?*higgs_tts_mlp_reuse.MlpReuseState,
+        mlp_cache: ?[][]f32,
+        step: u32,
+        eos_seen: bool,
+    ) void {
         const cfg = self.config;
         const head_dim = cfg.head_dim;
         const n_heads = cfg.n_heads;
@@ -2650,8 +2903,15 @@ pub const HiggsTtsV3 = struct {
         const cos_row = rope.cosRow(pos);
         const sin_row = rope.sinRow(pos);
         const seq_len = pos + 1;
+        const ab_active = ablation.isActive();
 
         for (self.layers, 0..) |*layer, layer_idx| {
+            if (ab_active and ablation.shouldSkipLayer(layer_idx)) {
+                if (observer) |obs| {
+                    if (obs.on_layer_out) |cb| cb(obs.ctx, layer_idx, s.hidden);
+                }
+                continue;
+            }
             // 1. Input RMSNorm
             kernels.rmsNorm(s.hidden, s.norm_buf, layer.input_layernorm.ptr, cfg.rms_norm_eps);
 
@@ -2727,15 +2987,53 @@ pub const HiggsTtsV3 = struct {
 
             // 5. Output projection + residual
             layer.o_proj.matVecParallel(self.pool, s.attn_out, s.proj_out);
+            if (observer) |obs| {
+                if (obs.on_layer_attn) |cb| cb(obs.ctx, layer_idx, s.hidden, s.proj_out);
+            }
             addInPlace(s.hidden, s.proj_out);
 
+            if (ab_active and ablation.shouldSkipMlp(layer_idx)) {
+                if (observer) |obs| {
+                    if (obs.on_layer_out) |cb| cb(obs.ctx, layer_idx, s.hidden);
+                }
+                continue;
+            }
+
+            if (mlp_reuse_state) |mrs| {
+                if (mlp_cache) |cache| {
+                    if (mrs.shouldReuse(0, layer_idx, step, eos_seen, false)) {
+                        addInPlace(s.hidden, cache[layer_idx]);
+                        mrs.recordReuse(0, layer_idx);
+                        if (observer) |obs| {
+                            if (obs.on_layer_out) |cb| cb(obs.ctx, layer_idx, s.hidden);
+                        }
+                        continue;
+                    }
+                }
+            }
+
             // 6. Post-attention RMSNorm + SwiGLU MLP + residual
+            const d_ff = layer.intermediate_size;
+            const gate_slice = s.gate_buf[0..d_ff];
+            const up_slice = s.up_buf[0..d_ff];
             kernels.rmsNorm(s.hidden, s.norm_buf, layer.post_attention_layernorm.ptr, cfg.rms_norm_eps);
-            MlxAffineLinear.matVec2Parallel(self.pool, &layer.gate_proj, &layer.up_proj, s.norm_buf, s.gate_buf, s.up_buf);
-            kernels.siluInPlace(s.gate_buf);
-            mulInPlace(s.gate_buf, s.up_buf);
-            layer.down_proj.matVecParallel(self.pool, s.gate_buf, s.proj_out);
+            MlxAffineLinear.matVec2Parallel(self.pool, &layer.gate_proj, &layer.up_proj, s.norm_buf, gate_slice, up_slice);
+            kernels.siluInPlace(gate_slice);
+            mulInPlace(gate_slice, up_slice);
+            layer.down_proj.matVecParallel(self.pool, gate_slice, s.proj_out);
+            if (mlp_reuse_state) |mrs| {
+                if (mlp_cache) |cache| {
+                    @memcpy(cache[layer_idx], s.proj_out);
+                    mrs.recordCompute(0, layer_idx);
+                }
+            }
+            if (observer) |obs| {
+                if (obs.on_layer_mlp) |cb| cb(obs.ctx, layer_idx, s.hidden, s.norm_buf, gate_slice, s.proj_out);
+            }
             addInPlace(s.hidden, s.proj_out);
+            if (observer) |obs| {
+                if (obs.on_layer_out) |cb| cb(obs.ctx, layer_idx, s.hidden);
+            }
         }
     }
 
@@ -2748,9 +3046,281 @@ pub const HiggsTtsV3 = struct {
         pos: usize,
         gpu: *MetalRuntime,
     ) !void {
+        try self.forwardStepAndAudioHeadGpuObserved(pos, gpu, null, .{}, null, 0, false);
+    }
+
+    fn forwardStepAndAudioHeadGpuObserved(
+        self: *HiggsTtsV3,
+        pos: usize,
+        gpu: *MetalRuntime,
+        observer: ?*ForwardObserver,
+        ablation: higgs_tts_ablation.AblationConfig,
+        mlp_reuse_state: ?*higgs_tts_mlp_reuse.MlpReuseState,
+        step: u32,
+        eos_seen: bool,
+    ) !void {
         const cfg = self.config;
         const hidden_u32: u32 = @intCast(cfg.hidden_size);
-        const inter_u32: u32 = @intCast(cfg.intermediate_size);
+        const n_heads_u32: u32 = @intCast(cfg.n_heads);
+        const n_kv_heads_u32: u32 = @intCast(cfg.n_kv_heads);
+        const head_dim_u32: u32 = @intCast(cfg.head_dim);
+        const max_seq_u32: u32 = @intCast(gpu.max_seq);
+        const pos_u32: u32 = @intCast(pos);
+        const seq_len_u32: u32 = pos_u32 + 1;
+        const attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(cfg.head_dim)));
+        const mm_rows_u32: u32 = @intCast(cfg.num_codebooks * cfg.audio_vocab_size);
+        const ab_active = ablation.isActive();
+
+        if (observer == null) {
+            const pass = try gpu.ctx.beginCommandPass();
+            const enc = pass.encoder;
+
+            for (self.layers, 0..) |*layer, layer_idx| {
+                if (ab_active and ablation.shouldSkipLayer(layer_idx)) continue;
+                const norm_base = layer_idx * gpu.layer_norm_stride_bytes;
+                const qo = gpu.offsets(&layer.q_proj);
+                const ko = gpu.offsets(&layer.k_proj);
+                const vo = gpu.offsets(&layer.v_proj);
+                const oo = gpu.offsets(&layer.o_proj);
+                const go = gpu.offsets(&layer.gate_proj);
+                const uo = gpu.offsets(&layer.up_proj);
+                const do = gpu.offsets(&layer.down_proj);
+
+                // 1. Input RMSNorm
+                gpu.ctx.encodeRmsNorm(enc, gpu.hidden_buf, gpu.norms_buf, norm_base, gpu.norm_buf, hidden_u32, cfg.rms_norm_eps);
+
+                // 2. Q, K, V projections
+                try gpu.ctx.encodeMatVec(enc, layer.q_proj.bits, gpu.weights_buf, qo.w, gpu.weights_buf, qo.s, gpu.weights_buf, qo.b, gpu.norm_buf, gpu.q_buf, @intCast(layer.q_proj.rows), @intCast(layer.q_proj.cols));
+                try gpu.ctx.encodeMatVec(enc, layer.k_proj.bits, gpu.weights_buf, ko.w, gpu.weights_buf, ko.s, gpu.weights_buf, ko.b, gpu.norm_buf, gpu.k_buf, @intCast(layer.k_proj.rows), @intCast(layer.k_proj.cols));
+                try gpu.ctx.encodeMatVec(enc, layer.v_proj.bits, gpu.weights_buf, vo.w, gpu.weights_buf, vo.s, gpu.weights_buf, vo.b, gpu.norm_buf, gpu.v_buf, @intCast(layer.v_proj.rows), @intCast(layer.v_proj.cols));
+
+                // 3. Per-head Q/K RMSNorm + NEOX RoPE + f16 KV cache write
+                gpu.ctx.encodeQkNormRopeKvWrite(
+                    enc,
+                    gpu.q_buf,
+                    gpu.k_buf,
+                    gpu.v_buf,
+                    gpu.norms_buf,
+                    norm_base + gpu.q_norm_rel_bytes,
+                    gpu.norms_buf,
+                    norm_base + gpu.k_norm_rel_bytes,
+                    gpu.cos_buf,
+                    gpu.sin_buf,
+                    gpu.kv_k_buf,
+                    gpu.kv_v_buf,
+                    n_heads_u32,
+                    n_kv_heads_u32,
+                    head_dim_u32,
+                    @intCast(layer_idx),
+                    max_seq_u32,
+                    pos_u32,
+                    cfg.rms_norm_eps,
+                );
+
+                // 4. Grouped-Query Attention (online softmax over f16 KV cache)
+                gpu.ctx.encodeGqaAttention(
+                    enc,
+                    gpu.q_buf,
+                    gpu.kv_k_buf,
+                    gpu.kv_v_buf,
+                    gpu.attn_buf,
+                    n_heads_u32,
+                    n_kv_heads_u32,
+                    head_dim_u32,
+                    @intCast(layer_idx),
+                    max_seq_u32,
+                    seq_len_u32,
+                    attn_scale,
+                );
+
+                // 5. Output projection + residual
+                try gpu.ctx.encodeMatVec(enc, layer.o_proj.bits, gpu.weights_buf, oo.w, gpu.weights_buf, oo.s, gpu.weights_buf, oo.b, gpu.attn_buf, gpu.proj_buf, @intCast(layer.o_proj.rows), @intCast(layer.o_proj.cols));
+                gpu.ctx.encodeAddResidual(enc, gpu.hidden_buf, gpu.proj_buf, hidden_u32);
+
+                if (ab_active and ablation.shouldSkipMlp(layer_idx)) continue;
+
+                if (mlp_reuse_state) |mrs| {
+                    if (gpu.mlp_cache_buf) |cache_buf| {
+                        if (mrs.shouldReuse(0, layer_idx, step, eos_seen, false)) {
+                            const cache_off = layer_idx * cfg.hidden_size * @sizeOf(f32);
+                            gpu.ctx.encodeAddResidualOffset(enc, gpu.hidden_buf, 0, cache_buf, cache_off, hidden_u32);
+                            mrs.recordReuse(0, layer_idx);
+                            continue;
+                        }
+                    }
+                }
+
+                // 6. Post-attention RMSNorm + SwiGLU MLP + residual
+                const inter_u32: u32 = @intCast(layer.intermediate_size);
+                gpu.ctx.encodeRmsNorm(enc, gpu.hidden_buf, gpu.norms_buf, norm_base + gpu.post_ln_rel_bytes, gpu.norm_buf, hidden_u32, cfg.rms_norm_eps);
+                try gpu.ctx.encodeMatVec(enc, layer.gate_proj.bits, gpu.weights_buf, go.w, gpu.weights_buf, go.s, gpu.weights_buf, go.b, gpu.norm_buf, gpu.gate_buf, @intCast(layer.gate_proj.rows), @intCast(layer.gate_proj.cols));
+                try gpu.ctx.encodeMatVec(enc, layer.up_proj.bits, gpu.weights_buf, uo.w, gpu.weights_buf, uo.s, gpu.weights_buf, uo.b, gpu.norm_buf, gpu.up_buf, @intCast(layer.up_proj.rows), @intCast(layer.up_proj.cols));
+                gpu.ctx.encodeSwiglu(enc, gpu.gate_buf, gpu.up_buf, inter_u32);
+                try gpu.ctx.encodeMatVec(enc, layer.down_proj.bits, gpu.weights_buf, do.w, gpu.weights_buf, do.s, gpu.weights_buf, do.b, gpu.gate_buf, gpu.proj_buf, @intCast(layer.down_proj.rows), @intCast(layer.down_proj.cols));
+                if (mlp_reuse_state) |mrs| {
+                    if (gpu.mlp_cache_buf) |cache_buf| {
+                        const cache_off = layer_idx * cfg.hidden_size * @sizeOf(f32);
+                        gpu.ctx.encodeCopyF32Offset(enc, cache_buf, cache_off, gpu.proj_buf, 0, hidden_u32);
+                        mrs.recordCompute(0, layer_idx);
+                    }
+                }
+                gpu.ctx.encodeAddResidual(enc, gpu.hidden_buf, gpu.proj_buf, hidden_u32);
+            }
+
+            // 7. Final RMSNorm + BF16 Audio Head
+            gpu.ctx.encodeRmsNorm(enc, gpu.hidden_buf, gpu.norms_buf, gpu.final_norm_off_bytes, gpu.norm_buf, hidden_u32, cfg.rms_norm_eps);
+            gpu.ctx.encodeBf16MatVec(enc, gpu.weights_buf, gpu.mm_embed_off, gpu.norm_buf, gpu.logits_buf, mm_rows_u32, hidden_u32);
+
+            gpu.ctx.endCommandPass(pass);
+            return;
+        }
+
+        // Observed GPU path: read shared-memory buffers at layer boundaries before scratch overwrite.
+        const obs = observer.?;
+        const norm_slice = try MetalRuntime.sliceF32(gpu.ctx, gpu.norm_buf, cfg.hidden_size);
+        const proj_slice = try MetalRuntime.sliceF32(gpu.ctx, gpu.proj_buf, cfg.hidden_size);
+        const gate_full = try MetalRuntime.sliceF32(gpu.ctx, gpu.gate_buf, self.max_intermediate_size);
+
+        for (self.layers, 0..) |*layer, layer_idx| {
+            if (ab_active and ablation.shouldSkipLayer(layer_idx)) {
+                if (obs.on_layer_out) |cb| cb(obs.ctx, layer_idx, gpu.hidden_slice);
+                continue;
+            }
+            const norm_base = layer_idx * gpu.layer_norm_stride_bytes;
+            const qo = gpu.offsets(&layer.q_proj);
+            const ko = gpu.offsets(&layer.k_proj);
+            const vo = gpu.offsets(&layer.v_proj);
+            const oo = gpu.offsets(&layer.o_proj);
+            const go = gpu.offsets(&layer.gate_proj);
+            const uo = gpu.offsets(&layer.up_proj);
+            const do = gpu.offsets(&layer.down_proj);
+
+            // Pass A: Attention up to o_proj (before residual add, so hidden_slice == h_in, proj_slice == delta_attn)
+            {
+                const pass = try gpu.ctx.beginCommandPass();
+                const enc = pass.encoder;
+                gpu.ctx.encodeRmsNorm(enc, gpu.hidden_buf, gpu.norms_buf, norm_base, gpu.norm_buf, hidden_u32, cfg.rms_norm_eps);
+                try gpu.ctx.encodeMatVec(enc, layer.q_proj.bits, gpu.weights_buf, qo.w, gpu.weights_buf, qo.s, gpu.weights_buf, qo.b, gpu.norm_buf, gpu.q_buf, @intCast(layer.q_proj.rows), @intCast(layer.q_proj.cols));
+                try gpu.ctx.encodeMatVec(enc, layer.k_proj.bits, gpu.weights_buf, ko.w, gpu.weights_buf, ko.s, gpu.weights_buf, ko.b, gpu.norm_buf, gpu.k_buf, @intCast(layer.k_proj.rows), @intCast(layer.k_proj.cols));
+                try gpu.ctx.encodeMatVec(enc, layer.v_proj.bits, gpu.weights_buf, vo.w, gpu.weights_buf, vo.s, gpu.weights_buf, vo.b, gpu.norm_buf, gpu.v_buf, @intCast(layer.v_proj.rows), @intCast(layer.v_proj.cols));
+                gpu.ctx.encodeQkNormRopeKvWrite(
+                    enc,
+                    gpu.q_buf,
+                    gpu.k_buf,
+                    gpu.v_buf,
+                    gpu.norms_buf,
+                    norm_base + gpu.q_norm_rel_bytes,
+                    gpu.norms_buf,
+                    norm_base + gpu.k_norm_rel_bytes,
+                    gpu.cos_buf,
+                    gpu.sin_buf,
+                    gpu.kv_k_buf,
+                    gpu.kv_v_buf,
+                    n_heads_u32,
+                    n_kv_heads_u32,
+                    head_dim_u32,
+                    @intCast(layer_idx),
+                    max_seq_u32,
+                    pos_u32,
+                    cfg.rms_norm_eps,
+                );
+                gpu.ctx.encodeGqaAttention(
+                    enc,
+                    gpu.q_buf,
+                    gpu.kv_k_buf,
+                    gpu.kv_v_buf,
+                    gpu.attn_buf,
+                    n_heads_u32,
+                    n_kv_heads_u32,
+                    head_dim_u32,
+                    @intCast(layer_idx),
+                    max_seq_u32,
+                    seq_len_u32,
+                    attn_scale,
+                );
+                try gpu.ctx.encodeMatVec(enc, layer.o_proj.bits, gpu.weights_buf, oo.w, gpu.weights_buf, oo.s, gpu.weights_buf, oo.b, gpu.attn_buf, gpu.proj_buf, @intCast(layer.o_proj.rows), @intCast(layer.o_proj.cols));
+                gpu.ctx.endCommandPass(pass);
+            }
+            if (obs.on_layer_attn) |cb| cb(obs.ctx, layer_idx, gpu.hidden_slice, proj_slice);
+
+            if (ab_active and ablation.shouldSkipMlp(layer_idx)) {
+                const pass = try gpu.ctx.beginCommandPass();
+                const enc = pass.encoder;
+                gpu.ctx.encodeAddResidual(enc, gpu.hidden_buf, gpu.proj_buf, hidden_u32);
+                gpu.ctx.endCommandPass(pass);
+                if (obs.on_layer_out) |cb| cb(obs.ctx, layer_idx, gpu.hidden_slice);
+                continue;
+            }
+
+            if (mlp_reuse_state) |mrs| {
+                if (gpu.mlp_cache_buf) |cache_buf| {
+                    if (mrs.shouldReuse(0, layer_idx, step, eos_seen, false)) {
+                        const cache_off = layer_idx * cfg.hidden_size * @sizeOf(f32);
+                        const pass = try gpu.ctx.beginCommandPass();
+                        const enc = pass.encoder;
+                        gpu.ctx.encodeAddResidual(enc, gpu.hidden_buf, gpu.proj_buf, hidden_u32);
+                        gpu.ctx.encodeAddResidualOffset(enc, gpu.hidden_buf, 0, cache_buf, cache_off, hidden_u32);
+                        gpu.ctx.endCommandPass(pass);
+                        mrs.recordReuse(0, layer_idx);
+                        if (obs.on_layer_out) |cb| cb(obs.ctx, layer_idx, gpu.hidden_slice);
+                        continue;
+                    }
+                }
+            }
+
+            // Pass B: Residual add + post_ln + gate/up/swiglu + down_proj (before MLP residual add)
+            {
+                const inter_u32: u32 = @intCast(layer.intermediate_size);
+                const pass = try gpu.ctx.beginCommandPass();
+                const enc = pass.encoder;
+                gpu.ctx.encodeAddResidual(enc, gpu.hidden_buf, gpu.proj_buf, hidden_u32);
+                gpu.ctx.encodeRmsNorm(enc, gpu.hidden_buf, gpu.norms_buf, norm_base + gpu.post_ln_rel_bytes, gpu.norm_buf, hidden_u32, cfg.rms_norm_eps);
+                try gpu.ctx.encodeMatVec(enc, layer.gate_proj.bits, gpu.weights_buf, go.w, gpu.weights_buf, go.s, gpu.weights_buf, go.b, gpu.norm_buf, gpu.gate_buf, @intCast(layer.gate_proj.rows), @intCast(layer.gate_proj.cols));
+                try gpu.ctx.encodeMatVec(enc, layer.up_proj.bits, gpu.weights_buf, uo.w, gpu.weights_buf, uo.s, gpu.weights_buf, uo.b, gpu.norm_buf, gpu.up_buf, @intCast(layer.up_proj.rows), @intCast(layer.up_proj.cols));
+                gpu.ctx.encodeSwiglu(enc, gpu.gate_buf, gpu.up_buf, inter_u32);
+                try gpu.ctx.encodeMatVec(enc, layer.down_proj.bits, gpu.weights_buf, do.w, gpu.weights_buf, do.s, gpu.weights_buf, do.b, gpu.gate_buf, gpu.proj_buf, @intCast(layer.down_proj.rows), @intCast(layer.down_proj.cols));
+                gpu.ctx.endCommandPass(pass);
+            }
+            if (obs.on_layer_mlp) |cb| cb(obs.ctx, layer_idx, gpu.hidden_slice, norm_slice, gate_full[0..layer.intermediate_size], proj_slice);
+
+            // Pass C: MLP residual add (hidden_slice == h_out)
+            {
+                const pass = try gpu.ctx.beginCommandPass();
+                const enc = pass.encoder;
+                if (mlp_reuse_state) |mrs| {
+                    if (gpu.mlp_cache_buf) |cache_buf| {
+                        const cache_off = layer_idx * cfg.hidden_size * @sizeOf(f32);
+                        gpu.ctx.encodeCopyF32Offset(enc, cache_buf, cache_off, gpu.proj_buf, 0, hidden_u32);
+                        mrs.recordCompute(0, layer_idx);
+                    }
+                }
+                gpu.ctx.encodeAddResidual(enc, gpu.hidden_buf, gpu.proj_buf, hidden_u32);
+                gpu.ctx.endCommandPass(pass);
+            }
+            if (obs.on_layer_out) |cb| cb(obs.ctx, layer_idx, gpu.hidden_slice);
+        }
+
+        // Final RMSNorm + BF16 Audio Head
+        {
+            const pass = try gpu.ctx.beginCommandPass();
+            const enc = pass.encoder;
+            gpu.ctx.encodeRmsNorm(enc, gpu.hidden_buf, gpu.norms_buf, gpu.final_norm_off_bytes, gpu.norm_buf, hidden_u32, cfg.rms_norm_eps);
+            gpu.ctx.encodeBf16MatVec(enc, gpu.weights_buf, gpu.mm_embed_off, gpu.norm_buf, gpu.logits_buf, mm_rows_u32, hidden_u32);
+            gpu.ctx.endCommandPass(pass);
+        }
+    }
+
+    /// W11-B Level 2 split-pass GPU kernel profiler for a single decode step at `pos`.
+    /// Dispatches the 6 operation groups in separate command buffers to measure GPU time
+    /// per group (`attn_qkv_o`, `mlp_gemv`, `gqa_attn`, `qk_norm_rope_kv`, `elem_norm_swiglu`,
+    /// `audio_head`), plus a single-CB reference run on the same `pos`.
+    pub fn profileStepSplitGpu(
+        self: *HiggsTtsV3,
+        pos: usize,
+        gpu: *MetalRuntime,
+    ) !metal.profile.GpuKernelBreakdown {
+        const cfg = self.config;
+        const hidden_u32: u32 = @intCast(cfg.hidden_size);
         const n_heads_u32: u32 = @intCast(cfg.n_heads);
         const n_kv_heads_u32: u32 = @intCast(cfg.n_kv_heads);
         const head_dim_u32: u32 = @intCast(cfg.head_dim);
@@ -2760,8 +3330,15 @@ pub const HiggsTtsV3 = struct {
         const attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(cfg.head_dim)));
         const mm_rows_u32: u32 = @intCast(cfg.num_codebooks * cfg.audio_vocab_size);
 
-        const pass = try gpu.ctx.beginCommandPass();
-        const enc = pass.encoder;
+        const prev_prof = gpu.ctx.profile_enabled;
+        gpu.ctx.profile_enabled = true;
+        defer gpu.ctx.profile_enabled = prev_prof;
+
+        // Reference single-CB pass
+        try self.forwardStepAndAudioHeadGpuObserved(pos, gpu, null, .{}, null, 0, false);
+        var br = metal.profile.GpuKernelBreakdown{
+            .single_cb_gpu_ms = gpu.ctx.last_cb_timings.gpu_exec_ms,
+        };
 
         for (self.layers, 0..) |*layer, layer_idx| {
             const norm_base = layer_idx * gpu.layer_norm_stride_bytes;
@@ -2773,71 +3350,144 @@ pub const HiggsTtsV3 = struct {
             const uo = gpu.offsets(&layer.up_proj);
             const do = gpu.offsets(&layer.down_proj);
 
-            // 1. Input RMSNorm
-            gpu.ctx.encodeRmsNorm(enc, gpu.hidden_buf, gpu.norms_buf, norm_base, gpu.norm_buf, hidden_u32, cfg.rms_norm_eps);
-
-            // 2. Q, K, V projections
-            try gpu.ctx.encodeMatVec(enc, layer.q_proj.bits, gpu.weights_buf, qo.w, gpu.weights_buf, qo.s, gpu.weights_buf, qo.b, gpu.norm_buf, gpu.q_buf, @intCast(layer.q_proj.rows), @intCast(layer.q_proj.cols));
-            try gpu.ctx.encodeMatVec(enc, layer.k_proj.bits, gpu.weights_buf, ko.w, gpu.weights_buf, ko.s, gpu.weights_buf, ko.b, gpu.norm_buf, gpu.k_buf, @intCast(layer.k_proj.rows), @intCast(layer.k_proj.cols));
-            try gpu.ctx.encodeMatVec(enc, layer.v_proj.bits, gpu.weights_buf, vo.w, gpu.weights_buf, vo.s, gpu.weights_buf, vo.b, gpu.norm_buf, gpu.v_buf, @intCast(layer.v_proj.rows), @intCast(layer.v_proj.cols));
-
-            // 3. Per-head Q/K RMSNorm + NEOX RoPE + f16 KV cache write
-            gpu.ctx.encodeQkNormRopeKvWrite(
-                enc,
-                gpu.q_buf,
-                gpu.k_buf,
-                gpu.v_buf,
-                gpu.norms_buf,
-                norm_base + gpu.q_norm_rel_bytes,
-                gpu.norms_buf,
-                norm_base + gpu.k_norm_rel_bytes,
-                gpu.cos_buf,
-                gpu.sin_buf,
-                gpu.kv_k_buf,
-                gpu.kv_v_buf,
-                n_heads_u32,
-                n_kv_heads_u32,
-                head_dim_u32,
-                @intCast(layer_idx),
-                max_seq_u32,
-                pos_u32,
-                cfg.rms_norm_eps,
-            );
-
-            // 4. Grouped-Query Attention (online softmax over f16 KV cache)
-            gpu.ctx.encodeGqaAttention(
-                enc,
-                gpu.q_buf,
-                gpu.kv_k_buf,
-                gpu.kv_v_buf,
-                gpu.attn_buf,
-                n_heads_u32,
-                n_kv_heads_u32,
-                head_dim_u32,
-                @intCast(layer_idx),
-                max_seq_u32,
-                seq_len_u32,
-                attn_scale,
-            );
-
-            // 5. Output projection + residual
-            try gpu.ctx.encodeMatVec(enc, layer.o_proj.bits, gpu.weights_buf, oo.w, gpu.weights_buf, oo.s, gpu.weights_buf, oo.b, gpu.attn_buf, gpu.proj_buf, @intCast(layer.o_proj.rows), @intCast(layer.o_proj.cols));
-            gpu.ctx.encodeAddResidual(enc, gpu.hidden_buf, gpu.proj_buf, hidden_u32);
-
-            // 6. Post-attention RMSNorm + SwiGLU MLP + residual
-            gpu.ctx.encodeRmsNorm(enc, gpu.hidden_buf, gpu.norms_buf, norm_base + gpu.post_ln_rel_bytes, gpu.norm_buf, hidden_u32, cfg.rms_norm_eps);
-            try gpu.ctx.encodeMatVec(enc, layer.gate_proj.bits, gpu.weights_buf, go.w, gpu.weights_buf, go.s, gpu.weights_buf, go.b, gpu.norm_buf, gpu.gate_buf, @intCast(layer.gate_proj.rows), @intCast(layer.gate_proj.cols));
-            try gpu.ctx.encodeMatVec(enc, layer.up_proj.bits, gpu.weights_buf, uo.w, gpu.weights_buf, uo.s, gpu.weights_buf, uo.b, gpu.norm_buf, gpu.up_buf, @intCast(layer.up_proj.rows), @intCast(layer.up_proj.cols));
-            gpu.ctx.encodeSwiglu(enc, gpu.gate_buf, gpu.up_buf, inter_u32);
-            try gpu.ctx.encodeMatVec(enc, layer.down_proj.bits, gpu.weights_buf, do.w, gpu.weights_buf, do.s, gpu.weights_buf, do.b, gpu.gate_buf, gpu.proj_buf, @intCast(layer.down_proj.rows), @intCast(layer.down_proj.cols));
-            gpu.ctx.encodeAddResidual(enc, gpu.hidden_buf, gpu.proj_buf, hidden_u32);
+            // elem_norm_swiglu: input RMSNorm
+            {
+                const p = try gpu.ctx.beginCommandPass();
+                gpu.ctx.encodeRmsNorm(p.encoder, gpu.hidden_buf, gpu.norms_buf, norm_base, gpu.norm_buf, hidden_u32, cfg.rms_norm_eps);
+                gpu.ctx.endCommandPass(p);
+                br.elem_norm_swiglu_ms += gpu.ctx.last_cb_timings.gpu_exec_ms;
+                br.cpu_submit_overhead_ms += gpu.ctx.last_cb_timings.cpu_submit_ms;
+            }
+            // attn_qkv_o: Q, K, V projections
+            {
+                const p = try gpu.ctx.beginCommandPass();
+                try gpu.ctx.encodeMatVec(p.encoder, layer.q_proj.bits, gpu.weights_buf, qo.w, gpu.weights_buf, qo.s, gpu.weights_buf, qo.b, gpu.norm_buf, gpu.q_buf, @intCast(layer.q_proj.rows), @intCast(layer.q_proj.cols));
+                try gpu.ctx.encodeMatVec(p.encoder, layer.k_proj.bits, gpu.weights_buf, ko.w, gpu.weights_buf, ko.s, gpu.weights_buf, ko.b, gpu.norm_buf, gpu.k_buf, @intCast(layer.k_proj.rows), @intCast(layer.k_proj.cols));
+                try gpu.ctx.encodeMatVec(p.encoder, layer.v_proj.bits, gpu.weights_buf, vo.w, gpu.weights_buf, vo.s, gpu.weights_buf, vo.b, gpu.norm_buf, gpu.v_buf, @intCast(layer.v_proj.rows), @intCast(layer.v_proj.cols));
+                gpu.ctx.endCommandPass(p);
+                br.attn_qkv_o_ms += gpu.ctx.last_cb_timings.gpu_exec_ms;
+                br.cpu_submit_overhead_ms += gpu.ctx.last_cb_timings.cpu_submit_ms;
+            }
+            // qk_norm_rope_kv
+            {
+                const p = try gpu.ctx.beginCommandPass();
+                gpu.ctx.encodeQkNormRopeKvWrite(
+                    p.encoder,
+                    gpu.q_buf,
+                    gpu.k_buf,
+                    gpu.v_buf,
+                    gpu.norms_buf,
+                    norm_base + gpu.q_norm_rel_bytes,
+                    gpu.norms_buf,
+                    norm_base + gpu.k_norm_rel_bytes,
+                    gpu.cos_buf,
+                    gpu.sin_buf,
+                    gpu.kv_k_buf,
+                    gpu.kv_v_buf,
+                    n_heads_u32,
+                    n_kv_heads_u32,
+                    head_dim_u32,
+                    @intCast(layer_idx),
+                    max_seq_u32,
+                    pos_u32,
+                    cfg.rms_norm_eps,
+                );
+                gpu.ctx.endCommandPass(p);
+                br.qk_norm_rope_kv_ms += gpu.ctx.last_cb_timings.gpu_exec_ms;
+                br.cpu_submit_overhead_ms += gpu.ctx.last_cb_timings.cpu_submit_ms;
+            }
+            // gqa_attn
+            {
+                const p = try gpu.ctx.beginCommandPass();
+                gpu.ctx.encodeGqaAttention(
+                    p.encoder,
+                    gpu.q_buf,
+                    gpu.kv_k_buf,
+                    gpu.kv_v_buf,
+                    gpu.attn_buf,
+                    n_heads_u32,
+                    n_kv_heads_u32,
+                    head_dim_u32,
+                    @intCast(layer_idx),
+                    max_seq_u32,
+                    seq_len_u32,
+                    attn_scale,
+                );
+                gpu.ctx.endCommandPass(p);
+                br.gqa_attn_ms += gpu.ctx.last_cb_timings.gpu_exec_ms;
+                br.cpu_submit_overhead_ms += gpu.ctx.last_cb_timings.cpu_submit_ms;
+            }
+            // attn_qkv_o: O projection
+            {
+                const p = try gpu.ctx.beginCommandPass();
+                try gpu.ctx.encodeMatVec(p.encoder, layer.o_proj.bits, gpu.weights_buf, oo.w, gpu.weights_buf, oo.s, gpu.weights_buf, oo.b, gpu.attn_buf, gpu.proj_buf, @intCast(layer.o_proj.rows), @intCast(layer.o_proj.cols));
+                gpu.ctx.endCommandPass(p);
+                br.attn_qkv_o_ms += gpu.ctx.last_cb_timings.gpu_exec_ms;
+                br.cpu_submit_overhead_ms += gpu.ctx.last_cb_timings.cpu_submit_ms;
+            }
+            // elem_norm_swiglu: residual + post-attention RMSNorm
+            {
+                const p = try gpu.ctx.beginCommandPass();
+                gpu.ctx.encodeAddResidual(p.encoder, gpu.hidden_buf, gpu.proj_buf, hidden_u32);
+                gpu.ctx.encodeRmsNorm(p.encoder, gpu.hidden_buf, gpu.norms_buf, norm_base + gpu.post_ln_rel_bytes, gpu.norm_buf, hidden_u32, cfg.rms_norm_eps);
+                gpu.ctx.endCommandPass(p);
+                br.elem_norm_swiglu_ms += gpu.ctx.last_cb_timings.gpu_exec_ms;
+                br.cpu_submit_overhead_ms += gpu.ctx.last_cb_timings.cpu_submit_ms;
+            }
+            // mlp_gemv: gate + up
+            {
+                const p = try gpu.ctx.beginCommandPass();
+                try gpu.ctx.encodeMatVec(p.encoder, layer.gate_proj.bits, gpu.weights_buf, go.w, gpu.weights_buf, go.s, gpu.weights_buf, go.b, gpu.norm_buf, gpu.gate_buf, @intCast(layer.gate_proj.rows), @intCast(layer.gate_proj.cols));
+                try gpu.ctx.encodeMatVec(p.encoder, layer.up_proj.bits, gpu.weights_buf, uo.w, gpu.weights_buf, uo.s, gpu.weights_buf, uo.b, gpu.norm_buf, gpu.up_buf, @intCast(layer.up_proj.rows), @intCast(layer.up_proj.cols));
+                gpu.ctx.endCommandPass(p);
+                br.mlp_gemv_ms += gpu.ctx.last_cb_timings.gpu_exec_ms;
+                br.cpu_submit_overhead_ms += gpu.ctx.last_cb_timings.cpu_submit_ms;
+            }
+            // elem_norm_swiglu: SwiGLU
+            {
+                const inter_u32: u32 = @intCast(layer.intermediate_size);
+                const p = try gpu.ctx.beginCommandPass();
+                gpu.ctx.encodeSwiglu(p.encoder, gpu.gate_buf, gpu.up_buf, inter_u32);
+                gpu.ctx.endCommandPass(p);
+                br.elem_norm_swiglu_ms += gpu.ctx.last_cb_timings.gpu_exec_ms;
+                br.cpu_submit_overhead_ms += gpu.ctx.last_cb_timings.cpu_submit_ms;
+            }
+            // mlp_gemv: down
+            {
+                const p = try gpu.ctx.beginCommandPass();
+                try gpu.ctx.encodeMatVec(p.encoder, layer.down_proj.bits, gpu.weights_buf, do.w, gpu.weights_buf, do.s, gpu.weights_buf, do.b, gpu.gate_buf, gpu.proj_buf, @intCast(layer.down_proj.rows), @intCast(layer.down_proj.cols));
+                gpu.ctx.endCommandPass(p);
+                br.mlp_gemv_ms += gpu.ctx.last_cb_timings.gpu_exec_ms;
+                br.cpu_submit_overhead_ms += gpu.ctx.last_cb_timings.cpu_submit_ms;
+            }
+            // elem_norm_swiglu: post-MLP residual
+            {
+                const p = try gpu.ctx.beginCommandPass();
+                gpu.ctx.encodeAddResidual(p.encoder, gpu.hidden_buf, gpu.proj_buf, hidden_u32);
+                gpu.ctx.endCommandPass(p);
+                br.elem_norm_swiglu_ms += gpu.ctx.last_cb_timings.gpu_exec_ms;
+                br.cpu_submit_overhead_ms += gpu.ctx.last_cb_timings.cpu_submit_ms;
+            }
         }
 
-        // 7. Final RMSNorm + BF16 Audio Head
-        gpu.ctx.encodeRmsNorm(enc, gpu.hidden_buf, gpu.norms_buf, gpu.final_norm_off_bytes, gpu.norm_buf, hidden_u32, cfg.rms_norm_eps);
-        gpu.ctx.encodeBf16MatVec(enc, gpu.weights_buf, gpu.mm_embed_off, gpu.norm_buf, gpu.logits_buf, mm_rows_u32, hidden_u32);
+        // elem_norm_swiglu: final RMSNorm
+        {
+            const p = try gpu.ctx.beginCommandPass();
+            gpu.ctx.encodeRmsNorm(p.encoder, gpu.hidden_buf, gpu.norms_buf, gpu.final_norm_off_bytes, gpu.norm_buf, hidden_u32, cfg.rms_norm_eps);
+            gpu.ctx.endCommandPass(p);
+            br.elem_norm_swiglu_ms += gpu.ctx.last_cb_timings.gpu_exec_ms;
+            br.cpu_submit_overhead_ms += gpu.ctx.last_cb_timings.cpu_submit_ms;
+        }
+        // audio_head: BF16 matvec
+        {
+            const p = try gpu.ctx.beginCommandPass();
+            gpu.ctx.encodeBf16MatVec(p.encoder, gpu.weights_buf, gpu.mm_embed_off, gpu.norm_buf, gpu.logits_buf, mm_rows_u32, hidden_u32);
+            gpu.ctx.endCommandPass(p);
+            br.audio_head_ms += gpu.ctx.last_cb_timings.gpu_exec_ms;
+            br.cpu_submit_overhead_ms += gpu.ctx.last_cb_timings.cpu_submit_ms;
+        }
 
-        gpu.ctx.endCommandPass(pass);
+        return br;
     }
 
     /// Batched (`B ∈ 1..8`) single-CommandBuffer Apple Metal GPU decode:
@@ -2846,11 +3496,15 @@ pub const HiggsTtsV3 = struct {
         self: *HiggsTtsV3,
         pos_arr: [MAX_BATCH]u32,
         gpu: *MetalBatchRuntime,
+        ablation: higgs_tts_ablation.AblationConfig,
+        mlp_reuse_state: ?*higgs_tts_mlp_reuse.MlpReuseState,
+        step: u32,
+        eos_seen_arr: [MAX_BATCH]bool,
+        finished_arr: [MAX_BATCH]bool,
     ) !void {
         const cfg = self.config;
         const batch_u32: u32 = @intCast(gpu.batch_size);
         const hidden_u32: u32 = @intCast(cfg.hidden_size);
-        const inter_u32: u32 = @intCast(cfg.intermediate_size);
         const n_heads_u32: u32 = @intCast(cfg.n_heads);
         const n_kv_heads_u32: u32 = @intCast(cfg.n_kv_heads);
         const head_dim_u32: u32 = @intCast(cfg.head_dim);
@@ -2858,6 +3512,7 @@ pub const HiggsTtsV3 = struct {
         const kv_slot_stride_u32: u32 = @intCast(gpu.kv_slot_stride);
         const attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(cfg.head_dim)));
         const mm_rows_u32: u32 = @intCast(cfg.num_codebooks * cfg.audio_vocab_size);
+        const ab_active = ablation.isActive();
 
         var seq_len_arr: [MAX_BATCH]u32 = @splat(0);
         for (0..gpu.batch_size) |b| {
@@ -2868,6 +3523,7 @@ pub const HiggsTtsV3 = struct {
         const enc = pass.encoder;
 
         for (self.layers, 0..) |*layer, layer_idx| {
+            if (ab_active and ablation.shouldSkipLayer(layer_idx)) continue;
             const norm_base = layer_idx * gpu.layer_norm_stride_bytes;
             const qo = gpu.offsets(&layer.q_proj);
             const ko = gpu.offsets(&layer.k_proj);
@@ -2932,12 +3588,40 @@ pub const HiggsTtsV3 = struct {
             try gpu.ctx.encodeMatVecBatch(enc, layer.o_proj.bits, gpu.weights_buf, oo.w, gpu.weights_buf, oo.s, gpu.weights_buf, oo.b, gpu.attn_buf, gpu.proj_buf, @intCast(layer.o_proj.rows), @intCast(layer.o_proj.cols), batch_u32);
             gpu.ctx.encodeAddResidual(enc, gpu.hidden_buf, gpu.proj_buf, batch_u32 * hidden_u32);
 
+            if (ab_active and ablation.shouldSkipMlp(layer_idx)) continue;
+
+            if (mlp_reuse_state) |mrs| {
+                if (gpu.mlp_cache_buf) |cache_buf| {
+                    var all_reuse = true;
+                    for (0..gpu.batch_size) |b| {
+                        if (!mrs.shouldReuse(b, layer_idx, step, eos_seen_arr[b], finished_arr[b])) {
+                            all_reuse = false;
+                            break;
+                        }
+                    }
+                    if (all_reuse) {
+                        const layer_cache_off = layer_idx * gpu.batch_size * cfg.hidden_size * @sizeOf(f32);
+                        gpu.ctx.encodeAddResidualOffset(enc, gpu.hidden_buf, 0, cache_buf, layer_cache_off, batch_u32 * hidden_u32);
+                        for (0..gpu.batch_size) |b| mrs.recordReuse(b, layer_idx);
+                        continue;
+                    }
+                }
+            }
+
             // 6. Post-attention RMSNorm + SwiGLU MLP + residual
+            const inter_u32: u32 = @intCast(layer.intermediate_size);
             gpu.ctx.encodeRmsNormBatch(enc, gpu.hidden_buf, gpu.norms_buf, norm_base + gpu.post_ln_rel_bytes, gpu.norm_buf, hidden_u32, batch_u32, cfg.rms_norm_eps);
             try gpu.ctx.encodeMatVecBatch(enc, layer.gate_proj.bits, gpu.weights_buf, go.w, gpu.weights_buf, go.s, gpu.weights_buf, go.b, gpu.norm_buf, gpu.gate_buf, @intCast(layer.gate_proj.rows), @intCast(layer.gate_proj.cols), batch_u32);
             try gpu.ctx.encodeMatVecBatch(enc, layer.up_proj.bits, gpu.weights_buf, uo.w, gpu.weights_buf, uo.s, gpu.weights_buf, uo.b, gpu.norm_buf, gpu.up_buf, @intCast(layer.up_proj.rows), @intCast(layer.up_proj.cols), batch_u32);
             gpu.ctx.encodeSwiglu(enc, gpu.gate_buf, gpu.up_buf, batch_u32 * inter_u32);
             try gpu.ctx.encodeMatVecBatch(enc, layer.down_proj.bits, gpu.weights_buf, do.w, gpu.weights_buf, do.s, gpu.weights_buf, do.b, gpu.gate_buf, gpu.proj_buf, @intCast(layer.down_proj.rows), @intCast(layer.down_proj.cols), batch_u32);
+            if (mlp_reuse_state) |mrs| {
+                if (gpu.mlp_cache_buf) |cache_buf| {
+                    const layer_cache_off = layer_idx * gpu.batch_size * cfg.hidden_size * @sizeOf(f32);
+                    gpu.ctx.encodeCopyF32Offset(enc, cache_buf, layer_cache_off, gpu.proj_buf, 0, batch_u32 * hidden_u32);
+                    for (0..gpu.batch_size) |b| mrs.recordCompute(b, layer_idx);
+                }
+            }
             gpu.ctx.encodeAddResidual(enc, gpu.hidden_buf, gpu.proj_buf, batch_u32 * hidden_u32);
         }
 
@@ -2958,10 +3642,10 @@ pub const HiggsTtsV3 = struct {
         kv: *KvCache,
         bs: *PrefillBatchScratch,
         scores: []f32,
+        ablation: higgs_tts_ablation.AblationConfig,
     ) void {
         const cfg = self.config;
         const hidden_size = cfg.hidden_size;
-        const intermediate_size = cfg.intermediate_size;
         const head_dim = cfg.head_dim;
         const n_heads = cfg.n_heads;
         const n_kv_heads = cfg.n_kv_heads;
@@ -2969,8 +3653,10 @@ pub const HiggsTtsV3 = struct {
         const kv_dim = n_kv_heads * head_dim;
         const gqa_ratio = n_heads / n_kv_heads;
         const attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
+        const ab_active = ablation.isActive();
 
         for (self.layers, 0..) |*layer, layer_idx| {
+            if (ab_active and ablation.shouldSkipLayer(layer_idx)) continue;
             // 1. Input RMSNorm for all B tokens
             for (0..batch_size) |b| {
                 const h_b = bs.hidden_batch[b * hidden_size ..][0..hidden_size];
@@ -3064,20 +3750,22 @@ pub const HiggsTtsV3 = struct {
             layer.o_proj.matMulBatch(self.pool, bs.attn_batch, bs.proj_batch, batch_size, bs.x_quant);
             addInPlace(bs.hidden_batch[0 .. batch_size * hidden_size], bs.proj_batch[0 .. batch_size * hidden_size]);
 
+            if (ab_active and ablation.shouldSkipMlp(layer_idx)) continue;
+
             // 6. Post-attention RMSNorm + batched SwiGLU MLP + residual
             for (0..batch_size) |b| {
                 const h_b = bs.hidden_batch[b * hidden_size ..][0..hidden_size];
                 const n_b = bs.norm_batch[b * hidden_size ..][0..hidden_size];
                 kernels.rmsNorm(h_b, n_b, layer.post_attention_layernorm.ptr, cfg.rms_norm_eps);
             }
-            layer.gate_proj.matMulBatch(self.pool, bs.norm_batch, bs.gate_batch, batch_size, bs.x_quant);
-            layer.up_proj.matMulBatch(self.pool, bs.norm_batch, bs.up_batch, batch_size, bs.x_quant);
+            const mlp_elems = batch_size * layer.intermediate_size;
+            layer.gate_proj.matMulBatch(self.pool, bs.norm_batch, bs.gate_batch[0..mlp_elems], batch_size, bs.x_quant);
+            layer.up_proj.matMulBatch(self.pool, bs.norm_batch, bs.up_batch[0..mlp_elems], batch_size, bs.x_quant);
 
-            const mlp_elems = batch_size * intermediate_size;
             kernels.siluInPlace(bs.gate_batch[0..mlp_elems]);
             mulInPlace(bs.gate_batch[0..mlp_elems], bs.up_batch[0..mlp_elems]);
 
-            layer.down_proj.matMulBatch(self.pool, bs.gate_batch, bs.proj_batch, batch_size, bs.x_quant);
+            layer.down_proj.matMulBatch(self.pool, bs.gate_batch[0..mlp_elems], bs.proj_batch, batch_size, bs.x_quant);
             addInPlace(bs.hidden_batch[0 .. batch_size * hidden_size], bs.proj_batch[0 .. batch_size * hidden_size]);
         }
     }
@@ -3202,21 +3890,43 @@ pub const HiggsTtsV3 = struct {
         text: []const u8,
         opts: SynthesizeOptions,
     ) !SynthesizeResult {
+        return self.synthesizeWithObserver(allocator, text, opts, null);
+    }
+
+    pub fn synthesizeWithObserver(
+        self: *HiggsTtsV3,
+        allocator: std.mem.Allocator,
+        text: []const u8,
+        opts: SynthesizeOptions,
+        observer: ?*ForwardObserver,
+    ) !SynthesizeResult {
+        try opts.ablation.validate(self.layers.len);
+        try opts.mlp_reuse.validate(self.layers.len);
+        try higgs_tts_ablation.validateVoiceCacheOptions(opts.ablation, opts.fresh_only, opts.voice_cache_path);
+
+        const timings = opts.stage_timings;
+        const t_total_start: std.Io.Timestamp = if (timings != null) std.Io.Clock.awake.now(self.io) else undefined;
+        if (timings) |st| st.* = .{};
+
         const mid_gate_bits: u32 = if (self.layers.len > 4)
             self.layers[4].gate_proj.bits
         else
             self.layers[0].gate_proj.bits;
         const model_bits: u32 = @as(u32, self.layers[0].q_proj.bits) | (mid_gate_bits << 8);
+        const geom_hash = self.computeGeomHash();
         var cache_hit = false;
         var cached_prefix_len: usize = 0;
+        const allow_vcache = !opts.fresh_only and !opts.ablation.isActive();
 
-        if (opts.voice_cache_path) |cache_path| {
-            if (VoicePrefixCache.readHeader(self.io, cache_path, model_bits, self.config)) |hdr| {
-                cache_hit = true;
-                cached_prefix_len = hdr.prefix_len;
-            } else |err| switch (err) {
-                error.FileNotFound => {},
-                else => return err,
+        if (allow_vcache) {
+            if (opts.voice_cache_path) |cache_path| {
+                if (VoicePrefixCache.readHeader(self.io, cache_path, model_bits, self.config, geom_hash)) |hdr| {
+                    cache_hit = true;
+                    cached_prefix_len = hdr.prefix_len;
+                } else |err| switch (err) {
+                    error.FileNotFound => {},
+                    else => return err,
+                }
             }
         }
 
@@ -3270,6 +3980,9 @@ pub const HiggsTtsV3 = struct {
         const prefix_len = if (cache_hit) cached_prefix_len else (prefix_tokens.len + ref_delayed_len);
         const total_prompt_len = prefix_len + suffix_tokens.len;
         if (total_prompt_len == 0) return error.EmptyPrompt;
+        if (observer) |obs| {
+            if (obs.on_prompt_ready) |cb| cb(obs.ctx, prefix_len, total_prompt_len);
+        }
 
         const max_decode_steps = opts.max_frames + NUM_CODEBOOKS;
         const max_seq = total_prompt_len + max_decode_steps + 1;
@@ -3280,9 +3993,25 @@ pub const HiggsTtsV3 = struct {
         var gpu_rt: ?MetalRuntime = null;
         defer if (gpu_rt) |*g| g.deinit();
         if (opts.use_gpu and self.allLayersMetalSupported()) {
-            gpu_rt = try MetalRuntime.init(allocator, self, &rope, max_seq);
+            const mctx = try self.getOrInitMetalCtx();
+            gpu_rt = try MetalRuntime.initWithCtx(mctx, self, &rope, max_seq, opts.mlp_reuse.isActive());
         }
         const gpu_ptr: ?*MetalRuntime = if (gpu_rt != null) &gpu_rt.? else null;
+
+        const mlp_reuse_active = opts.mlp_reuse.isActive();
+        var mlp_reuse_state = higgs_tts_mlp_reuse.MlpReuseState.init(opts.mlp_reuse);
+        var cpu_mlp_cache_flat: []f32 = &.{};
+        defer if (cpu_mlp_cache_flat.len > 0) allocator.free(cpu_mlp_cache_flat);
+        var cpu_mlp_cache_slices: [][]f32 = &.{};
+        defer if (cpu_mlp_cache_slices.len > 0) allocator.free(cpu_mlp_cache_slices);
+        if (mlp_reuse_active and gpu_ptr == null) {
+            cpu_mlp_cache_flat = try allocator.alloc(f32, self.layers.len * self.config.hidden_size);
+            @memset(cpu_mlp_cache_flat, 0.0);
+            cpu_mlp_cache_slices = try allocator.alloc([]f32, self.layers.len);
+            for (0..self.layers.len) |l| {
+                cpu_mlp_cache_slices[l] = cpu_mlp_cache_flat[l * self.config.hidden_size ..][0..self.config.hidden_size];
+            }
+        }
 
         var kv = if (gpu_ptr) |g|
             KvCache.initFromSlices(g.kv_k_slice, g.kv_v_slice, self.config, max_seq)
@@ -3290,10 +4019,10 @@ pub const HiggsTtsV3 = struct {
             try KvCache.init(allocator, self.config, max_seq);
         defer kv.deinit(allocator);
 
-        var scratch = try ScratchBuffers.init(allocator, self.config, max_seq);
+        var scratch = try ScratchBuffers.initWithMaxIntermediate(allocator, self.config, self.max_intermediate_size, max_seq);
         defer scratch.deinit(allocator);
 
-        var batch_scratch = try PrefillBatchScratch.init(allocator, self.config);
+        var batch_scratch = try PrefillBatchScratch.init(allocator, self.config, self.max_intermediate_size);
         defer batch_scratch.deinit(allocator);
 
         self.pool.beginBurst();
@@ -3336,14 +4065,21 @@ pub const HiggsTtsV3 = struct {
                         }
                     }
                 }
-                self.forwardPrefillBatch(pos, chunk, &rope, &kv, &batch_scratch, scratch.scores);
+                self.forwardPrefillBatch(pos, chunk, &rope, &kv, &batch_scratch, scratch.scores, opts.ablation);
                 last_chunk = chunk;
                 pos += chunk;
             }
-            if (opts.voice_cache_path) |cache_path| {
-                try VoicePrefixCache.saveFromKv(self.io, cache_path, model_bits, &kv, prefix_len);
+            if (allow_vcache) {
+                if (opts.voice_cache_path) |cache_path| {
+                    try VoicePrefixCache.saveFromKv(self.io, cache_path, model_bits, geom_hash, &kv, prefix_len);
+                }
             }
         }
+        const t_vcache_end: std.Io.Timestamp = if (timings) |st| blk: {
+            const now = std.Io.Clock.awake.now(self.io);
+            st.vcache_load_ms = @as(f64, @floatFromInt(t_total_start.durationTo(now).nanoseconds)) / 1e6;
+            break :blk now;
+        } else undefined;
 
         // Prefill suffix tokens (`<|text|>{text}<|audio|>`)
         while (pos < total_prompt_len) {
@@ -3353,7 +4089,7 @@ pub const HiggsTtsV3 = struct {
                 const dst = batch_scratch.hidden_batch[b * hidden_size ..][0..hidden_size];
                 self.embed_tokens.lookupRow(@as(usize, suffix_tokens[s_idx]), dst);
             }
-            self.forwardPrefillBatch(pos, chunk, &rope, &kv, &batch_scratch, scratch.scores);
+            self.forwardPrefillBatch(pos, chunk, &rope, &kv, &batch_scratch, scratch.scores, opts.ablation);
             last_chunk = chunk;
             pos += chunk;
         }
@@ -3362,6 +4098,10 @@ pub const HiggsTtsV3 = struct {
             scratch.hidden,
             batch_scratch.hidden_batch[(last_chunk - 1) * hidden_size ..][0..hidden_size],
         );
+        if (timings) |st| {
+            const now = std.Io.Clock.awake.now(self.io);
+            st.suffix_prefill_ms = @as(f64, @floatFromInt(t_vcache_end.durationTo(now).nanoseconds)) / 1e6;
+        }
 
         // 2. Autoregressive audio decode with MusicGen delay pattern [0, 1, ..., 7]
         var prng = std.Random.DefaultPrng.init(opts.seed);
@@ -3373,8 +4113,11 @@ pub const HiggsTtsV3 = struct {
 
         var eos_seen = false;
         var tail_steps_left: usize = 0;
+        mlp_reuse_state.setPrefill(false);
 
         for (0..max_decode_steps) |step| {
+            mlp_reuse_state.setStep(@intCast(step));
+            const t_step_host_start: std.Io.Timestamp = if (timings != null) std.Io.Clock.awake.now(self.io) else undefined;
             const step_logits: []f32 = if (gpu_ptr != null and step > 0)
                 gpu_ptr.?.logits_slice
             else blk: {
@@ -3382,6 +4125,10 @@ pub const HiggsTtsV3 = struct {
                 self.computeAudioLogits(scratch.norm_buf, scratch.logits);
                 break :blk scratch.logits;
             };
+
+            if (observer) |obs| {
+                if (obs.on_step_logits) |cb| cb(obs.ctx, step, step_logits, eos_seen, tail_steps_left);
+            }
 
             var c: [NUM_CODEBOOKS]u32 = undefined;
             for (0..NUM_CODEBOOKS) |cb| {
@@ -3405,28 +4152,78 @@ pub const HiggsTtsV3 = struct {
                 }
             }
 
+            const has_injector = if (observer) |obs| obs.inject_codes != null else false;
+            if (observer) |obs| {
+                if (obs.inject_codes) |inj| {
+                    if (inj(obs.ctx, step, c)) |injected| {
+                        c = injected;
+                    } else {
+                        if (timings) |st| {
+                            const now = std.Io.Clock.awake.now(self.io);
+                            st.decode_host_sample_ms += @as(f64, @floatFromInt(t_step_host_start.durationTo(now).nanoseconds)) / 1e6;
+                        }
+                        break;
+                    }
+                }
+                if (obs.on_step_codes) |cb| cb(obs.ctx, step, c, eos_seen);
+            }
+
             try raw_codes.append(allocator, c);
 
-            if (!eos_seen) {
-                if (c[0] == EOC_ID or step + 1 >= opts.max_frames) {
-                    eos_seen = true;
-                    tail_steps_left = NUM_CODEBOOKS - 1;
+            if (!has_injector) {
+                if (!eos_seen) {
+                    if (c[0] == EOC_ID or step + 1 >= opts.max_frames) {
+                        eos_seen = true;
+                        tail_steps_left = NUM_CODEBOOKS - 1;
+                    }
+                } else {
+                    if (tail_steps_left == 0) {
+                        if (timings) |st| {
+                            const now = std.Io.Clock.awake.now(self.io);
+                            st.decode_host_sample_ms += @as(f64, @floatFromInt(t_step_host_start.durationTo(now).nanoseconds)) / 1e6;
+                        }
+                        break;
+                    }
+                    tail_steps_left -= 1;
                 }
-            } else {
-                if (tail_steps_left == 0) break;
-                tail_steps_left -= 1;
             }
 
             if (step + 1 < max_decode_steps) {
+                const mrs_ptr: ?*higgs_tts_mlp_reuse.MlpReuseState = if (mlp_reuse_active) &mlp_reuse_state else null;
                 if (gpu_ptr) |g| {
                     self.accumulateAudioFeedback(c, g.hidden_slice);
-                    try self.forwardStepAndAudioHeadGpu(total_prompt_len + step, g);
+                    const t_gpu_start: std.Io.Timestamp = if (timings) |st| blk: {
+                        const now = std.Io.Clock.awake.now(self.io);
+                        st.decode_host_sample_ms += @as(f64, @floatFromInt(t_step_host_start.durationTo(now).nanoseconds)) / 1e6;
+                        break :blk now;
+                    } else undefined;
+                    try self.forwardStepAndAudioHeadGpuObserved(total_prompt_len + step, g, observer, opts.ablation, mrs_ptr, @intCast(step), eos_seen);
+                    if (timings) |st| {
+                        const now = std.Io.Clock.awake.now(self.io);
+                        st.decode_gpu_ms += @as(f64, @floatFromInt(t_gpu_start.durationTo(now).nanoseconds)) / 1e6;
+                        st.gpu_steps += 1;
+                    }
                 } else {
                     self.accumulateAudioFeedback(c, scratch.hidden);
-                    self.forwardStep(total_prompt_len + step, &rope, &kv, &scratch);
+                    const t_gpu_start: std.Io.Timestamp = if (timings) |st| blk: {
+                        const now = std.Io.Clock.awake.now(self.io);
+                        st.decode_host_sample_ms += @as(f64, @floatFromInt(t_step_host_start.durationTo(now).nanoseconds)) / 1e6;
+                        break :blk now;
+                    } else undefined;
+                    const cache_opt: ?[][]f32 = if (cpu_mlp_cache_slices.len > 0) cpu_mlp_cache_slices else null;
+                    self.forwardStepObservedWithMlpReuse(total_prompt_len + step, &rope, &kv, &scratch, observer, opts.ablation, mrs_ptr, cache_opt, @intCast(step), eos_seen);
+                    if (timings) |st| {
+                        const now = std.Io.Clock.awake.now(self.io);
+                        st.decode_gpu_ms += @as(f64, @floatFromInt(t_gpu_start.durationTo(now).nanoseconds)) / 1e6;
+                        st.gpu_steps += 1;
+                    }
                 }
+            } else if (timings) |st| {
+                const now = std.Io.Clock.awake.now(self.io);
+                st.decode_host_sample_ms += @as(f64, @floatFromInt(t_step_host_start.durationTo(now).nanoseconds)) / 1e6;
             }
         }
+        const t_dac_start: std.Io.Timestamp = if (timings != null) std.Io.Clock.awake.now(self.io) else undefined;
 
         // 3. Remove delay pattern shift and keep only frames where all 8 codebooks are in 0..1023
         // (matching `revert_delay_pattern` in `higgs_max_engine.py:151` — prevents EOC/BOC tail pop).
@@ -3456,6 +4253,21 @@ pub const HiggsTtsV3 = struct {
         }
         const n_frames = aligned_list.items.len;
 
+        if (observer) |obs| {
+            if (obs.skip_dac) {
+                if (timings) |st| {
+                    const now = std.Io.Clock.awake.now(self.io);
+                    st.total_ms = @as(f64, @floatFromInt(t_total_start.durationTo(now).nanoseconds)) / 1e6;
+                    st.n_frames = n_frames;
+                }
+                return .{
+                    .pcm = &.{},
+                    .sample_rate = dac_decoder.SAMPLE_RATE,
+                    .n_frames = n_frames,
+                };
+            }
+        }
+
         // 4. Decode audio tokens to 24kHz PCM via BosonDacDecoder
         const pcm = try self.dac.decode(allocator, aligned_list.items);
 
@@ -3465,6 +4277,13 @@ pub const HiggsTtsV3 = struct {
             const gain = @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(fade_samples));
             pcm[i] *= gain;
             pcm[pcm.len - 1 - i] *= gain;
+        }
+
+        if (timings) |st| {
+            const now = std.Io.Clock.awake.now(self.io);
+            st.dac_decode_ms = @as(f64, @floatFromInt(t_dac_start.durationTo(now).nanoseconds)) / 1e6;
+            st.total_ms = @as(f64, @floatFromInt(t_total_start.durationTo(now).nanoseconds)) / 1e6;
+            st.n_frames = n_frames;
         }
 
         return .{
@@ -3482,6 +4301,9 @@ pub const HiggsTtsV3 = struct {
         texts: []const []const u8,
         opts: SynthesizeOptions,
     ) ![]SynthesizeResult {
+        try opts.ablation.validate(self.layers.len);
+        try opts.mlp_reuse.validate(self.layers.len);
+        try higgs_tts_ablation.validateVoiceCacheOptions(opts.ablation, opts.fresh_only, opts.voice_cache_path);
         if (texts.len == 0) return allocator.alloc(SynthesizeResult, 0);
 
         const results = try allocator.alloc(SynthesizeResult, texts.len);
@@ -3532,21 +4354,33 @@ pub const HiggsTtsV3 = struct {
         const B = texts.len;
         std.debug.assert(B >= 2 and B <= MAX_BATCH);
 
+        try opts.ablation.validate(self.layers.len);
+        try opts.mlp_reuse.validate(self.layers.len);
+        try higgs_tts_ablation.validateVoiceCacheOptions(opts.ablation, opts.fresh_only, opts.voice_cache_path);
+
+        const timings = opts.stage_timings;
+        const t_total_start: std.Io.Timestamp = if (timings != null) std.Io.Clock.awake.now(self.io) else undefined;
+        if (timings) |st| st.* = .{};
+
         const mid_gate_bits: u32 = if (self.layers.len > 4)
             self.layers[4].gate_proj.bits
         else
             self.layers[0].gate_proj.bits;
         const model_bits: u32 = @as(u32, self.layers[0].q_proj.bits) | (mid_gate_bits << 8);
+        const geom_hash = self.computeGeomHash();
         var cache_hit = false;
         var cached_prefix_len: usize = 0;
+        const allow_vcache = !opts.fresh_only and !opts.ablation.isActive();
 
-        if (opts.voice_cache_path) |cache_path| {
-            if (VoicePrefixCache.readHeader(self.io, cache_path, model_bits, self.config)) |hdr| {
-                cache_hit = true;
-                cached_prefix_len = hdr.prefix_len;
-            } else |err| switch (err) {
-                error.FileNotFound => {},
-                else => return err,
+        if (allow_vcache) {
+            if (opts.voice_cache_path) |cache_path| {
+                if (VoicePrefixCache.readHeader(self.io, cache_path, model_bits, self.config, geom_hash)) |hdr| {
+                    cache_hit = true;
+                    cached_prefix_len = hdr.prefix_len;
+                } else |err| switch (err) {
+                    error.FileNotFound => {},
+                    else => return err,
+                }
             }
         }
 
@@ -3599,13 +4433,14 @@ pub const HiggsTtsV3 = struct {
         var rope = try conformer.RopeTable.init(allocator, max_seq, self.config.head_dim, self.config.rope_theta);
         defer rope.deinit(allocator);
 
-        var gpu = try MetalBatchRuntime.init(allocator, self, &rope, max_seq, B);
+        const mctx = try self.getOrInitMetalCtx();
+        var gpu = try MetalBatchRuntime.initWithCtx(mctx, self, &rope, max_seq, B, opts.mlp_reuse.isActive());
         defer gpu.deinit();
 
-        var scratch = try ScratchBuffers.init(allocator, self.config, max_seq);
+        var scratch = try ScratchBuffers.initWithMaxIntermediate(allocator, self.config, self.max_intermediate_size, max_seq);
         defer scratch.deinit(allocator);
 
-        var batch_scratch = try PrefillBatchScratch.init(allocator, self.config);
+        var batch_scratch = try PrefillBatchScratch.init(allocator, self.config, self.max_intermediate_size);
         defer batch_scratch.deinit(allocator);
 
         self.pool.beginBurst();
@@ -3646,11 +4481,13 @@ pub const HiggsTtsV3 = struct {
                         }
                     }
                 }
-                self.forwardPrefillBatch(pos, chunk, &rope, &kv0, &batch_scratch, scratch.scores);
+                self.forwardPrefillBatch(pos, chunk, &rope, &kv0, &batch_scratch, scratch.scores, opts.ablation);
                 pos += chunk;
             }
-            if (opts.voice_cache_path) |cache_path| {
-                try VoicePrefixCache.saveFromKv(self.io, cache_path, model_bits, &kv0, prefix_len);
+            if (allow_vcache) {
+                if (opts.voice_cache_path) |cache_path| {
+                    try VoicePrefixCache.saveFromKv(self.io, cache_path, model_bits, geom_hash, &kv0, prefix_len);
+                }
             }
         }
 
@@ -3670,6 +4507,11 @@ pub const HiggsTtsV3 = struct {
                 }
             }
         }
+        const t_vcache_end: std.Io.Timestamp = if (timings) |st| blk: {
+            const now = std.Io.Clock.awake.now(self.io);
+            st.vcache_load_ms = @as(f64, @floatFromInt(t_total_start.durationTo(now).nanoseconds)) / 1e6;
+            break :blk now;
+        } else undefined;
 
         // 2. Lockstep batched GPU suffix prefill across all B tracks
         var max_suf_len: usize = 0;
@@ -3687,7 +4529,7 @@ pub const HiggsTtsV3 = struct {
                 self.embed_tokens.lookupRow(@as(usize, suffix_tokens[b][s_idx]), gpu.hiddenSlot(b));
                 pos_arr[b] = @intCast(prefix_len + s_idx);
             }
-            try self.forwardStepAndAudioHeadBatchGpu(pos_arr, &gpu);
+            try self.forwardStepAndAudioHeadBatchGpu(pos_arr, &gpu, opts.ablation, null, 0, @splat(false), @splat(false));
             for (0..B) |b| {
                 if (t == suffix_tokens[b].len - 1) {
                     @memcpy(step0_logits[b * gpu.logits_len ..][0..gpu.logits_len], gpu.logitsSlot(b));
@@ -3696,6 +4538,10 @@ pub const HiggsTtsV3 = struct {
         }
         for (0..B) |b| {
             @memcpy(gpu.logitsSlot(b), step0_logits[b * gpu.logits_len ..][0..gpu.logits_len]);
+        }
+        if (timings) |st| {
+            const now = std.Io.Clock.awake.now(self.io);
+            st.suffix_prefill_ms = @as(f64, @floatFromInt(t_vcache_end.durationTo(now).nanoseconds)) / 1e6;
         }
 
         // 3. Unified batched autoregressive decode loop
@@ -3713,7 +4559,13 @@ pub const HiggsTtsV3 = struct {
         var finished: [MAX_BATCH]bool = @splat(false);
         var cur_codes: [MAX_BATCH][NUM_CODEBOOKS]u32 = undefined;
 
+        const mlp_reuse_active = opts.mlp_reuse.isActive();
+        var mlp_reuse_state = higgs_tts_mlp_reuse.MlpReuseState.init(opts.mlp_reuse);
+        mlp_reuse_state.setPrefill(false);
+
         for (0..max_decode_steps) |step| {
+            mlp_reuse_state.setStep(@intCast(step));
+            const t_step_host_start: std.Io.Timestamp = if (timings != null) std.Io.Clock.awake.now(self.io) else undefined;
             var all_finished = true;
             for (0..B) |b| {
                 if (finished[b]) continue;
@@ -3769,7 +4621,13 @@ pub const HiggsTtsV3 = struct {
                     break;
                 }
             }
-            if (all_finished) break;
+            if (all_finished) {
+                if (timings) |st| {
+                    const now = std.Io.Clock.awake.now(self.io);
+                    st.decode_host_sample_ms += @as(f64, @floatFromInt(t_step_host_start.durationTo(now).nanoseconds)) / 1e6;
+                }
+                break;
+            }
 
             if (step + 1 < max_decode_steps) {
                 var pos_arr: [MAX_BATCH]u32 = @splat(0);
@@ -3781,9 +4639,24 @@ pub const HiggsTtsV3 = struct {
                         pos_arr[b] = @intCast(prompt_lens[b]);
                     }
                 }
-                try self.forwardStepAndAudioHeadBatchGpu(pos_arr, &gpu);
+                const t_gpu_start: std.Io.Timestamp = if (timings) |st| blk: {
+                    const now = std.Io.Clock.awake.now(self.io);
+                    st.decode_host_sample_ms += @as(f64, @floatFromInt(t_step_host_start.durationTo(now).nanoseconds)) / 1e6;
+                    break :blk now;
+                } else undefined;
+                const mrs_ptr: ?*higgs_tts_mlp_reuse.MlpReuseState = if (mlp_reuse_active) &mlp_reuse_state else null;
+                try self.forwardStepAndAudioHeadBatchGpu(pos_arr, &gpu, opts.ablation, mrs_ptr, @intCast(step), eos_seen, finished);
+                if (timings) |st| {
+                    const now = std.Io.Clock.awake.now(self.io);
+                    st.decode_gpu_ms += @as(f64, @floatFromInt(t_gpu_start.durationTo(now).nanoseconds)) / 1e6;
+                    st.gpu_steps += 1;
+                }
+            } else if (timings) |st| {
+                const now = std.Io.Clock.awake.now(self.io);
+                st.decode_host_sample_ms += @as(f64, @floatFromInt(t_step_host_start.durationTo(now).nanoseconds)) / 1e6;
             }
         }
+        const t_dac_start: std.Io.Timestamp = if (timings != null) std.Io.Clock.awake.now(self.io) else undefined;
 
         // 4. Revert delay pattern + parallel DAC decode + 5 ms fade-in/out per track
         const DacDecodeCtx = struct {
@@ -3877,12 +4750,20 @@ pub const HiggsTtsV3 = struct {
             return err;
         }
 
+        var total_frames: usize = 0;
         for (0..B) |b| {
             out_results[b] = .{
                 .pcm = dac_ctx.track_pcm[b].?,
                 .sample_rate = dac_decoder.SAMPLE_RATE,
                 .n_frames = dac_ctx.track_n_frames[b],
             };
+            total_frames += dac_ctx.track_n_frames[b];
+        }
+        if (timings) |st| {
+            const now = std.Io.Clock.awake.now(self.io);
+            st.dac_decode_ms = @as(f64, @floatFromInt(t_dac_start.durationTo(now).nanoseconds)) / 1e6;
+            st.total_ms = @as(f64, @floatFromInt(t_total_start.durationTo(now).nanoseconds)) / 1e6;
+            st.n_frames = total_frames;
         }
     }
 };
@@ -4243,6 +5124,10 @@ test "higgs_tts_v3: VoicePrefixCache save/load roundtrip and bits validation" {
     const max_seq: usize = 8;
     const prefix_len: usize = 5;
 
+    const full_geom = VoicePrefixCache.computeGeomHash(cfg, &.{ 9728, 9728 });
+    const pruned_geom = VoicePrefixCache.computeGeomHash(cfg, &.{ 9728, 7680 });
+    try std.testing.expect(full_geom != pruned_geom);
+
     var kv_src = try KvCache.init(alloc, cfg, max_seq);
     defer kv_src.deinit(alloc);
     for (kv_src.k, 0..) |*v, i| v.* = @floatFromInt(@as(i32, @intCast(i % 97)) - 48);
@@ -4251,17 +5136,24 @@ test "higgs_tts_v3: VoicePrefixCache save/load roundtrip and bits validation" {
     const cache_path = "/tmp/z_infer_test_voice_prefix_cache.vcache";
     defer std.Io.Dir.cwd().deleteFile(std.testing.io, cache_path) catch {};
 
-    try VoicePrefixCache.saveFromKv(std.testing.io, cache_path, 6, &kv_src, prefix_len);
+    try VoicePrefixCache.saveFromKv(std.testing.io, cache_path, 6, full_geom, &kv_src, prefix_len);
 
-    // Mismatched bits must fail
+    // Mismatched bits must fail closed
     try std.testing.expectError(
         error.InvalidVoiceCache,
-        VoicePrefixCache.readHeader(std.testing.io, cache_path, 4, cfg),
+        VoicePrefixCache.readHeader(std.testing.io, cache_path, 4, cfg, full_geom),
     );
 
-    const hdr = try VoicePrefixCache.readHeader(std.testing.io, cache_path, 6, cfg);
+    // Mismatched layer geometry (e.g. unpruned cache loaded into pruned model) must fail closed
+    try std.testing.expectError(
+        error.InvalidVoiceCache,
+        VoicePrefixCache.readHeader(std.testing.io, cache_path, 6, cfg, pruned_geom),
+    );
+
+    const hdr = try VoicePrefixCache.readHeader(std.testing.io, cache_path, 6, cfg, full_geom);
     try std.testing.expectEqual(@as(u32, 6), hdr.bits);
     try std.testing.expectEqual(@as(u32, prefix_len), hdr.prefix_len);
+    try std.testing.expectEqual(full_geom, hdr.geom_hash);
 
     var kv_dst = try KvCache.init(alloc, cfg, max_seq);
     defer kv_dst.deinit(alloc);
@@ -4278,6 +5170,27 @@ test "higgs_tts_v3: VoicePrefixCache save/load roundtrip and bits validation" {
             }
         }
     }
+
+    // Legacy VERSION 1 cache must fail closed with error.InvalidVoiceCache
+    const v1_path = "/tmp/z_infer_test_voice_prefix_cache_v1.vcache";
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, v1_path) catch {};
+    {
+        const f = try std.Io.Dir.cwd().createFile(std.testing.io, v1_path, .{ .truncate = true });
+        defer f.close(std.testing.io);
+        var v1_hdr: [32]u8 = undefined;
+        @memcpy(v1_hdr[0..8], &VoicePrefixCache.MAGIC);
+        std.mem.writeInt(u32, v1_hdr[8..12], 1, .little);
+        std.mem.writeInt(u32, v1_hdr[12..16], 6, .little);
+        std.mem.writeInt(u32, v1_hdr[16..20], @intCast(cfg.n_layers), .little);
+        std.mem.writeInt(u32, v1_hdr[20..24], @intCast(cfg.n_kv_heads), .little);
+        std.mem.writeInt(u32, v1_hdr[24..28], @intCast(cfg.head_dim), .little);
+        std.mem.writeInt(u32, v1_hdr[28..32], @intCast(prefix_len), .little);
+        try f.writePositionalAll(std.testing.io, &v1_hdr, 0);
+    }
+    try std.testing.expectError(
+        error.InvalidVoiceCache,
+        VoicePrefixCache.readHeader(std.testing.io, v1_path, 6, cfg, full_geom),
+    );
 }
 
 test "higgs_tts_v3: initFromDir on real Higgs Audio v3 4B 6-bit checkpoint" {
@@ -4441,7 +5354,7 @@ test "higgs_tts_v3: forwardStepAndAudioHeadBatchGpu (B=2) parity vs single-strea
 
     try model.forwardStepAndAudioHeadGpu(0, &gpu0);
     try model.forwardStepAndAudioHeadGpu(0, &gpu1);
-    try model.forwardStepAndAudioHeadBatchGpu(@splat(0), &gpu_batch);
+    try model.forwardStepAndAudioHeadBatchGpu(@splat(0), &gpu_batch, .{}, null, 0, @splat(false), @splat(false));
 
     // Step 1
     model.accumulateAudioFeedback(t0_c1, gpu0.hidden_slice);
@@ -4451,10 +5364,372 @@ test "higgs_tts_v3: forwardStepAndAudioHeadBatchGpu (B=2) parity vs single-strea
 
     try model.forwardStepAndAudioHeadGpu(1, &gpu0);
     try model.forwardStepAndAudioHeadGpu(1, &gpu1);
-    try model.forwardStepAndAudioHeadBatchGpu(.{ 1, 1, 0, 0, 0, 0, 0, 0 }, &gpu_batch);
+    try model.forwardStepAndAudioHeadBatchGpu(.{ 1, 1, 0, 0, 0, 0, 0, 0 }, &gpu_batch, .{}, null, 1, @splat(false), @splat(false));
 
     const cos0 = cosineSim(gpu_batch.logitsSlot(0), gpu0.logits_slice);
     const cos1 = cosineSim(gpu_batch.logitsSlot(1), gpu1.logits_slice);
     try std.testing.expect(cos0 >= 0.999);
     try std.testing.expect(cos1 >= 0.999);
+}
+
+const TestSynthLinear = struct {
+    weights: []u32,
+    scales: []u16,
+    biases: []u16,
+    lin: MlxAffineLinear,
+
+    fn init(allocator: std.mem.Allocator, rows: usize, cols: usize, seed: u64) !TestSynthLinear {
+        const group_size: usize = 64;
+        const words_per_row = cols / 8;
+        const groups_per_row = cols / group_size;
+
+        const weights = try allocator.alloc(u32, rows * words_per_row);
+        errdefer allocator.free(weights);
+        const scales = try allocator.alloc(u16, rows * groups_per_row);
+        errdefer allocator.free(scales);
+        const biases = try allocator.alloc(u16, rows * groups_per_row);
+        errdefer allocator.free(biases);
+
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        for (weights) |*w| w.* = rng.int(u32);
+        const scale_bf16: u16 = @truncate(@as(u32, @bitCast(@as(f32, 0.02))) >> 16);
+        const bias_bf16: u16 = @truncate(@as(u32, @bitCast(@as(f32, -0.15))) >> 16);
+        @memset(scales, scale_bf16);
+        @memset(biases, bias_bf16);
+
+        return .{
+            .weights = weights,
+            .scales = scales,
+            .biases = biases,
+            .lin = .{
+                .weight_u32 = @ptrCast(weights.ptr),
+                .scales_bf16 = @ptrCast(scales.ptr),
+                .biases_bf16 = @ptrCast(biases.ptr),
+                .rows = rows,
+                .cols = cols,
+                .group_size = group_size,
+                .bits = 4,
+            },
+        };
+    }
+
+    fn deinit(self: *TestSynthLinear, allocator: std.mem.Allocator) void {
+        allocator.free(self.weights);
+        allocator.free(self.scales);
+        allocator.free(self.biases);
+    }
+};
+
+test "higgs_tts_v3: mlp_reuse stride=1 parity and stride=2 KV invariant" {
+    const allocator = std.testing.allocator;
+    const cfg = HiggsV3Config{
+        .n_layers = 2,
+        .hidden_size = 64,
+        .intermediate_size = 64,
+        .n_heads = 2,
+        .n_kv_heads = 2,
+        .head_dim = 32,
+        .group_size = 64,
+        .vocab_size = 16,
+        .num_codebooks = 8,
+        .audio_vocab_size = 16,
+    };
+
+    var q0 = try TestSynthLinear.init(allocator, 64, 64, 101);
+    defer q0.deinit(allocator);
+    var k0 = try TestSynthLinear.init(allocator, 64, 64, 102);
+    defer k0.deinit(allocator);
+    var v0 = try TestSynthLinear.init(allocator, 64, 64, 103);
+    defer v0.deinit(allocator);
+    var o0 = try TestSynthLinear.init(allocator, 64, 64, 104);
+    defer o0.deinit(allocator);
+    var gate0 = try TestSynthLinear.init(allocator, 64, 64, 105);
+    defer gate0.deinit(allocator);
+    var up0 = try TestSynthLinear.init(allocator, 64, 64, 106);
+    defer up0.deinit(allocator);
+    var down0 = try TestSynthLinear.init(allocator, 64, 64, 107);
+    defer down0.deinit(allocator);
+
+    var q1 = try TestSynthLinear.init(allocator, 64, 64, 201);
+    defer q1.deinit(allocator);
+    var k1 = try TestSynthLinear.init(allocator, 64, 64, 202);
+    defer k1.deinit(allocator);
+    var v1 = try TestSynthLinear.init(allocator, 64, 64, 203);
+    defer v1.deinit(allocator);
+    var o1 = try TestSynthLinear.init(allocator, 64, 64, 204);
+    defer o1.deinit(allocator);
+    var gate1 = try TestSynthLinear.init(allocator, 64, 64, 205);
+    defer gate1.deinit(allocator);
+    var up1 = try TestSynthLinear.init(allocator, 64, 64, 206);
+    defer up1.deinit(allocator);
+    var down1 = try TestSynthLinear.init(allocator, 64, 64, 207);
+    defer down1.deinit(allocator);
+
+    const ones64 = try allocator.alloc(f32, 64);
+    defer allocator.free(ones64);
+    @memset(ones64, 1.0);
+    const ones32 = try allocator.alloc(f32, 32);
+    defer allocator.free(ones32);
+    @memset(ones32, 1.0);
+
+    var layers = [2]TransformerLayer{
+        .{
+            .input_layernorm = ones64,
+            .post_attention_layernorm = ones64,
+            .q_norm = ones32,
+            .k_norm = ones32,
+            .q_proj = q0.lin,
+            .k_proj = k0.lin,
+            .v_proj = v0.lin,
+            .o_proj = o0.lin,
+            .gate_proj = gate0.lin,
+            .up_proj = up0.lin,
+            .down_proj = down0.lin,
+            .intermediate_size = 64,
+        },
+        .{
+            .input_layernorm = ones64,
+            .post_attention_layernorm = ones64,
+            .q_norm = ones32,
+            .k_norm = ones32,
+            .q_proj = q1.lin,
+            .k_proj = k1.lin,
+            .v_proj = v1.lin,
+            .o_proj = o1.lin,
+            .gate_proj = gate1.lin,
+            .up_proj = up1.lin,
+            .down_proj = down1.lin,
+            .intermediate_size = 64,
+        },
+    };
+
+    var pool: kernels.ThreadPool = undefined;
+    try pool.init(std.testing.io, 1);
+    defer pool.deinit();
+
+    var model: HiggsTtsV3 = undefined;
+    model.config = cfg;
+    model.layers = &layers;
+    model.max_intermediate_size = 64;
+    model.pool = &pool;
+
+    const max_seq: usize = 4;
+    var rope = try conformer.RopeTable.init(allocator, max_seq, cfg.head_dim, cfg.rope_theta);
+    defer rope.deinit(allocator);
+
+    // 1. Baseline (null mlp_reuse_state) vs stride=1 (must be bit-for-bit identical)
+    var kv_base = try KvCache.init(allocator, cfg, max_seq);
+    defer kv_base.deinit(allocator);
+    var s_base = try ScratchBuffers.init(allocator, cfg, max_seq);
+    defer s_base.deinit(allocator);
+
+    var kv_s1 = try KvCache.init(allocator, cfg, max_seq);
+    defer kv_s1.deinit(allocator);
+    var s_s1 = try ScratchBuffers.init(allocator, cfg, max_seq);
+    defer s_s1.deinit(allocator);
+
+    var mrs_s1 = higgs_tts_mlp_reuse.MlpReuseState.init(.{ .reuse_layer_mask = 0b11, .stride = 1 });
+    mrs_s1.setPrefill(false);
+    const cache_s1_flat = try allocator.alloc(f32, 2 * cfg.hidden_size);
+    defer allocator.free(cache_s1_flat);
+    var cache_s1 = [2][]f32{ cache_s1_flat[0..64], cache_s1_flat[64..128] };
+
+    for (0..3) |step| {
+        for (0..cfg.hidden_size) |i| {
+            const v = @sin(@as(f32, @floatFromInt(i + 1 + step * 7)) * 0.19);
+            s_base.hidden[i] = v;
+            s_s1.hidden[i] = v;
+        }
+        model.forwardStepObservedWithMlpReuse(step, &rope, &kv_base, &s_base, null, .{}, null, null, @intCast(step), false);
+        model.forwardStepObservedWithMlpReuse(step, &rope, &kv_s1, &s_s1, null, .{}, &mrs_s1, &cache_s1, @intCast(step), false);
+        try std.testing.expectEqualSlices(f32, s_base.hidden, s_s1.hidden);
+    }
+
+    // 2. stride=2: KV is written on every step even when MLP delta is reused
+    var kv_s2 = try KvCache.init(allocator, cfg, max_seq);
+    defer kv_s2.deinit(allocator);
+    @memset(kv_s2.k, 0);
+    @memset(kv_s2.v, 0);
+    var s_s2 = try ScratchBuffers.init(allocator, cfg, max_seq);
+    defer s_s2.deinit(allocator);
+
+    var mrs_s2 = higgs_tts_mlp_reuse.MlpReuseState.init(.{
+        .reuse_layer_mask = 0b11,
+        .stride = 2,
+        .max_reuse_stride = 3,
+    });
+    mrs_s2.setPrefill(false);
+    const cache_s2_flat = try allocator.alloc(f32, 2 * cfg.hidden_size);
+    defer allocator.free(cache_s2_flat);
+    var cache_s2 = [2][]f32{ cache_s2_flat[0..64], cache_s2_flat[64..128] };
+
+    // Step 0: both layers compute MLP and populate cache
+    for (0..cfg.hidden_size) |i| s_s2.hidden[i] = @sin(@as(f32, @floatFromInt(i + 1)) * 0.19);
+    model.forwardStepObservedWithMlpReuse(0, &rope, &kv_s2, &s_s2, null, .{}, &mrs_s2, &cache_s2, 0, false);
+    try std.testing.expect(mrs_s2.has_cache[0][0]);
+    try std.testing.expect(mrs_s2.has_cache[0][1]);
+    try std.testing.expectEqual(@as(u32, 0), mrs_s2.stale_steps[0][0]);
+    try std.testing.expectEqual(@as(u32, 0), mrs_s2.stale_steps[0][1]);
+
+    // Step 1: layer 0 reuses ((1+0)%2 == 1), layer 1 computes ((1+1)%2 == 0)
+    for (0..cfg.hidden_size) |i| s_s2.hidden[i] = @sin(@as(f32, @floatFromInt(i + 8)) * 0.19);
+    model.forwardStepObservedWithMlpReuse(1, &rope, &kv_s2, &s_s2, null, .{}, &mrs_s2, &cache_s2, 1, false);
+    try std.testing.expectEqual(@as(u32, 1), mrs_s2.stale_steps[0][0]);
+    try std.testing.expectEqual(@as(u32, 0), mrs_s2.stale_steps[0][1]);
+
+    // KV invariant: layer 0 KV at pos=1 MUST have been written (non-zero) despite MLP reuse
+    var kv0_pos1_nonzero = false;
+    for (kv_s2.kAt(0, 0, 1)) |val| {
+        if (@as(f32, @floatCast(val)) != 0.0) {
+            kv0_pos1_nonzero = true;
+            break;
+        }
+    }
+    try std.testing.expect(kv0_pos1_nonzero);
+
+    // Step 2: layer 0 recomputes (stale -> 0), layer 1 reuses (stale -> 1)
+    for (0..cfg.hidden_size) |i| s_s2.hidden[i] = @sin(@as(f32, @floatFromInt(i + 15)) * 0.19);
+    model.forwardStepObservedWithMlpReuse(2, &rope, &kv_s2, &s_s2, null, .{}, &mrs_s2, &cache_s2, 2, false);
+    try std.testing.expectEqual(@as(u32, 0), mrs_s2.stale_steps[0][0]);
+    try std.testing.expectEqual(@as(u32, 1), mrs_s2.stale_steps[0][1]);
+
+    // KV invariant: layer 1 KV at pos=2 MUST have been written (non-zero) despite MLP reuse
+    var kv1_pos2_nonzero = false;
+    for (kv_s2.kAt(1, 0, 2)) |val| {
+        if (@as(f32, @floatCast(val)) != 0.0) {
+            kv1_pos2_nonzero = true;
+            break;
+        }
+    }
+    try std.testing.expect(kv1_pos2_nonzero);
+}
+
+test "higgs_tts_v3: mixed-geometry per-layer intermediate_size (128 vs 64)" {
+    const allocator = std.testing.allocator;
+    const cfg = HiggsV3Config{
+        .n_layers = 2,
+        .hidden_size = 64,
+        .intermediate_size = 128,
+        .n_heads = 2,
+        .n_kv_heads = 2,
+        .head_dim = 32,
+        .group_size = 64,
+        .vocab_size = 16,
+        .num_codebooks = 8,
+        .audio_vocab_size = 16,
+    };
+
+    // Layer 0: intermediate_size = 128; Layer 1: intermediate_size = 64
+    var q0 = try TestSynthLinear.init(allocator, 64, 64, 301);
+    defer q0.deinit(allocator);
+    var k0 = try TestSynthLinear.init(allocator, 64, 64, 302);
+    defer k0.deinit(allocator);
+    var v0 = try TestSynthLinear.init(allocator, 64, 64, 303);
+    defer v0.deinit(allocator);
+    var o0 = try TestSynthLinear.init(allocator, 64, 64, 304);
+    defer o0.deinit(allocator);
+    var gate0 = try TestSynthLinear.init(allocator, 128, 64, 305);
+    defer gate0.deinit(allocator);
+    var up0 = try TestSynthLinear.init(allocator, 128, 64, 306);
+    defer up0.deinit(allocator);
+    var down0 = try TestSynthLinear.init(allocator, 64, 128, 307);
+    defer down0.deinit(allocator);
+
+    var q1 = try TestSynthLinear.init(allocator, 64, 64, 401);
+    defer q1.deinit(allocator);
+    var k1 = try TestSynthLinear.init(allocator, 64, 64, 402);
+    defer k1.deinit(allocator);
+    var v1 = try TestSynthLinear.init(allocator, 64, 64, 403);
+    defer v1.deinit(allocator);
+    var o1 = try TestSynthLinear.init(allocator, 64, 64, 404);
+    defer o1.deinit(allocator);
+    var gate1 = try TestSynthLinear.init(allocator, 64, 64, 405);
+    defer gate1.deinit(allocator);
+    var up1 = try TestSynthLinear.init(allocator, 64, 64, 406);
+    defer up1.deinit(allocator);
+    var down1 = try TestSynthLinear.init(allocator, 64, 64, 407);
+    defer down1.deinit(allocator);
+
+    const ones64 = try allocator.alloc(f32, 64);
+    defer allocator.free(ones64);
+    @memset(ones64, 1.0);
+    const ones32 = try allocator.alloc(f32, 32);
+    defer allocator.free(ones32);
+    @memset(ones32, 1.0);
+
+    var layers = [2]TransformerLayer{
+        .{
+            .input_layernorm = ones64,
+            .post_attention_layernorm = ones64,
+            .q_norm = ones32,
+            .k_norm = ones32,
+            .q_proj = q0.lin,
+            .k_proj = k0.lin,
+            .v_proj = v0.lin,
+            .o_proj = o0.lin,
+            .gate_proj = gate0.lin,
+            .up_proj = up0.lin,
+            .down_proj = down0.lin,
+            .intermediate_size = 128,
+        },
+        .{
+            .input_layernorm = ones64,
+            .post_attention_layernorm = ones64,
+            .q_norm = ones32,
+            .k_norm = ones32,
+            .q_proj = q1.lin,
+            .k_proj = k1.lin,
+            .v_proj = v1.lin,
+            .o_proj = o1.lin,
+            .gate_proj = gate1.lin,
+            .up_proj = up1.lin,
+            .down_proj = down1.lin,
+            .intermediate_size = 64,
+        },
+    };
+
+    var pool: kernels.ThreadPool = undefined;
+    try pool.init(std.testing.io, 1);
+    defer pool.deinit();
+
+    var model: HiggsTtsV3 = undefined;
+    model.config = cfg;
+    model.layers = &layers;
+    model.max_intermediate_size = 128;
+    model.pool = &pool;
+
+    const max_seq: usize = 4;
+    var rope = try conformer.RopeTable.init(allocator, max_seq, cfg.head_dim, cfg.rope_theta);
+    defer rope.deinit(allocator);
+
+    var kv = try KvCache.init(allocator, cfg, max_seq);
+    defer kv.deinit(allocator);
+    var scratch = try ScratchBuffers.initWithMaxIntermediate(allocator, cfg, 128, max_seq);
+    defer scratch.deinit(allocator);
+
+    for (0..2) |pos| {
+        for (0..cfg.hidden_size) |i| {
+            scratch.hidden[i] = @cos(@as(f32, @floatFromInt(i + 1 + pos * 5)) * 0.13);
+        }
+        model.forwardStep(pos, &rope, &kv, &scratch);
+        var any_nonzero = false;
+        for (scratch.hidden) |v| {
+            try std.testing.expect(std.math.isFinite(v));
+            if (v != 0.0) any_nonzero = true;
+        }
+        try std.testing.expect(any_nonzero);
+    }
+
+    // Mixed geometry hash must differ from uniform [128, 128]
+    const mixed_hash = model.computeGeomHash();
+    const uniform_hash = VoicePrefixCache.computeGeomHash(cfg, &[_]usize{ 128, 128 });
+    try std.testing.expect(mixed_hash != uniform_hash);
+}
+
+test {
+    _ = @import("higgs_tts_analyze.zig");
+    _ = @import("higgs_tts_ablation.zig");
+    _ = @import("higgs_tts_mlp_reuse.zig");
+    _ = @import("../core/prune_safetensors.zig");
 }

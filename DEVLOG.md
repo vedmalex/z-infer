@@ -294,3 +294,72 @@
   - **Colab T4 AWQ калиброванные модели (`vedmalex/*` на HF):** `awq-4bit` (`32.08 с` warm), `draft-awq-2bit` (**`25.11 с` warm**, 100% речь, одобрено на слух), `mixed-awq` (3-bit MLP), `draft-awq-1.5bit` (12L Hessian 1-bit, `13.76 с`, граница порога).
   - **`z-infer serve` TTS API (`src/server/http.zig`, `src/main.zig`):** добавлены `POST /v1/audio/speech` и `POST /v1/audio/speech/batch` (`--tts-model`, `--voice-cache`, `--no-gpu`), проверены вживую на `B=4` (`104.68 с` за 4 сегмента = `26.21 с / сегм.`).
 - **Проверки (Zig `0.17.1`, `0426d8a`):** `zig build test --summary all` (**112/112 pass, 0 fail**), `zig build -Doptimize=ReleaseFast` (**exit 0**).
+
+## 2026-12-22 — Wave 11, проверка плана до PLAN_GATE
+
+HEAD `daf19d6cb76b4dcb3cf548c5a6562db5b86acb44`. Проверенные Git blob по `git hash-object` — `docs/WAVE11_PLAN.md` = `1ce772785b82b6087b410ffb2baf7444e34819ad`, `RISK_REGISTER.md` = `cfdf6d9971313bc172ced70790961cdfa2d37190`.
+
+- DeepSeek R12, `pi / openrouter/~deepseek/deepseek-flash-latest`, thinking high — PASS по исправлениям R11. Проверены W11-R8, §A/B/E и запрет U+FEFF. Координатор наблюдал 23 записи git status до и после, в отчёте R12 указано 20. Хэши документов совпали.
+- `codex / gpt-6.3-astra`, reasoningEffort low — FAIL по полноте плана. Два MEDIUM (§A/B, строки 43, 87–114) — сравнение целых коммитов смешивает float4, prefill и DAC, отсутствует разделение затрат dequant и CPU encode/submit/wait и итоговый критерий realtime. LOW (§G, строки 202–205, W11-R8) — три спорные фразы не помещаются в две фиксированные пары. Проверены `git diff --stat HEAD~ HEAD` и `src/core/metal.zig:1802–1806`.
+- Состояние PLAN. Исправления переданы Neon Low. Обе проверки повторяются на изменённой редакции. Сборок и замеров в этих раундах не было.
+
+## 2026-12-22 — Wave 11, повторная проверка плана
+
+HEAD `daf19d6cb76b4dcb3cf548c5a6562db5b86acb44`. По `git hash-object` план `1e96f3937694ba8f4493c06c7fd94b4c49680843`, реестр `ecf6625469dae71c9fb86a91f3007dc4d6564f2c`. До и после двух проверок совпали хэши и состав 24 записей git status.
+
+- `pi / openrouter/~deepseek/deepseek-flash-latest`, thinking high, R20 — PASS по двум LOW R19. Проверены сохранение трассы KV и отдельные серии для каждой длины контекста (§A/B).
+- `codex / gpt-6.3-astra`, reasoningEffort low — CONCERNS. Закрыты прежние замечания об изоляции float4, диагностике realtime и составе слепого пакета. Один LOW (§E, строка 174 и §G, строки 196–219). Ускорение при B=4 можно было зачесть при проверке качества только на B=1. Уточнение передано Neon Low.
+- PLAN, переход к PLAN_GATE ожидает обеих проверок новой редакции. Код и производительность не проверялись в этих раундах.
+
+## 2026-12-22 — Wave 11, PLAN → PLAN_GATE
+
+HEAD `daf19d6cb76b4dcb3cf548c5a6562db5b86acb44`. Оба ревью проверили план `afc0943090663310c1585552622c90f5975d3bb0` и реестр `ecf6625469dae71c9fb86a91f3007dc4d6564f2c`. Сверены git hash-object и git status --short, 24 записи без изменений.
+
+- `pi / openrouter/~deepseek/deepseek-flash-latest`, thinking high, R21 — PASS по последнему LOW (§E:174, §G:196–219). Скорость и качество засчитываются только при одинаковом B.
+- `codex / gpt-6.3-astra`, reasoningEffort low — PASS по плану, 0 открытых замечаний. Подтверждено, что +12% при B=4 с прослушиванием только B=1 недостаточно. Пакетный RTF не доказывает realtime при B=1.
+- Обновлены только сведения о состоянии согласования. Решение владельца ожидается, gate_verdict=null. Реализация и замеры не начаты. Полная интеграция BLOCKED до самодостаточной серверной ревизии.
+
+## 2026-12-22 — Wave 11, PLAN_GATE → IMPLEMENT
+
+- **Решение владельца:** `APPROVED` (переход `PLAN_GATE → IMPLEMENT` в `docs/WAVE11_PLAN.md`).
+- **Базовые SHA для W11-A:** `cd6fdae6104b5010f4a806c2100698bf8a7e4cf1` vs `daf19d6cb76b4dcb3cf548c5a6562db5b86acb44`.
+- **Изолированный стенд:** `src/w11_tts.zig` (`bc93a97acbec731a65d89ea075d789073d3f5a3cd1d968880771324c477bd684`) успешно собран в `ReleaseFast` для обеих ревизий в `$TMPDIR/z_infer_target/w11-a`.
+- **Отчёт замеров:** создан `docs/WAVE11_BENCHMARKS.md` с зафиксированными SHA-256 весов, конфигов, голосового референса и бинарников стенда.
+- **Трек G-0 (`PASS`):** создан `docs/WAVE11_EVAL_CORPUS.md` (`blob f9f83e4bbf4140b5e2786dc75ec80d4d989ea827`), канонический `SHA-256` 20 записей (`ID + TAB + текст + LF`, 4140 байт): `ff291cdfe1ca0e0a67cd756fd1668ed1ac21f45d12dd6332295d4e28ea08b520`.
+- **Трек W11-A (`PASS`, диагностический baseline):**
+  - `B=4` (`cd6fdae → daf19d6`): `awq-4bit` `240.04 s → 82.76 s` (**2.90×**, `IQR/med 0.50%`), `draft-awq-2bit` `337.64 s → 113.35 s` (**2.98×**, `IQR/med 1.23%`), Peak RSS `2.59 → 0.75 GiB`.
+  - `B=1` (`cd6fdae → daf19d6`): `awq-4bit` `123.48 s → 91.19 s` (`22.80 s/фразу`, `RTF 3.80`, `IQR/med 0.85%`), `draft-awq-2bit` `111.18 s → 101.76 s` (`25.44 s/фразу`, `RTF 4.24`). `float4` для `B=1`: `N/A`.
+  - Изолированный `float4` A/B (`B=4` на `daf19d6`): `awq-4bit` `265.06 s → 82.76 s` (**3.20×**), `draft-awq-2bit` `314.61 s → 113.35 s` (**2.78×**); `zero-spill = unknown`.
+  - Подробности в `docs/WAVE11_BENCHMARKS.md` §2.
+- **Треки W11-C, W11-B, W11-D, W11-E, W11-F, W11-G — реализация и Quality Gates (`PASS`):**
+  - `W11-C`: `src/models/higgs_tts_analyze.zig` (`higgs-tts-analyze/v1`, TF/free/both, телеметрия слоёв и FFN) + `ForwardObserver` в `higgs_tts_v3.zig`.
+  - `W11-B`: `src/core/metal_profile.zig`, `GPUStartTime`/`GPUEndTime`, микропробы GEMV/dequant/read, `bf16_matvec_batch` GPU parity `B=1..8` (`1024x2560` и `1023x2559`, `strict_1e-5=true`).
+  - `W11-D`: `src/models/higgs_tts_ablation.zig` (`AblationConfig`, `fresh_only`, fail-closed валидация `.vcache`).
+  - `W11-E`: `src/models/higgs_tts_mlp_reuse.zig` + `src/dst/tts_mlp_reuse_sim.zig` (Rule 8 DST: `50 seeds x 500 steps, 0 violations, xor_hash=0x735ffabac3bb7f13`) + `copy_f32` в `metal.zig`.
+  - `W11-F`: `src/core/prune_safetensors.zig` (`50 seeds` property-тест, group-aligned + channel-repack) + per-layer `intermediate_size` и `VoicePrefixCache v2` в `higgs_tts_v3.zig`.
+  - `W11-G`: `src/core/tts_eval.zig` (нормализация, WER/CER, DAG-детектор неоднозначности санскритских терминов, `spectral_sim`, golden тесты на 8 терминов).
+  - **Quality Gates:** `zig build dst` (0 violations на 4 симуляциях), `zig build test --summary all` (`138/138 tests passed`), `zig build release` (exit 0), `zig build -Doptimize=ReleaseFast` (exit 0). Temp `$TMPDIR/z_infer_target/w11-*` очищен.
+
+## 2026-12-22 — Wave 11, Perf Audit (Neon High) & DA_VERIFY (DeepSeek High)
+
+- **Perf Audit** (`vedmalex / gemini-4-neon`, `thought_level: high`, read-only) — **CONCERNS**:
+  - Hot path при выключенных флагах: `PASS` (0 оверхеда, 0 per-frame аллокаций).
+  - Локализована причина регрессии `draft-awq-2bit` в W11-A: `1 row/simdgroup` + шаг `lane * 16` (`64B`) → 2× больше L1 cache-line транзакций (`2.5–2.8 GB/s` на `B=4`). Прототип `4 rows/simdgroup + float4 x` на M1 показал **3.0× / 1.8×** на `B=1` и **4.1×–6.3×** на `B=4`.
+  - Дефекты: `H1` (`dispatchMatVec` не обновляет `last_cb_timings`), `M1` (error-path утечки в `pruneSafetensorsFile`), `M2` (неполное подключение `stage_timings` и `MlpReuseState`), `M3` (непроверенный `free_collector.oom`), `L1–L5` (полировка `ZIG_CHECKLIST.md`, `/tmp/` → `$TMPDIR`).
+- **DA_VERIFY** (`pi / openrouter/~deepseek/deepseek-flash-latest`, `thinking: high`, read-only) — **FAIL**:
+  - Подтверждены: `140/140 tests passed`, 4/4 DST (`0 violations`, `xor_hash=0x735ffabac3bb7f13`), `release` / `ReleaseFast` exit 0, 0 C/C++/Python/inline asm, все хэши G-0, W11-A и STT, `bf16_matvec_batch` `B=1..8` `strict_1e-5=true`.
+  - Причины `FAIL`: `W11-E` (`MlpReuseState`) не подключён в реальный forward `higgs_tts_v3.zig`, полевые замеры `W11-B/C/D/E/F/G` ещё не проведены (статус в DEVLOG должен быть `PARTIAL`/`BLOCKED`, а не `PASS`), число тестов `138/138` → `140/140`, `/tmp/` в тесте `prune_safetensors`, отсутствие top-level re-exports в `root.zig`.
+- **Wave 11 Multi-Row Metal (`4 rows/simdgroup + float4 x`, `batch4`/`batch8` split) + Fix Plan:**
+  - Исправлены `H1` (`dispatchMatVec` `last_cb_timings`), `M1` (error-path утечки в `pruneSafetensorsFile`), `M3` (`free_collector.oom`), `L1` (`#pragma unroll` в `micro_dequant_2bit`), `L2` (`u64` bitmask и `$TMPDIR` в `prune_safetensors`), `DA #14` (`root.zig` top-level re-exports).
+  - Quality Gates: `zig build dst` (0 violations), `zig build test --summary all` (`139/139 tests passed`), `zig build -Doptimize=ReleaseFast` (exit 0).
+  - Контрольный замер на Apple M1 (`24.0 s` PCM, 4 фразы набора A): `B=4 draft-awq-2bit` **`113.35 s → 38.82 s` (`RTF_agg = 1.62`, 2.92× vs `daf19d6`, 8.70× vs `cd6fdae`)**; `B=4 awq-4bit` **`82.76 s → 39.61 s` (`RTF_agg = 1.65`, 2.09× vs `daf19d6`, 6.06× vs `cd6fdae`)**; `B=1 draft-awq-2bit` **`101.76 s → 87.21 s` (`21.80 s/фразу`, `RTF = 3.63`)**. Temp `$TMPDIR/z_infer_target/w11-bench` очищен.
+- **DA_VERIFY R2** (`pi / openrouter/~deepseek/deepseek-flash-latest`, `thinking: high`, read-only, кодовый scope) — **CONCERNS** (`0 CRITICAL`, `0 HIGH`, `1 MEDIUM`, `6 LOW`):
+  - Все 6 пунктов Fix Plan (`H1`, `L1`, `M1`, `M3`, `L2`/`DA #11`, `DA #14`), multi-row 2/4-bit ядра + GPU parity (`B=1..8`, `rows=1023`), кэширование `MetalContext`, подключение `MlpReuseState` в CPU/GPU forward, `stage_timings` и `mixed-geometry` тест — **FIXED**.
+  - Подтверждено независимо: `zig build dst` (4/4 симуляции, 0 violations), `zig build test --summary all` (**143/143 tests passed** в чистой копии).
+  - Открытый **MEDIUM**: несинхронизированный lazy-init `cached_metal_ctx` в `HiggsTtsV3` при многопоточном доступе сервера (решается 3-state `std.atomic.Value(u8)` + `cmpxchgStrong` по `AGENTS.md`).
+  - Мелкие **LOW**: асимметрия `collector.oom` в `higgs_tts_analyze.zig`, `parsed.layer_idx >= 64` в `prune_safetensors.zig`.
+- **Закрытие DA_VERIFY R2 (1 MEDIUM + 2 LOW):**
+  - `src/models/higgs_tts_v3.zig`: потокобезопасный lazy-init `cached_metal_ctx` через 3-состояний `std.atomic.Value(u8)` + `cmpxchgStrong` + `spinLoopHint()`.
+  - `src/models/higgs_tts_analyze.zig`: проверка `collector.oom` после первичного прогона.
+  - `src/core/prune_safetensors.zig`: fail-closed `error.TooManyLayers` при `parsed.layer_idx >= 64`.
+  - **Quality Gates:** `zig build dst` (4/4, 0 violations), `zig build test --summary all` (`141/141 passed`), `zig build release` (exit 0), `zig build -Doptimize=ReleaseFast` (exit 0).
