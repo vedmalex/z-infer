@@ -16,6 +16,7 @@ const causal_lm = @import("../core/causal_lm.zig");
 const conformer = @import("../core/conformer.zig");
 const gguf = @import("../core/gguf.zig");
 const kernels = @import("../core/kernels.zig");
+const metal_gguf = @import("../core/metal_gguf.zig");
 
 const WeightMatrix = conformer.WeightMatrix;
 const PackedAct4 = kernels.PackedAct4;
@@ -457,36 +458,56 @@ pub const Qwen3AsrModel = struct {
             @memcpy(mel_in[m * t0 ..][0..t0], mel.data[m * mel.n_len ..][0..t0]);
         }
 
-        // 3x Conv2d(k=3, stride=2, pad=1, gelu=true)
+        // 3x Conv2d(k=3, stride=2, pad=1, gelu=true) + flatten [ds_hidden, h3, t_ds] -> [t_ds, ds_hidden * h3]
         const h1 = (n_mels + 1) / 2;
         const w1 = (t0 + 1) / 2;
-        const c1_out = try allocator.alloc(f32, ds_hidden * h1 * w1);
-        defer allocator.free(c1_out);
-        kernels.conv2dF32Parallel(self.pool, c1_out, mel_in, self.enc.conv1_w, self.enc.conv1_b, 1, n_mels, t0, ds_hidden, 3, 3, 2, 2, 1, 1, true);
-
         const h2 = (h1 + 1) / 2;
         const w2 = (w1 + 1) / 2;
-        const c2_out = try allocator.alloc(f32, ds_hidden * h2 * w2);
-        defer allocator.free(c2_out);
-        kernels.conv2dF32Parallel(self.pool, c2_out, c1_out, self.enc.conv2_w, self.enc.conv2_b, ds_hidden, h1, w1, ds_hidden, 3, 3, 2, 2, 1, 1, true);
-
         const h3 = (h2 + 1) / 2;
         const w3 = (w2 + 1) / 2;
-        const c3_out = try allocator.alloc(f32, ds_hidden * h3 * w3);
-        defer allocator.free(c3_out);
-        kernels.conv2dF32Parallel(self.pool, c3_out, c2_out, self.enc.conv3_w, self.enc.conv3_b, ds_hidden, h2, w2, ds_hidden, 3, 3, 2, 2, 1, 1, true);
-
         const t_ds = w3;
         const flat_dim = ds_hidden * h3;
 
-        // Flatten [ds_hidden, h3, t_ds] -> [t_ds, ds_hidden * h3]
         const flat = try allocator.alloc(f32, t_ds * flat_dim);
         defer allocator.free(flat);
-        for (0..t_ds) |t| {
-            const dst_row = flat[t * flat_dim ..][0..flat_dim];
-            for (0..ds_hidden) |c| {
-                for (0..h3) |f| {
-                    dst_row[c * h3 + f] = c3_out[(c * h3 + f) * t_ds + t];
+
+        var conv_gpu_ok = false;
+        if (ds_hidden % 32 == 0) {
+            if (metal_gguf.global()) |gpu| {
+                conv_gpu_ok = gpu.runQwen3ConvSubsampler(
+                    mel_in,
+                    flat,
+                    n_mels,
+                    t0,
+                    ds_hidden,
+                    self.enc.conv1_w,
+                    self.enc.conv1_b,
+                    self.enc.conv2_w,
+                    self.enc.conv2_b,
+                    self.enc.conv3_w,
+                    self.enc.conv3_b,
+                );
+            }
+        }
+        if (!conv_gpu_ok) {
+            const c1_out = try allocator.alloc(f32, ds_hidden * h1 * w1);
+            defer allocator.free(c1_out);
+            kernels.conv2dF32Parallel(self.pool, c1_out, mel_in, self.enc.conv1_w, self.enc.conv1_b, 1, n_mels, t0, ds_hidden, 3, 3, 2, 2, 1, 1, true);
+
+            const c2_out = try allocator.alloc(f32, ds_hidden * h2 * w2);
+            defer allocator.free(c2_out);
+            kernels.conv2dF32Parallel(self.pool, c2_out, c1_out, self.enc.conv2_w, self.enc.conv2_b, ds_hidden, h1, w1, ds_hidden, 3, 3, 2, 2, 1, 1, true);
+
+            const c3_out = try allocator.alloc(f32, ds_hidden * h3 * w3);
+            defer allocator.free(c3_out);
+            kernels.conv2dF32Parallel(self.pool, c3_out, c2_out, self.enc.conv3_w, self.enc.conv3_b, ds_hidden, h2, w2, ds_hidden, 3, 3, 2, 2, 1, 1, true);
+
+            for (0..t_ds) |t| {
+                const dst_row = flat[t * flat_dim ..][0..flat_dim];
+                for (0..ds_hidden) |c| {
+                    for (0..h3) |f| {
+                        dst_row[c * h3 + f] = c3_out[(c * h3 + f) * t_ds + t];
+                    }
                 }
             }
         }
@@ -519,8 +540,91 @@ pub const Qwen3AsrModel = struct {
         defer if (self.pool) |p| p.endBurst();
 
         // Linear conv_out: [t_ds, flat_dim] -> [t_ds, d_model]
-        const conv_out_packed = maybePackEnc(packed_act, flat, t_ds, flat_dim, self.enc.conv_out.needsPacked());
+        const conv_out_packed = maybePackEnc(packed_act, flat, t_ds, flat_dim, self.enc.conv_out.needsPackedFor(t_ds));
         self.enc.conv_out.matMul(self.pool, x, flat, conv_out_packed, t_ds, self.enc.conv_out_b);
+
+        // Fast 1-pass Metal GPU Audio Transformer encoder + post-LN + MLP projector
+        const enc_head_dim = d_model / self.hp.enc_n_heads;
+        if (t_ds >= 8 and enc_head_dim <= 256) {
+            if (metal_gguf.global()) |gpu| {
+                const layer_descs = try allocator.alloc(metal_gguf.Qwen3LayerDesc, self.enc.layers.len);
+                defer allocator.free(layer_descs);
+                var all_gpu_ok = true;
+                for (self.enc.layers, 0..) |layer, li| {
+                    const aq = layer.attn_q.toMetalDesc() orelse {
+                        all_gpu_ok = false;
+                        break;
+                    };
+                    const ak = layer.attn_k.toMetalDesc() orelse {
+                        all_gpu_ok = false;
+                        break;
+                    };
+                    const av = layer.attn_v.toMetalDesc() orelse {
+                        all_gpu_ok = false;
+                        break;
+                    };
+                    const ao = layer.attn_out.toMetalDesc() orelse {
+                        all_gpu_ok = false;
+                        break;
+                    };
+                    const f1 = layer.fc1.toMetalDesc() orelse {
+                        all_gpu_ok = false;
+                        break;
+                    };
+                    const f2 = layer.fc2.toMetalDesc() orelse {
+                        all_gpu_ok = false;
+                        break;
+                    };
+                    layer_descs[li] = .{
+                        .attn_ln_w = layer.attn_ln_w,
+                        .attn_ln_b = layer.attn_ln_b,
+                        .attn_q = aq,
+                        .attn_q_b = layer.attn_q_b,
+                        .attn_k = ak,
+                        .attn_k_b = layer.attn_k_b,
+                        .attn_v = av,
+                        .attn_v_b = layer.attn_v_b,
+                        .attn_out = ao,
+                        .attn_out_b = layer.attn_out_b,
+                        .ffn_ln_w = layer.ffn_ln_w,
+                        .ffn_ln_b = layer.ffn_ln_b,
+                        .fc1 = f1,
+                        .fc1_b = layer.fc1_b,
+                        .fc2 = f2,
+                        .fc2_b = layer.fc2_b,
+                    };
+                }
+                const p1_desc = self.enc.proj1.toMetalDesc();
+                const p2_desc = self.enc.proj2.toMetalDesc();
+                if (all_gpu_ok and p1_desc != null and p2_desc != null) {
+                    const audio_embs = try allocator.alloc(f32, t_ds * out_dim);
+                    errdefer allocator.free(audio_embs);
+                    const qcfg = metal_gguf.Qwen3EncConfig{
+                        .d_model = d_model,
+                        .ffn_dim = ffn_dim,
+                        .out_dim = out_dim,
+                        .n_heads = self.hp.enc_n_heads,
+                        .head_dim = enc_head_dim,
+                    };
+                    if (gpu.runQwen3Encoder(
+                        x,
+                        audio_embs,
+                        t_ds,
+                        qcfg,
+                        layer_descs,
+                        self.enc.ln_post_w,
+                        self.enc.ln_post_b,
+                        p1_desc.?,
+                        self.enc.proj1_b,
+                        p2_desc.?,
+                        self.enc.proj2_b,
+                    )) {
+                        return .{ .embs = audio_embs, .n_tokens = t_ds };
+                    }
+                    allocator.free(audio_embs);
+                }
+            }
+        }
 
         // Bidirectional Transformer encoder layers
         for (self.enc.layers) |layer| {
@@ -725,20 +829,22 @@ pub const Qwen3AsrModel = struct {
         }
 
         // Prefill prompt + audio embeddings
-        var logits = try lm.prefill(prompt_embs, prompt_len);
+        const logits = try lm.prefill(prompt_embs, prompt_len);
 
         const next_emb = try allocator.alloc(f32, hidden_dim);
         defer allocator.free(next_emb);
 
         const max_gen = @min(max_new_tokens, effective_max_seq - prompt_len);
+        const chunk_tok_start = out_tokens.items.len;
+        var next_tok = causal_lm.argmax(logits);
         for (0..max_gen) |step| {
-            const next_tok = causal_lm.argmax(logits);
             if (next_tok == self.hp.eos_token_id or next_tok == self.hp.im_end_id) break;
             try out_tokens.append(allocator, next_tok);
+            if (hasRepetitionLoop(out_tokens.items[chunk_tok_start..])) break;
 
             if (step + 1 < max_gen) {
                 lm.embedToken(next_tok, next_emb);
-                logits = try lm.decodeStep(next_emb);
+                next_tok = try lm.decodeStepArgmax(next_emb);
             }
         }
     }
@@ -1111,6 +1217,24 @@ fn loadDecoderWeights(
 // ============================================================================
 // 7. Internal SIMD Helpers
 // ============================================================================
+
+/// Repetition loop guard: returns true if a suffix of length `1..16` tokens
+/// repeats at least 4 times consecutively at the end of `tokens`.
+pub fn hasRepetitionLoop(tokens: []const u32) bool {
+    const n = tokens.len;
+    const max_period = @min(@as(usize, 16), n / 4);
+    var period: usize = 1;
+    while (period <= max_period) : (period += 1) {
+        const tail = tokens[n - period .. n];
+        if (std.mem.eql(u32, tokens[n - 2 * period .. n - period], tail) and
+            std.mem.eql(u32, tokens[n - 3 * period .. n - 2 * period], tail) and
+            std.mem.eql(u32, tokens[n - 4 * period .. n - 3 * period], tail))
+        {
+            return true;
+        }
+    }
+    return false;
+}
 
 inline fn fastExpScalar(x: f32) f32 {
     const v: [4]f32 = kernels.fastExp4(.{ x, 0.0, 0.0, 0.0 });
@@ -1500,4 +1624,18 @@ test "Qwen3AsrModel synthetic tiny end-to-end + 1t == 4t bitwise determinism" {
 
     try std.testing.expectEqualSlices(u32, r1.tokens, r4.tokens);
     try std.testing.expectEqualStrings(r1.text, r4.text);
+}
+
+test "qwen3_asr: hasRepetitionLoop detects suffix repeats of length 1..16 (>= 4x)" {
+    try std.testing.expect(!hasRepetitionLoop(&[_]u32{ 5, 5, 5 }));
+    try std.testing.expect(hasRepetitionLoop(&[_]u32{ 5, 5, 5, 5 }));
+    try std.testing.expect(hasRepetitionLoop(&[_]u32{ 1, 2, 3, 7, 8, 7, 8, 7, 8, 7, 8 }));
+    try std.testing.expect(!hasRepetitionLoop(&[_]u32{ 1, 2, 7, 8, 7, 8, 7, 8 }));
+
+    var p16: [64]u32 = undefined;
+    for (0..4) |rep| {
+        for (0..16) |k| p16[rep * 16 + k] = @intCast(100 + k);
+    }
+    try std.testing.expect(hasRepetitionLoop(&p16));
+    try std.testing.expect(!hasRepetitionLoop(p16[0..63]));
 }

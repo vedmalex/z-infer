@@ -15,6 +15,7 @@ const gguf = @import("../core/gguf.zig");
 const audio = @import("../core/audio.zig");
 const kernels = @import("../core/kernels.zig");
 const conformer = @import("../core/conformer.zig");
+const metal_gguf = @import("../core/metal_gguf.zig");
 
 const WeightMatrix = conformer.WeightMatrix;
 const RopeTable = conformer.RopeTable;
@@ -187,6 +188,25 @@ pub fn depthwiseConv2d(
     pad_h: usize,
     pad_w: usize,
 ) void {
+    depthwiseConv2dRange(out, in, weight, bias, in_h, in_w, k_h, k_w, stride_h, stride_w, pad_h, pad_w, 0, channels);
+}
+
+fn depthwiseConv2dRange(
+    out: []f32,
+    in: []const f32,
+    weight: []const f32,
+    bias: ?[]const f32,
+    in_h: usize,
+    in_w: usize,
+    k_h: usize,
+    k_w: usize,
+    stride_h: usize,
+    stride_w: usize,
+    pad_h: usize,
+    pad_w: usize,
+    c_start: usize,
+    c_end: usize,
+) void {
     std.debug.assert(stride_h > 0 and stride_w > 0);
     std.debug.assert(in_h + 2 * pad_h >= k_h);
     std.debug.assert(in_w + 2 * pad_w >= k_w);
@@ -197,7 +217,7 @@ pub fn depthwiseConv2d(
     const out_plane_size = out_h * out_w;
     const k_size = k_h * k_w;
 
-    for (0..channels) |c| {
+    for (c_start..c_end) |c| {
         const in_plane = in[c * in_plane_size .. (c + 1) * in_plane_size];
         const out_plane = out[c * out_plane_size .. (c + 1) * out_plane_size];
         const w_c = weight[c * k_size .. (c + 1) * k_size];
@@ -225,6 +245,75 @@ pub fn depthwiseConv2d(
             }
         }
     }
+}
+
+fn depthwiseConv2dParallel(
+    pool: ?*kernels.ThreadPool,
+    out: []f32,
+    in: []const f32,
+    weight: []const f32,
+    bias: ?[]const f32,
+    channels: usize,
+    in_h: usize,
+    in_w: usize,
+    k_h: usize,
+    k_w: usize,
+    stride_h: usize,
+    stride_w: usize,
+    pad_h: usize,
+    pad_w: usize,
+) void {
+    const tile: usize = 16;
+    if (pool) |p| {
+        if (p.n_workers > 0 and channels > tile) {
+            const Ctx = struct {
+                out: []f32,
+                in: []const f32,
+                weight: []const f32,
+                bias: ?[]const f32,
+                channels: usize,
+                in_h: usize,
+                in_w: usize,
+                k_h: usize,
+                k_w: usize,
+                stride_h: usize,
+                stride_w: usize,
+                pad_h: usize,
+                pad_w: usize,
+                next_c: std.atomic.Value(usize),
+            };
+            const worker = struct {
+                fn run(raw: *const anyopaque, _: usize, _: usize) void {
+                    const c: *Ctx = @ptrCast(@alignCast(@constCast(raw)));
+                    while (true) {
+                        const c0 = c.next_c.fetchAdd(tile, .monotonic);
+                        if (c0 >= c.channels) break;
+                        const c1 = @min(c0 + tile, c.channels);
+                        depthwiseConv2dRange(c.out, c.in, c.weight, c.bias, c.in_h, c.in_w, c.k_h, c.k_w, c.stride_h, c.stride_w, c.pad_h, c.pad_w, c0, c1);
+                    }
+                }
+            }.run;
+            var ctx = Ctx{
+                .out = out,
+                .in = in,
+                .weight = weight,
+                .bias = bias,
+                .channels = channels,
+                .in_h = in_h,
+                .in_w = in_w,
+                .k_h = k_h,
+                .k_w = k_w,
+                .stride_h = stride_h,
+                .stride_w = stride_w,
+                .pad_h = pad_h,
+                .pad_w = pad_w,
+                .next_c = .init(0),
+            };
+            p.dispatch(worker, @ptrCast(&ctx));
+            return;
+        }
+    }
+    depthwiseConv2dRange(out, in, weight, bias, in_h, in_w, k_h, k_w, stride_h, stride_w, pad_h, pad_w, 0, channels);
 }
 
 fn affineNormRows(
@@ -884,12 +973,122 @@ const DecState = struct {
     }
 };
 
+pub const MAX_DECODE_BATCH: usize = 8;
+
+const BatchDecState = struct {
+    cap_b: usize,
+    effective_max_seq: usize,
+
+    // Self-attention KV cache: [cap_b * dec_n_layers * dec_n_kv_heads * effective_max_seq * dec_head_dim]
+    self_k: []f32,
+    self_v: []f32,
+
+    // Reusable per-step batched scratch (0 allocations inside decodeStepBatch)
+    x: []f32, // [cap_b * dec_d_model]
+    norm: []f32, // [cap_b * dec_d_model]
+    q: []f32, // [cap_b * dec_d_model]
+    k_step: []f32, // [cap_b * dec_n_kv_heads * dec_head_dim]
+    v_step: []f32, // [cap_b * dec_n_kv_heads * dec_head_dim]
+    attn_out: []f32, // [cap_b * dec_d_model]
+    proj: []f32, // [cap_b * dec_d_model]
+    ff_gate: []f32, // [cap_b * dec_d_ff]
+    ff_up: []f32, // [cap_b * dec_d_ff]
+    logits: []f32, // [cap_b * vocab_size]
+    packed_act: []PackedAct4,
+
+    fn init(allocator: std.mem.Allocator, hp: CohereV2HParams, cap_b: usize) !BatchDecState {
+        std.debug.assert(cap_b >= 1 and cap_b <= MAX_DECODE_BATCH);
+        const eff_max = hp.effectiveMaxSeq();
+        const d_model: usize = hp.dec_d_model;
+        const d_ff: usize = hp.dec_d_ff;
+        const kv_dim: usize = @as(usize, hp.dec_n_kv_heads) * @as(usize, hp.dec_head_dim);
+        const slot_cache = try std.math.mul(usize, try std.math.mul(usize, hp.dec_n_layers, eff_max), kv_dim);
+        const cache_total = try std.math.mul(usize, cap_b, slot_cache);
+        const max_in_dim = @max(d_model, d_ff);
+        const n_chunks = (cap_b + 3) / 4;
+        const n_packed = n_chunks * (max_in_dim / 32);
+
+        const self_k = try allocator.alloc(f32, cache_total);
+        errdefer allocator.free(self_k);
+        const self_v = try allocator.alloc(f32, cache_total);
+        errdefer allocator.free(self_v);
+        const x = try allocator.alloc(f32, try std.math.mul(usize, cap_b, d_model));
+        errdefer allocator.free(x);
+        const norm = try allocator.alloc(f32, try std.math.mul(usize, cap_b, d_model));
+        errdefer allocator.free(norm);
+        const q = try allocator.alloc(f32, try std.math.mul(usize, cap_b, d_model));
+        errdefer allocator.free(q);
+        const k_step = try allocator.alloc(f32, try std.math.mul(usize, cap_b, kv_dim));
+        errdefer allocator.free(k_step);
+        const v_step = try allocator.alloc(f32, try std.math.mul(usize, cap_b, kv_dim));
+        errdefer allocator.free(v_step);
+        const attn_out = try allocator.alloc(f32, try std.math.mul(usize, cap_b, d_model));
+        errdefer allocator.free(attn_out);
+        const proj = try allocator.alloc(f32, try std.math.mul(usize, cap_b, d_model));
+        errdefer allocator.free(proj);
+        const ff_gate = try allocator.alloc(f32, try std.math.mul(usize, cap_b, d_ff));
+        errdefer allocator.free(ff_gate);
+        const ff_up = try allocator.alloc(f32, try std.math.mul(usize, cap_b, d_ff));
+        errdefer allocator.free(ff_up);
+        const logits = try allocator.alloc(f32, try std.math.mul(usize, cap_b, hp.vocab_size));
+        errdefer allocator.free(logits);
+        const packed_act: []PackedAct4 = if (n_packed > 0) try allocator.alloc(PackedAct4, n_packed) else &.{};
+        errdefer if (packed_act.len > 0) allocator.free(packed_act);
+
+        return .{
+            .cap_b = cap_b,
+            .effective_max_seq = eff_max,
+            .self_k = self_k,
+            .self_v = self_v,
+            .x = x,
+            .norm = norm,
+            .q = q,
+            .k_step = k_step,
+            .v_step = v_step,
+            .attn_out = attn_out,
+            .proj = proj,
+            .ff_gate = ff_gate,
+            .ff_up = ff_up,
+            .logits = logits,
+            .packed_act = packed_act,
+        };
+    }
+
+    fn deinit(self: *BatchDecState, allocator: std.mem.Allocator) void {
+        allocator.free(self.self_k);
+        allocator.free(self.self_v);
+        allocator.free(self.x);
+        allocator.free(self.norm);
+        allocator.free(self.q);
+        allocator.free(self.k_step);
+        allocator.free(self.v_step);
+        allocator.free(self.attn_out);
+        allocator.free(self.proj);
+        allocator.free(self.ff_gate);
+        allocator.free(self.ff_up);
+        allocator.free(self.logits);
+        if (self.packed_act.len > 0) allocator.free(self.packed_act);
+    }
+
+    fn maybePack(self: *BatchDecState, x_mat: []const f32, n_tokens: usize, in_dim: usize, needed: bool) ?[]const PackedAct4 {
+        if (!needed or in_dim % 32 != 0 or self.packed_act.len == 0) return null;
+        const n_blocks = in_dim / 32;
+        const n_chunks = (n_tokens + 3) / 4;
+        const count = n_chunks * n_blocks;
+        if (count > self.packed_act.len) return null;
+        kernels.quantizeMatrixPacked4(x_mat.ptr, self.packed_act.ptr, n_tokens, in_dim);
+        return self.packed_act[0..count];
+    }
+};
+
 // ============================================================================
 // 5. Public API: TranscribeOptions, TranscribeResult, CohereTranscribeModel
 // ============================================================================
 
 pub const TranscribeOptions = struct {
     max_tokens: ?u32 = null,
+    batch_size: usize = MAX_DECODE_BATCH,
+    lang: ?[]const u8 = null,
 };
 
 pub const TranscribeResult = struct {
@@ -921,6 +1120,9 @@ pub const CohereTranscribeModel = struct {
     dec_lm_head: WeightMatrix,
     dec_rope: RopeTable,
     dec_state: DecState,
+    batch_dec_state: ?BatchDecState = null,
+    gpu_dec: ?metal_gguf.CohereDecodeCtx = null,
+    gpu_dec_unsupported: bool = false,
 
     vocab: [][]u8,
     pool: *kernels.ThreadPool,
@@ -1245,10 +1447,13 @@ pub const CohereTranscribeModel = struct {
     }
 
     pub fn deinit(self: *CohereTranscribeModel) void {
+        if (self.gpu_dec) |*ctx| ctx.deinit();
+        self.gpu_dec = null;
         self.pool.deinit();
         self.allocator.destroy(self.pool);
         for (self.vocab) |tok| self.allocator.free(tok);
         self.allocator.free(self.vocab);
+        if (self.batch_dec_state) |*bds| bds.deinit(self.allocator);
         self.dec_state.deinit(self.allocator);
         self.dec_rope.deinit(self.allocator);
         self.allocator.free(self.dec_final_norm);
@@ -1301,19 +1506,264 @@ pub const CohereTranscribeModel = struct {
         };
     }
 
-    fn transcribeChunk(
+    const EncodedChunk = struct {
+        t_enc: usize,
+        cross_k: []f32,
+        cross_v: []f32,
+
+        fn deinit(self: *EncodedChunk, allocator: std.mem.Allocator) void {
+            if (self.cross_k.len > 0) allocator.free(self.cross_k);
+            if (self.cross_v.len > 0) allocator.free(self.cross_v);
+            self.t_enc = 0;
+            self.cross_k = &.{};
+            self.cross_v = &.{};
+        }
+    };
+
+    const SubChunkRef = struct {
+        owner_idx: usize,
+        pcm: []const f32,
+    };
+
+    fn ensureBatchDecState(self: *CohereTranscribeModel, need_b: usize) !*BatchDecState {
+        const cap = @max(@as(usize, 1), @min(need_b, MAX_DECODE_BATCH));
+        if (self.batch_dec_state) |*bds| {
+            if (bds.cap_b >= cap) return bds;
+        }
+        const next_state = try BatchDecState.init(self.allocator, self.hp, cap);
+        if (self.batch_dec_state) |*old| old.deinit(self.allocator);
+        self.batch_dec_state = next_state;
+        return &self.batch_dec_state.?;
+    }
+
+    fn buildPrompt(self: *const CohereTranscribeModel, prompt_buf: *[6]u32, lang: ?[]const u8) usize {
+        prompt_buf[0] = self.hp.decoder_start_token_id;
+        if (self.findToken("<|startofcontext|>")) |t_ctx| {
+            if (self.findToken("<|startoftranscript|>")) |t_sot| {
+                if (self.findToken("<|pnc|>")) |t_pnc| {
+                    if (self.findToken("<|verbatim|>")) |t_verb| {
+                        var lang_tok: ?u32 = null;
+                        if (lang) |code| {
+                            if (code.len > 0 and !std.mem.eql(u8, code, "auto")) {
+                                var tag_buf: [32]u8 = undefined;
+                                if (std.fmt.bufPrint(&tag_buf, "<|{s}|>", .{code})) |tag| {
+                                    lang_tok = self.findToken(tag);
+                                } else |_| {}
+                            }
+                        }
+                        const t_lang: u32 = lang_tok orelse
+                            if (self.hp.auto_language_token_id > 0 and self.hp.auto_language_token_id < self.hp.vocab_size)
+                                self.hp.auto_language_token_id
+                            else
+                                self.findToken("<|en|>") orelse t_verb;
+                        prompt_buf.* = .{ self.hp.decoder_start_token_id, t_ctx, t_sot, t_pnc, t_verb, t_lang };
+                        return 6;
+                    }
+                }
+            }
+        }
+        return 1;
+    }
+
+    fn prepareGpuDecoder(
+        self: *CohereTranscribeModel,
+        t_enc: usize,
+        cross_k: []const f32,
+        cross_v: []const f32,
+    ) bool {
+        if (self.gpu_dec_unsupported) return false;
+        if (self.hp.dec_head_dim > 128 or self.dec_layers.len > metal_gguf.MAX_GPU_DEC_LAYERS) {
+            self.gpu_dec_unsupported = true;
+            return false;
+        }
+        const gpu = metal_gguf.global() orelse return false;
+
+        if (self.gpu_dec == null) {
+            var layer_descs: [metal_gguf.MAX_GPU_DEC_LAYERS]metal_gguf.CohereDecLayerDesc = undefined;
+            const lm_head_desc = self.dec_lm_head.toMetalDesc() orelse {
+                self.gpu_dec_unsupported = true;
+                return false;
+            };
+            for (self.dec_layers, 0..) |*l, i| {
+                const aq = l.attn_q.toMetalDesc() orelse {
+                    self.gpu_dec_unsupported = true;
+                    return false;
+                };
+                const ak = l.attn_k.toMetalDesc() orelse {
+                    self.gpu_dec_unsupported = true;
+                    return false;
+                };
+                const av = l.attn_v.toMetalDesc() orelse {
+                    self.gpu_dec_unsupported = true;
+                    return false;
+                };
+                const ao = l.attn_out.toMetalDesc() orelse {
+                    self.gpu_dec_unsupported = true;
+                    return false;
+                };
+                const cq = l.cross_q.toMetalDesc() orelse {
+                    self.gpu_dec_unsupported = true;
+                    return false;
+                };
+                const co = l.cross_out.toMetalDesc() orelse {
+                    self.gpu_dec_unsupported = true;
+                    return false;
+                };
+                const fg = l.ffn_gate.toMetalDesc() orelse {
+                    self.gpu_dec_unsupported = true;
+                    return false;
+                };
+                const fu = l.ffn_up.toMetalDesc() orelse {
+                    self.gpu_dec_unsupported = true;
+                    return false;
+                };
+                const fd = l.ffn_down.toMetalDesc() orelse {
+                    self.gpu_dec_unsupported = true;
+                    return false;
+                };
+                layer_descs[i] = .{
+                    .attn_norm = l.attn_norm,
+                    .attn_q = aq,
+                    .attn_k = ak,
+                    .attn_v = av,
+                    .attn_out = ao,
+                    .self_q_norm = l.self_q_norm,
+                    .self_k_norm = l.self_k_norm,
+                    .cross_norm = l.cross_norm,
+                    .cross_q = cq,
+                    .cross_out = co,
+                    .cross_q_norm = l.cross_q_norm,
+                    .ffn_norm = l.ffn_norm,
+                    .ffn_gate = fg,
+                    .ffn_up = fu,
+                    .ffn_down = fd,
+                };
+            }
+            const dec_cfg = metal_gguf.CohereDecGpuConfig{
+                .n_layers = self.dec_layers.len,
+                .d_model = self.hp.dec_d_model,
+                .d_ff = self.hp.dec_d_ff,
+                .n_heads = self.hp.dec_n_heads,
+                .n_kv_heads = self.hp.dec_n_kv_heads,
+                .n_cross_kv_heads = self.hp.dec_cross_n_heads,
+                .head_dim = self.hp.dec_head_dim,
+                .vocab_size = self.hp.vocab_size,
+                .max_seq_len = self.dec_state.effective_max_seq,
+                .rms_norm_eps = self.hp.dec_rms_eps,
+            };
+            self.gpu_dec = gpu.initCohereDecodeCtx(
+                dec_cfg,
+                layer_descs[0..self.dec_layers.len],
+                self.dec_final_norm,
+                lm_head_desc,
+                self.dec_rope.cos_buf,
+                self.dec_rope.sin_buf,
+            );
+            if (self.gpu_dec == null) {
+                self.gpu_dec_unsupported = true;
+                return false;
+            }
+        }
+
+        if (self.gpu_dec) |*ctx| {
+            return gpu.uploadCohereCrossKv(ctx, t_enc, cross_k, cross_v);
+        }
+        return false;
+    }
+
+    /// Transcribe multiple 16 kHz mono PCM chunks using batched autoregressive decoding
+    /// (`B <= MAX_DECODE_BATCH` active chunks per step).
+    /// Produces bit-exact parity with sequential `transcribe()` on every chunk.
+    pub fn transcribeBatch(
         self: *CohereTranscribeModel,
         allocator: std.mem.Allocator,
-        pcm_chunk: []const f32,
+        chunks_pcm: []const []const f32,
         opts: TranscribeOptions,
-        out_tokens: *std.ArrayList(u32),
-    ) !void {
+    ) ![]TranscribeResult {
+        if (chunks_pcm.len == 0) {
+            return try allocator.alloc(TranscribeResult, 0);
+        }
+        if (chunks_pcm.len == 1) {
+            const results = try allocator.alloc(TranscribeResult, 1);
+            errdefer allocator.free(results);
+            results[0] = try self.transcribe(allocator, chunks_pcm[0], opts);
+            return results;
+        }
+
+        const chunk_samples: usize = @max(1, @as(usize, @intFromFloat(@round(self.hp.chunk_max_audio_clip_s * 16000.0))));
+        const eff_batch: usize = @max(@as(usize, 1), @min(opts.batch_size, MAX_DECODE_BATCH));
+
+        var sub_chunks: std.ArrayList(SubChunkRef) = .empty;
+        defer sub_chunks.deinit(self.allocator);
+
+        for (chunks_pcm, 0..) |pcm, owner_idx| {
+            var offset: usize = 0;
+            while (offset < pcm.len) {
+                const end = @min(offset + chunk_samples, pcm.len);
+                try sub_chunks.append(self.allocator, .{
+                    .owner_idx = owner_idx,
+                    .pcm = pcm[offset..end],
+                });
+                offset = end;
+            }
+        }
+
+        const token_lists = try self.allocator.alloc(std.ArrayList(u32), chunks_pcm.len);
+        for (token_lists) |*tl| tl.* = .empty;
+        defer {
+            for (token_lists) |*tl| tl.deinit(allocator);
+            self.allocator.free(token_lists);
+        }
+
+        if (sub_chunks.items.len > 0) {
+            self.pool.beginBurst();
+            defer self.pool.endBurst();
+
+            var start: usize = 0;
+            while (start < sub_chunks.items.len) {
+                const end = @min(start + eff_batch, sub_chunks.items.len);
+                const slice = sub_chunks.items[start..end];
+                if (slice.len == 1) {
+                    try self.transcribeChunk(allocator, slice[0].pcm, opts, &token_lists[slice[0].owner_idx]);
+                } else {
+                    try self.transcribeChunkBatch(allocator, slice, opts, token_lists);
+                }
+                start = end;
+            }
+        }
+
+        const results = try allocator.alloc(TranscribeResult, chunks_pcm.len);
+        var built: usize = 0;
+        errdefer {
+            for (results[0..built]) |*r| r.deinit(allocator);
+            allocator.free(results);
+        }
+
+        for (0..chunks_pcm.len) |i| {
+            const tokens_slice = try token_lists[i].toOwnedSlice(allocator);
+            errdefer allocator.free(tokens_slice);
+            const text = try self.detokenize(allocator, tokens_slice);
+            results[i] = .{
+                .text = text,
+                .tokens = tokens_slice,
+            };
+            built += 1;
+        }
+        return results;
+    }
+
+    fn encodeChunkForDecoder(
+        self: *CohereTranscribeModel,
+        pcm_chunk: []const f32,
+    ) !EncodedChunk {
         // 1. Log-Mel spectrogram -> frame-major [T, F] (directly [C=1, H=T, W=F] for conv2dF32)
         var mel_cfg = audio.MelConfig.nemo128(null);
         mel_cfg.n_mels = self.hp.n_mels;
         var mel = try audio.computeLogMel(self.allocator, pcm_chunk, mel_cfg);
         defer mel.deinit(self.allocator);
-        if (mel.n_frames == 0) return;
+        if (mel.n_frames == 0) {
+            return .{ .t_enc = 0, .cross_k = &.{}, .cross_v = &.{} };
+        }
 
         // Per-feature normalization (NeMo / Cohere `stt.frontend.normalize = per_feature`)
         if (mel.n_frames > 1) {
@@ -1342,9 +1792,11 @@ pub const CohereTranscribeModel = struct {
         // 2. Pre-Encode DW-separable Conv2d subsampling -> [T', enc_d_model]
         const enc_out = try self.runPreEncode(mel.data, mel.n_frames, mel.n_mels);
         defer self.allocator.free(enc_out.data);
-        if (enc_out.t_len == 0) return;
+        if (enc_out.t_len == 0) {
+            return .{ .t_enc = 0, .cross_k = &.{}, .cross_v = &.{} };
+        }
 
-        // 3. Conformer Encoder
+        // 3. Conformer Encoder (1-pass Metal GPU when available)
         try self.runEncoder(enc_out.data, enc_out.t_len);
 
         // Optional encoder -> decoder projection
@@ -1362,49 +1814,207 @@ pub const CohereTranscribeModel = struct {
         const cross_kv_dim: usize = @as(usize, self.hp.dec_cross_n_heads) * @as(usize, self.hp.dec_head_dim);
         const cross_total = self.hp.dec_n_layers * enc_out.t_len * cross_kv_dim;
         const cross_k = try self.allocator.alloc(f32, cross_total);
-        defer self.allocator.free(cross_k);
+        errdefer self.allocator.free(cross_k);
         const cross_v = try self.allocator.alloc(f32, cross_total);
-        defer self.allocator.free(cross_v);
+        errdefer self.allocator.free(cross_v);
         try self.precomputeCrossKv(enc_for_dec, enc_out.t_len, cross_k, cross_v);
 
-        // 5. Autoregressive greedy decoding with KV-Cache reset per chunk
+        return .{
+            .t_enc = enc_out.t_len,
+            .cross_k = cross_k,
+            .cross_v = cross_v,
+        };
+    }
+
+    fn transcribeChunk(
+        self: *CohereTranscribeModel,
+        allocator: std.mem.Allocator,
+        pcm_chunk: []const f32,
+        opts: TranscribeOptions,
+        out_tokens: *std.ArrayList(u32),
+    ) !void {
+        var enc = try self.encodeChunkForDecoder(pcm_chunk);
+        defer enc.deinit(self.allocator);
+        if (enc.t_enc == 0) return;
+
+        // Autoregressive greedy decoding with KV-Cache reset per chunk
         self.dec_state.reset();
 
-        // Build prompt: `[decoder_start_token_id, <|startofcontext|>, <|startoftranscript|>, <|pnc|>, <|verbatim|>, auto_lang]`
-        // if special tokens exist in vocab, otherwise single-token `[decoder_start_token_id]`.
         var prompt_buf: [6]u32 = undefined;
-        var prompt_len: usize = 1;
-        prompt_buf[0] = self.hp.decoder_start_token_id;
-        if (self.findToken("<|startofcontext|>")) |t_ctx| {
-            if (self.findToken("<|startoftranscript|>")) |t_sot| {
-                if (self.findToken("<|pnc|>")) |t_pnc| {
-                    if (self.findToken("<|verbatim|>")) |t_verb| {
-                        const t_lang: u32 = if (self.hp.auto_language_token_id > 0 and self.hp.auto_language_token_id < self.hp.vocab_size)
-                            self.hp.auto_language_token_id
-                        else
-                            self.findToken("<|en|>") orelse t_verb;
-                        prompt_buf = .{ self.hp.decoder_start_token_id, t_ctx, t_sot, t_pnc, t_verb, t_lang };
-                        prompt_len = 6;
-                    }
-                }
-            }
-        }
+        const prompt_len = self.buildPrompt(&prompt_buf, opts.lang);
 
         const max_gen = @min(
             opts.max_tokens orelse self.hp.gen_max_length,
             @as(u32, @intCast(self.dec_state.effective_max_seq -| prompt_len)),
         );
 
+        const chunk_tok_start = out_tokens.items.len;
+        const use_gpu = self.prepareGpuDecoder(enc.t_enc, enc.cross_k, enc.cross_v);
+        if (use_gpu) {
+            const gpu = metal_gguf.global().?;
+            const gpu_ctx = &self.gpu_dec.?;
+
+            var next_tok: u32 = self.hp.eos_id;
+            var gpu_ok = true;
+            for (prompt_buf[0..prompt_len], 0..) |ptok, pi| {
+                const need_logits = (pi + 1 == prompt_len);
+                try lookupEmbedding(self.dec_token_embd, ptok, self.dec_state.x);
+                if (gpu.runCohereDecodeStep(gpu_ctx, pi, self.dec_state.x, enc.t_enc, need_logits)) |tok| {
+                    next_tok = if (need_logits) tok else self.hp.eos_id;
+                } else {
+                    gpu_ok = false;
+                    break;
+                }
+            }
+
+            if (gpu_ok) {
+                for (0..max_gen) |step| {
+                    if (next_tok == self.hp.eos_id) break;
+                    try out_tokens.append(allocator, next_tok);
+                    if (hasRepetitionLoop(out_tokens.items[chunk_tok_start..])) break;
+                    if (step + 1 < max_gen) {
+                        const pos = prompt_len + step;
+                        try lookupEmbedding(self.dec_token_embd, next_tok, self.dec_state.x);
+                        next_tok = gpu.runCohereDecodeStep(gpu_ctx, pos, self.dec_state.x, enc.t_enc, true) orelse break;
+                    }
+                }
+                return;
+            }
+            // If GPU failed during prompt, fall through to CPU decode from scratch
+            self.dec_state.reset();
+        }
+
         var next_tok: u32 = self.hp.eos_id;
         for (prompt_buf[0..prompt_len], 0..) |ptok, pi| {
             const need_logits = (pi + 1 == prompt_len);
-            next_tok = try self.decodeStep(ptok, enc_out.t_len, cross_k, cross_v, need_logits);
+            next_tok = try self.decodeStep(ptok, enc.t_enc, enc.cross_k, enc.cross_v, need_logits);
         }
 
-        for (0..max_gen) |_| {
+        for (0..max_gen) |step| {
             if (next_tok == self.hp.eos_id) break;
             try out_tokens.append(allocator, next_tok);
-            next_tok = try self.decodeStep(next_tok, enc_out.t_len, cross_k, cross_v, true);
+            if (hasRepetitionLoop(out_tokens.items[chunk_tok_start..])) break;
+            if (step + 1 < max_gen) {
+                next_tok = try self.decodeStep(next_tok, enc.t_enc, enc.cross_k, enc.cross_v, true);
+            }
+        }
+    }
+
+    fn transcribeChunkBatch(
+        self: *CohereTranscribeModel,
+        allocator: std.mem.Allocator,
+        batch: []const SubChunkRef,
+        opts: TranscribeOptions,
+        out_tokens: []std.ArrayList(u32),
+    ) !void {
+        const batch_n = batch.len;
+        std.debug.assert(batch_n >= 1 and batch_n <= MAX_DECODE_BATCH);
+
+        // 1. Encode each chunk on GPU (Conformer encoder) and precompute per-chunk Cross-KV
+        var encoded: [MAX_DECODE_BATCH]EncodedChunk = undefined;
+        var enc_count: usize = 0;
+        defer {
+            for (encoded[0..enc_count]) |*ec| ec.deinit(self.allocator);
+        }
+
+        var finished: [MAX_DECODE_BATCH]bool = @splat(true);
+        var cur_tok: [MAX_DECODE_BATCH]u32 = @splat(self.hp.eos_id);
+        var any_active = false;
+
+        for (batch, 0..) |item, b| {
+            encoded[b] = try self.encodeChunkForDecoder(item.pcm);
+            enc_count = b + 1;
+            if (encoded[b].t_enc > 0) {
+                finished[b] = false;
+                any_active = true;
+            }
+        }
+        if (!any_active) return;
+
+        // 2. Batched autoregressive decoding across all active chunks simultaneously
+        const bds = try self.ensureBatchDecState(batch_n);
+        var prompt_buf: [6]u32 = undefined;
+        const prompt_len = self.buildPrompt(&prompt_buf, opts.lang);
+
+        const max_gen = @min(
+            opts.max_tokens orelse self.hp.gen_max_length,
+            @as(u32, @intCast(bds.effective_max_seq -| prompt_len)),
+        );
+
+        var active_slots: [MAX_DECODE_BATCH]usize = undefined;
+        var active_toks: [MAX_DECODE_BATCH]u32 = undefined;
+        var next_toks: [MAX_DECODE_BATCH]u32 = undefined;
+        var active_n: usize = 0;
+        for (0..batch_n) |b| {
+            if (!finished[b]) {
+                active_slots[active_n] = b;
+                active_n += 1;
+            }
+        }
+
+        // Batched prompt prefill
+        var pos: usize = 0;
+        for (prompt_buf[0..prompt_len], 0..) |ptok, pi| {
+            const need_logits = (pi + 1 == prompt_len);
+            @memset(active_toks[0..active_n], ptok);
+            try self.decodeStepBatch(
+                bds,
+                pos,
+                active_slots[0..active_n],
+                active_toks[0..active_n],
+                encoded[0..batch_n],
+                need_logits,
+                next_toks[0..active_n],
+            );
+            pos += 1;
+        }
+        for (0..active_n) |a| {
+            cur_tok[active_slots[a]] = next_toks[a];
+        }
+
+        // Batched greedy token generation with per-slot EOS early exit, repetition loop guard & active compaction
+        var slot_hist: [MAX_DECODE_BATCH][64]u32 = undefined;
+        var slot_hist_len: [MAX_DECODE_BATCH]usize = @splat(0);
+
+        for (0..max_gen) |step| {
+            active_n = 0;
+            for (0..batch_n) |b| {
+                if (finished[b]) continue;
+                if (cur_tok[b] == self.hp.eos_id) {
+                    finished[b] = true;
+                    continue;
+                }
+                try out_tokens[batch[b].owner_idx].append(allocator, cur_tok[b]);
+                if (slot_hist_len[b] < 64) {
+                    slot_hist[b][slot_hist_len[b]] = cur_tok[b];
+                    slot_hist_len[b] += 1;
+                } else {
+                    std.mem.copyForwards(u32, slot_hist[b][0..63], slot_hist[b][1..64]);
+                    slot_hist[b][63] = cur_tok[b];
+                }
+                if (hasRepetitionLoop(slot_hist[b][0..slot_hist_len[b]])) {
+                    finished[b] = true;
+                    continue;
+                }
+                active_slots[active_n] = b;
+                active_toks[active_n] = cur_tok[b];
+                active_n += 1;
+            }
+            if (active_n == 0 or step + 1 >= max_gen) break;
+
+            try self.decodeStepBatch(
+                bds,
+                pos,
+                active_slots[0..active_n],
+                active_toks[0..active_n],
+                encoded[0..batch_n],
+                true,
+                next_toks[0..active_n],
+            );
+            pos += 1;
+            for (0..active_n) |a| {
+                cur_tok[active_slots[a]] = next_toks[a];
+            }
         }
     }
 
@@ -1437,7 +2047,7 @@ pub const CohereTranscribeModel = struct {
         errdefer self.allocator.free(buf_a);
 
         // Stage 0: conv.0 ([1, T, F] -> [C, T1, F1]) + bias + act
-        kernels.conv2dF32(buf_a, mel_tf, self.pre_encode.conv0_w, self.pre_encode.conv0_b, 1, t_in, f_in, c_sub, k, k, s, s, pad, pad, false);
+        kernels.conv2dF32Parallel(self.pool, buf_a, mel_tf, self.pre_encode.conv0_w, self.pre_encode.conv0_b, 1, t_in, f_in, c_sub, k, k, s, s, pad, pad, false);
         if (self.hp.sub_act_silu) kernels.siluInPlace(buf_a) else reluInPlace(buf_a);
 
         // Stages 1..(sub_n_stages - 1): DWConv2d -> PW 1x1 Conv2d + bias + act
@@ -1452,12 +2062,12 @@ pub const CohereTranscribeModel = struct {
             const dw_out = try self.allocator.alloc(f32, c_sub * next_h * next_w);
             defer self.allocator.free(dw_out);
 
-            depthwiseConv2d(dw_out, buf_a, stage.dw_w, stage.dw_b, c_sub, cur_h, cur_w, k, k, s, s, pad, pad);
+            depthwiseConv2dParallel(self.pool, dw_out, buf_a, stage.dw_w, stage.dw_b, c_sub, cur_h, cur_w, k, k, s, s, pad, pad);
 
             const pw_out = try self.allocator.alloc(f32, c_sub * next_h * next_w);
             errdefer self.allocator.free(pw_out);
 
-            kernels.conv2dF32(pw_out, dw_out, stage.pw_w, stage.pw_b, c_sub, next_h, next_w, c_sub, 1, 1, 1, 1, 0, 0, false);
+            kernels.conv2dF32Parallel(self.pool, pw_out, dw_out, stage.pw_w, stage.pw_b, c_sub, next_h, next_w, c_sub, 1, 1, 1, 1, 0, 0, false);
             if (self.hp.sub_act_silu) kernels.siluInPlace(pw_out) else reluInPlace(pw_out);
 
             self.allocator.free(buf_a);
@@ -1500,6 +2110,112 @@ pub const CohereTranscribeModel = struct {
 
         var rope = try RopeTable.init(self.allocator, t_len, head_dim, self.hp.enc_rope_theta);
         defer rope.deinit(self.allocator);
+
+        // Fast 1-pass Metal GPU Conformer encoder (0 inter-layer copies, 1 waitUntilCompleted)
+        if (t_len >= 8 and head_dim <= 256) {
+            if (metal_gguf.global()) |gpu| {
+                const layer_descs = try self.allocator.alloc(metal_gguf.CohereLayerDesc, self.enc_layers.len);
+                defer self.allocator.free(layer_descs);
+                var all_gpu_ok = true;
+                for (self.enc_layers, 0..) |*lw, li| {
+                    const ff1_g = lw.ff1_gate.toMetalDesc() orelse {
+                        all_gpu_ok = false;
+                        break;
+                    };
+                    const ff1_u = lw.ff1_up.toMetalDesc() orelse {
+                        all_gpu_ok = false;
+                        break;
+                    };
+                    const ff1_d = lw.ff1_down.toMetalDesc() orelse {
+                        all_gpu_ok = false;
+                        break;
+                    };
+                    const aq = lw.attn_q.toMetalDesc() orelse {
+                        all_gpu_ok = false;
+                        break;
+                    };
+                    const ak = lw.attn_k.toMetalDesc() orelse {
+                        all_gpu_ok = false;
+                        break;
+                    };
+                    const av = lw.attn_v.toMetalDesc() orelse {
+                        all_gpu_ok = false;
+                        break;
+                    };
+                    const ao = lw.attn_out.toMetalDesc() orelse {
+                        all_gpu_ok = false;
+                        break;
+                    };
+                    const pw1 = lw.conv_pw1.toMetalDesc() orelse {
+                        all_gpu_ok = false;
+                        break;
+                    };
+                    const pw2 = lw.conv_pw2.toMetalDesc() orelse {
+                        all_gpu_ok = false;
+                        break;
+                    };
+                    const ff2_g = lw.ff2_gate.toMetalDesc() orelse {
+                        all_gpu_ok = false;
+                        break;
+                    };
+                    const ff2_u = lw.ff2_up.toMetalDesc() orelse {
+                        all_gpu_ok = false;
+                        break;
+                    };
+                    const ff2_d = lw.ff2_down.toMetalDesc() orelse {
+                        all_gpu_ok = false;
+                        break;
+                    };
+                    layer_descs[li] = .{
+                        .ff1_norm = lw.ff1_norm,
+                        .ff1_gate = ff1_g,
+                        .ff1_gate_b = lw.ff1_gate_b,
+                        .ff1_up = ff1_u,
+                        .ff1_up_b = lw.ff1_up_b,
+                        .ff1_down = ff1_d,
+                        .ff1_down_b = lw.ff1_down_b,
+                        .attn_norm = lw.attn_norm,
+                        .attn_q = aq,
+                        .attn_k = ak,
+                        .attn_v = av,
+                        .attn_out = ao,
+                        .attn_out_b = lw.attn_out_b,
+                        .attn_q_norm = lw.attn_q_norm,
+                        .attn_k_norm = lw.attn_k_norm,
+                        .conv_norm = lw.conv_norm,
+                        .conv_pw1 = pw1,
+                        .conv_pw1_b = lw.conv_pw1_b,
+                        .conv_dw_w = lw.conv_dw_w,
+                        .conv_dw_b = lw.conv_dw_b,
+                        .conv_bn_scale = lw.conv_bn_scale,
+                        .conv_bn_shift = lw.conv_bn_shift,
+                        .conv_pw2 = pw2,
+                        .conv_pw2_b = lw.conv_pw2_b,
+                        .ff2_norm = lw.ff2_norm,
+                        .ff2_gate = ff2_g,
+                        .ff2_gate_b = lw.ff2_gate_b,
+                        .ff2_up = ff2_u,
+                        .ff2_up_b = lw.ff2_up_b,
+                        .ff2_down = ff2_d,
+                        .ff2_down_b = lw.ff2_down_b,
+                    };
+                }
+                if (all_gpu_ok) {
+                    const enc_cfg = metal_gguf.CohereEncConfig{
+                        .d_model = d_model,
+                        .d_ff = d_ff,
+                        .n_heads = n_heads,
+                        .head_dim = head_dim,
+                        .conv_kernel = self.hp.enc_conv_kernel,
+                        .rms_eps = self.hp.enc_rms_eps,
+                        .ffn_scale = self.hp.enc_ffn_scale,
+                    };
+                    if (gpu.runCohereEncoder(x[0..td], t_len, enc_cfg, layer_descs, self.enc_final_norm, rope.cos_buf, rope.sin_buf)) {
+                        return;
+                    }
+                }
+            }
+        }
 
         var scratch = try EncScratch.init(self.allocator, t_len, self.hp);
         defer scratch.deinit(self.allocator);
@@ -1803,33 +2519,270 @@ pub const CohereTranscribeModel = struct {
         return argmaxDeterministic(ds.logits);
     }
 
-    fn detokenize(self: *const CohereTranscribeModel, allocator: std.mem.Allocator, tokens: []const u32) ![]u8 {
-        const sp_space = "\xe2\x96\x81"; // SentencePiece '▁' (U+2581)
-        var out: std.ArrayList(u8) = .empty;
-        errdefer out.deinit(allocator);
+    /// Batched autoregressive decoder step for `active_n = active_slots.len` active chunks
+    /// (0 heap allocations). All linear projections (Q/K/V/O, Cross-Q/O, FFN, lm_head) execute
+    /// as a single batched `matMulCpu(n_tokens = active_n)` so decoder weights are read once
+    /// per step across the entire active batch with bit-exact parity to `decodeStep()`.
+    fn decodeStepBatch(
+        self: *CohereTranscribeModel,
+        bds: *BatchDecState,
+        pos: usize,
+        active_slots: []const usize,
+        active_toks: []const u32,
+        encoded: []const EncodedChunk,
+        compute_logits: bool,
+        out_next_toks: []u32,
+    ) !void {
+        const active_n = active_slots.len;
+        std.debug.assert(active_n >= 1 and active_n <= bds.cap_b);
+        std.debug.assert(active_toks.len == active_n and out_next_toks.len == active_n);
+        if (pos >= bds.effective_max_seq) return error.ContextExceeded;
 
-        for (tokens) |tid| {
-            if (tid == self.hp.decoder_start_token_id or tid == self.hp.eos_id) continue;
-            if (tid >= self.vocab.len) continue;
-            const piece = self.vocab[tid];
-            if (piece.len >= 4 and std.mem.startsWith(u8, piece, "<|") and std.mem.endsWith(u8, piece, "|>")) continue;
-            if (std.mem.eql(u8, piece, "<pad>") or std.mem.eql(u8, piece, "<unk>")) continue;
-            var i: usize = 0;
-            while (i < piece.len) {
-                if (i + 3 <= piece.len and std.mem.eql(u8, piece[i .. i + 3], sp_space)) {
-                    if (out.items.len > 0) {
-                        try out.append(allocator, ' ');
+        const d_model: usize = self.hp.dec_d_model;
+        const d_ff: usize = self.hp.dec_d_ff;
+        const n_heads: usize = self.hp.dec_n_heads;
+        const n_kv: usize = self.hp.dec_n_kv_heads;
+        const n_cross_kv: usize = self.hp.dec_cross_n_heads;
+        const hd: usize = self.hp.dec_head_dim;
+        const kv_dim = n_kv * hd;
+        const heads_per_kv = n_heads / n_kv;
+        const heads_per_cross_kv = n_heads / n_cross_kv;
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+        const vocab_size: usize = self.hp.vocab_size;
+
+        const bd = active_n * d_model;
+        const bkv = active_n * kv_dim;
+        const bff = active_n * d_ff;
+
+        const x_buf = bds.x[0..bd];
+        const norm_buf = bds.norm[0..bd];
+        const q_buf = bds.q[0..bd];
+        const k_buf = bds.k_step[0..bkv];
+        const v_buf = bds.v_step[0..bkv];
+        const attn_out_buf = bds.attn_out[0..bd];
+        const proj_buf = bds.proj[0..bd];
+        const ff_gate_buf = bds.ff_gate[0..bff];
+        const ff_up_buf = bds.ff_up[0..bff];
+
+        for (active_toks, 0..) |tid, a| {
+            if (tid >= vocab_size) return error.InvalidTokenId;
+            try lookupEmbedding(self.dec_token_embd, tid, x_buf[a * d_model ..][0..d_model]);
+        }
+
+        const cos_r = self.dec_rope.cosRow(pos);
+        const sin_r = self.dec_rope.sinRow(pos);
+
+        const self_head_stride = bds.effective_max_seq * hd;
+        const self_layer_stride = n_kv * self_head_stride;
+        const self_slot_stride = self.hp.dec_n_layers * self_layer_stride;
+
+        for (self.dec_layers, 0..) |*w, li| {
+            // 1. Self-Attention (batched Q/K/V/O, per-slot QK-Norm + RoPE + KV-Cache)
+            rmsNormRows(norm_buf, x_buf, active_n, d_model, w.attn_norm, self.hp.dec_rms_eps);
+            {
+                const pqkv = bds.maybePack(norm_buf, active_n, d_model, w.attn_q.needsPacked() or w.attn_k.needsPacked() or w.attn_v.needsPacked());
+                w.attn_q.matMulCpu(self.pool, q_buf, norm_buf, pqkv, active_n, null);
+                w.attn_k.matMulCpu(self.pool, k_buf, norm_buf, pqkv, active_n, null);
+                w.attn_v.matMulCpu(self.pool, v_buf, norm_buf, pqkv, active_n, null);
+
+                for (active_slots, 0..) |slot, a| {
+                    const q_row = q_buf[a * d_model ..][0..d_model];
+                    const k_row = k_buf[a * kv_dim ..][0..kv_dim];
+                    const v_row = v_buf[a * kv_dim ..][0..kv_dim];
+                    const out_row = attn_out_buf[a * d_model ..][0..d_model];
+
+                    for (0..n_heads) |h| {
+                        const q_h = q_row[h * hd ..][0..hd];
+                        if (w.self_q_norm) |qn| kernels.rmsNorm(q_h, q_h, qn.ptr, self.hp.dec_rms_eps);
+                        kernels.ropeNeoxInPlace(q_h, cos_r, sin_r);
                     }
-                    i += 3;
-                } else {
-                    try out.append(allocator, piece[i]);
-                    i += 1;
+
+                    const base_off = slot * self_slot_stride + li * self_layer_stride;
+                    const sk_layer = bds.self_k[base_off .. base_off + self_layer_stride];
+                    const sv_layer = bds.self_v[base_off .. base_off + self_layer_stride];
+                    for (0..n_kv) |kvh| {
+                        const k_vec = k_row[kvh * hd ..][0..hd];
+                        if (w.self_k_norm) |kn| kernels.rmsNorm(k_vec, k_vec, kn.ptr, self.hp.dec_rms_eps);
+                        kernels.ropeNeoxInPlace(k_vec, cos_r, sin_r);
+                        const cache_off = kvh * self_head_stride + pos * hd;
+                        @memcpy(sk_layer[cache_off .. cache_off + hd], k_vec);
+                        @memcpy(sv_layer[cache_off .. cache_off + hd], v_row[kvh * hd ..][0..hd]);
+                    }
+
+                    for (0..n_heads) |h| {
+                        const kvh = h / heads_per_kv;
+                        const k_h = sk_layer[kvh * self_head_stride ..][0 .. (pos + 1) * hd];
+                        const v_h = sv_layer[kvh * self_head_stride ..][0 .. (pos + 1) * hd];
+                        singleQueryOnlineSoftmax(
+                            q_row[h * hd ..][0..hd],
+                            k_h,
+                            v_h,
+                            out_row[h * hd ..][0..hd],
+                            pos + 1,
+                            hd,
+                            scale,
+                        );
+                    }
                 }
+
+                const pout = bds.maybePack(attn_out_buf, active_n, d_model, w.attn_out.needsPacked());
+                w.attn_out.matMulCpu(self.pool, proj_buf, attn_out_buf, pout, active_n, null);
+                kernels.axpyF32(x_buf, proj_buf, 1.0);
+            }
+
+            // 2. Cross-Attention (batched Cross-Q/O, per-slot Cross-KV)
+            rmsNormRows(norm_buf, x_buf, active_n, d_model, w.cross_norm, self.hp.dec_rms_eps);
+            {
+                const pq = bds.maybePack(norm_buf, active_n, d_model, w.cross_q.needsPacked());
+                w.cross_q.matMulCpu(self.pool, q_buf, norm_buf, pq, active_n, null);
+
+                for (active_slots, 0..) |slot, a| {
+                    const ec = encoded[slot];
+                    const t_enc = ec.t_enc;
+                    const cross_head_stride = t_enc * hd;
+                    const cross_layer_stride = n_cross_kv * cross_head_stride;
+                    const ck_layer = ec.cross_k[li * cross_layer_stride .. (li + 1) * cross_layer_stride];
+                    const cv_layer = ec.cross_v[li * cross_layer_stride .. (li + 1) * cross_layer_stride];
+
+                    const q_row = q_buf[a * d_model ..][0..d_model];
+                    const out_row = attn_out_buf[a * d_model ..][0..d_model];
+
+                    for (0..n_heads) |h| {
+                        const q_h = q_row[h * hd ..][0..hd];
+                        if (w.cross_q_norm) |qn| kernels.rmsNorm(q_h, q_h, qn.ptr, self.hp.dec_rms_eps);
+                        const kvh = h / heads_per_cross_kv;
+                        const k_h = ck_layer[kvh * cross_head_stride ..][0..cross_head_stride];
+                        const v_h = cv_layer[kvh * cross_head_stride ..][0..cross_head_stride];
+                        singleQueryOnlineSoftmax(
+                            q_h,
+                            k_h,
+                            v_h,
+                            out_row[h * hd ..][0..hd],
+                            t_enc,
+                            hd,
+                            scale,
+                        );
+                    }
+                }
+
+                const pout = bds.maybePack(attn_out_buf, active_n, d_model, w.cross_out.needsPacked());
+                w.cross_out.matMulCpu(self.pool, proj_buf, attn_out_buf, pout, active_n, null);
+                kernels.axpyF32(x_buf, proj_buf, 1.0);
+            }
+
+            // 3. SwiGLU FFN (batched Gate/Up/Down)
+            rmsNormRows(norm_buf, x_buf, active_n, d_model, w.ffn_norm, self.hp.dec_rms_eps);
+            {
+                const p1 = bds.maybePack(norm_buf, active_n, d_model, w.ffn_gate.needsPacked() or w.ffn_up.needsPacked());
+                w.ffn_gate.matMulCpu(self.pool, ff_gate_buf, norm_buf, p1, active_n, null);
+                w.ffn_up.matMulCpu(self.pool, ff_up_buf, norm_buf, p1, active_n, null);
+                swigluInPlace(ff_gate_buf, ff_up_buf);
+                const p2 = bds.maybePack(ff_gate_buf, active_n, d_ff, w.ffn_down.needsPacked());
+                w.ffn_down.matMulCpu(self.pool, proj_buf, ff_gate_buf, p2, active_n, null);
+                kernels.axpyF32(x_buf, proj_buf, 1.0);
             }
         }
-        return out.toOwnedSlice(allocator);
+
+        if (!compute_logits) {
+            @memset(out_next_toks, self.hp.eos_id);
+            return;
+        }
+
+        // Final RMSNorm -> batched lm_head -> per-slot deterministic argmax
+        rmsNormRows(norm_buf, x_buf, active_n, d_model, self.dec_final_norm, self.hp.dec_rms_eps);
+        const plm = bds.maybePack(norm_buf, active_n, d_model, self.dec_lm_head.needsPacked());
+        const logits_buf = bds.logits[0 .. active_n * vocab_size];
+        self.dec_lm_head.matMulCpu(self.pool, logits_buf, norm_buf, plm, active_n, null);
+        for (0..active_n) |a| {
+            out_next_toks[a] = argmaxDeterministic(logits_buf[a * vocab_size ..][0..vocab_size]);
+        }
+    }
+
+    fn detokenize(self: *const CohereTranscribeModel, allocator: std.mem.Allocator, tokens: []const u32) ![]u8 {
+        return detokenizePieces(
+            allocator,
+            self.vocab,
+            tokens,
+            self.hp.decoder_start_token_id,
+            self.hp.eos_id,
+        );
     }
 };
+
+/// Repetition loop guard: returns true if a suffix of length `1..16` tokens
+/// repeats at least 4 times consecutively at the end of `tokens`.
+pub fn hasRepetitionLoop(tokens: []const u32) bool {
+    const n = tokens.len;
+    const max_period = @min(@as(usize, 16), n / 4);
+    var period: usize = 1;
+    while (period <= max_period) : (period += 1) {
+        const tail = tokens[n - period .. n];
+        if (std.mem.eql(u32, tokens[n - 2 * period .. n - period], tail) and
+            std.mem.eql(u32, tokens[n - 3 * period .. n - 2 * period], tail) and
+            std.mem.eql(u32, tokens[n - 4 * period .. n - 3 * period], tail))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline fn hexNibble(c: u8) ?u8 {
+    return switch (c) {
+        '0'...'9' => c - '0',
+        'A'...'F' => c - 'A' + 10,
+        'a'...'f' => c - 'a' + 10,
+        else => null,
+    };
+}
+
+/// Parse a SentencePiece byte-fallback token `<0xHH>` into its raw byte value.
+pub fn parseSpByteToken(piece: []const u8) ?u8 {
+    if (piece.len != 6) return null;
+    if (piece[0] != '<' or piece[1] != '0' or (piece[2] != 'x' and piece[2] != 'X') or piece[5] != '>') return null;
+    const hi = hexNibble(piece[3]) orelse return null;
+    const lo = hexNibble(piece[4]) orelse return null;
+    return (hi << 4) | lo;
+}
+
+/// Detokenize SentencePiece tokens, decoding `▁` -> `' '` and `<0xHH>` byte-fallback
+/// tokens directly into raw UTF-8 bytes.
+pub fn detokenizePieces(
+    allocator: std.mem.Allocator,
+    vocab: anytype,
+    tokens: []const u32,
+    start_id: u32,
+    eos_id: u32,
+) ![]u8 {
+    const sp_space = "\xe2\x96\x81"; // SentencePiece '▁' (U+2581)
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    for (tokens) |tid| {
+        if (tid == start_id or tid == eos_id) continue;
+        if (tid >= vocab.len) continue;
+        const piece: []const u8 = vocab[tid];
+        if (piece.len >= 4 and std.mem.startsWith(u8, piece, "<|") and std.mem.endsWith(u8, piece, "|>")) continue;
+        if (std.mem.eql(u8, piece, "<pad>") or std.mem.eql(u8, piece, "<unk>")) continue;
+        if (parseSpByteToken(piece)) |raw_byte| {
+            try out.append(allocator, raw_byte);
+            continue;
+        }
+        var i: usize = 0;
+        while (i < piece.len) {
+            if (i + 3 <= piece.len and std.mem.eql(u8, piece[i .. i + 3], sp_space)) {
+                if (out.items.len > 0) {
+                    try out.append(allocator, ' ');
+                }
+                i += 3;
+            } else {
+                try out.append(allocator, piece[i]);
+                i += 1;
+            }
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
 
 fn lookupEmbedding(wm: WeightMatrix, token_id: u32, dst: []f32) !void {
     const row: usize = token_id;
@@ -2159,4 +3112,396 @@ test "CohereTranscribeModel tiny d_model=32 end-to-end and bitwise 1t == 4t dete
 
     try std.testing.expectEqualSlices(u32, r1.tokens, r4.tokens);
     try std.testing.expectEqualStrings(r1.text, r4.text);
+}
+
+test "CohereTranscribeModel transcribeBatch exact parity with sequential transcribe" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    const bytes = try buildTinyCohereV2Gguf(alloc, "cohere_v2");
+    defer alloc.free(bytes);
+
+    var g = try gguf.GenericGguf.initFromBytes(alloc, bytes);
+    defer g.deinit();
+
+    // 5 chunks of varying lengths + waveforms, including an empty chunk
+    const c0 = try alloc.alloc(f32, 4000);
+    defer alloc.free(c0);
+    const c1: []const f32 = &.{};
+    const c2 = try alloc.alloc(f32, 2400);
+    defer alloc.free(c2);
+    const c3 = try alloc.alloc(f32, 5600);
+    defer alloc.free(c3);
+    const c4 = try alloc.alloc(f32, 3200);
+    defer alloc.free(c4);
+
+    for (c0, 0..) |*s, i| s.* = 0.25 * @sin(@as(f32, @floatFromInt(i)) * 0.05);
+    for (c2, 0..) |*s, i| s.* = 0.30 * @cos(@as(f32, @floatFromInt(i)) * 0.03 + 0.7);
+    for (c3, 0..) |*s, i| s.* = 0.20 * @sin(@as(f32, @floatFromInt(i)) * 0.08 + 1.4);
+    for (c4, 0..) |*s, i| s.* = 0.15 * @sin(@as(f32, @floatFromInt(i)) * 0.02 + 2.1);
+
+    const chunks = [_][]const f32{ c0, c1, c2, c3, c4 };
+
+    var m = try CohereTranscribeModel.initFromGenericGguf(alloc, io, &g, 4);
+    defer m.deinit();
+
+    // Sequential baseline
+    var seq_results: [chunks.len]TranscribeResult = undefined;
+    var seq_init: usize = 0;
+    defer {
+        for (seq_results[0..seq_init]) |*r| r.deinit(alloc);
+    }
+    for (chunks, 0..) |pcm, i| {
+        seq_results[i] = try m.transcribe(alloc, pcm, .{});
+        seq_init += 1;
+    }
+
+    // Batched with batch_size=4 (tests multi-wave batching: 4 + 1) and batch_size=8 (single wave)
+    for ([_]usize{ 4, 8 }) |bs| {
+        const batch_results = try m.transcribeBatch(alloc, &chunks, .{ .batch_size = bs });
+        defer {
+            for (batch_results) |*r| r.deinit(alloc);
+            alloc.free(batch_results);
+        }
+        try std.testing.expectEqual(chunks.len, batch_results.len);
+        for (0..chunks.len) |i| {
+            try std.testing.expectEqualSlices(u32, seq_results[i].tokens, batch_results[i].tokens);
+            try std.testing.expectEqualStrings(seq_results[i].text, batch_results[i].text);
+        }
+    }
+
+    // Edge cases: empty slice & single-chunk slice
+    const empty_res = try m.transcribeBatch(alloc, &.{}, .{});
+    defer alloc.free(empty_res);
+    try std.testing.expectEqual(@as(usize, 0), empty_res.len);
+
+    const one_res = try m.transcribeBatch(alloc, chunks[0..1], .{});
+    defer {
+        for (one_res) |*r| r.deinit(alloc);
+        alloc.free(one_res);
+    }
+    try std.testing.expectEqual(@as(usize, 1), one_res.len);
+    try std.testing.expectEqualSlices(u32, seq_results[0].tokens, one_res[0].tokens);
+    try std.testing.expectEqualStrings(seq_results[0].text, one_res[0].text);
+}
+
+test "cohere_transcribe: <0xHH> SentencePiece byte-fallback detokenizer" {
+    const alloc = std.testing.allocator;
+    // UTF-8 for "Привет" = D0 9F D1 80 D0 B8 D0 B2 D0 B5 D1 82
+    const vocab = [_][]const u8{
+        "<pad>", // 0
+        "<bos>", // 1
+        "<eos>", // 2
+        "<|ru|>", // 3
+        "<0xD0>", // 4
+        "<0x9F>", // 5
+        "<0xD1>", // 6
+        "<0x80>", // 7
+        "<0xd0>", // 8 (lowercase hex)
+        "<0xb8>", // 9
+        "<0xB2>", // 10
+        "<0xB5>", // 11
+        "<0x82>", // 12
+        "\xe2\x96\x81world", // 13
+        "<0x21>", // 14 ('!')
+        "<0xZZ>", // 15 (invalid hex -> literal passthrough)
+    };
+
+    const toks = [_]u32{ 1, 3, 4, 5, 6, 7, 8, 9, 4, 10, 4, 11, 6, 12, 13, 14, 2 };
+    const text = try detokenizePieces(alloc, &vocab, &toks, 1, 2);
+    defer alloc.free(text);
+    try std.testing.expectEqualStrings("Привет world!", text);
+
+    try std.testing.expectEqual(@as(?u8, 0x00), parseSpByteToken("<0x00>"));
+    try std.testing.expectEqual(@as(?u8, 0xFF), parseSpByteToken("<0xFF>"));
+    try std.testing.expectEqual(@as(?u8, 0xAB), parseSpByteToken("<0Xab>"));
+    try std.testing.expectEqual(@as(?u8, null), parseSpByteToken("<0xZZ>"));
+    try std.testing.expectEqual(@as(?u8, null), parseSpByteToken("<0x1>"));
+    try std.testing.expectEqual(@as(?u8, null), parseSpByteToken("<|ru|>"));
+}
+
+test "cohere_transcribe: hasRepetitionLoop guard (periods 1..16, >= 4 repeats)" {
+    // Period 1
+    try std.testing.expect(!hasRepetitionLoop(&[_]u32{ 42, 42, 42 }));
+    try std.testing.expect(hasRepetitionLoop(&[_]u32{ 42, 42, 42, 42 }));
+    try std.testing.expect(hasRepetitionLoop(&[_]u32{ 1, 2, 3, 9, 9, 9, 9 }));
+
+    // Period 3
+    try std.testing.expect(!hasRepetitionLoop(&[_]u32{ 10, 20, 30, 10, 20, 30, 10, 20, 30 }));
+    try std.testing.expect(hasRepetitionLoop(&[_]u32{ 5, 10, 20, 30, 10, 20, 30, 10, 20, 30, 10, 20, 30 }));
+
+    // Period 16 (boundary)
+    var p16: [64]u32 = undefined;
+    for (0..4) |rep| {
+        for (0..16) |k| p16[rep * 16 + k] = @intCast(10 + k);
+    }
+    try std.testing.expect(hasRepetitionLoop(&p16));
+    try std.testing.expect(!hasRepetitionLoop(p16[0..63]));
+
+    // Period 17 (above cap 16 -> should NOT trigger)
+    var p17: [68]u32 = undefined;
+    for (0..4) |rep| {
+        for (0..17) |k| p17[rep * 17 + k] = @intCast(50 + k);
+    }
+    try std.testing.expect(!hasRepetitionLoop(&p17));
+}
+
+test "cohere_transcribe: buildPrompt resolves <|lang|> token" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    const bytes = try buildTinyCohereV2Gguf(alloc, "cohere_v2");
+    defer alloc.free(bytes);
+
+    var g = try gguf.GenericGguf.initFromBytes(alloc, bytes);
+    defer g.deinit();
+
+    var m = try CohereTranscribeModel.initFromGenericGguf(alloc, io, &g, 1);
+    defer m.deinit();
+
+    // Patch vocab entries with Cohere prompt special tokens & language tags
+    const patches = [_]struct { idx: usize, s: []const u8 }{
+        .{ .idx = 5, .s = "<|startofcontext|>" },
+        .{ .idx = 6, .s = "<|startoftranscript|>" },
+        .{ .idx = 7, .s = "<|pnc|>" },
+        .{ .idx = 8, .s = "<|verbatim|>" },
+        .{ .idx = 9, .s = "<|en|>" },
+        .{ .idx = 10, .s = "<|ru|>" },
+    };
+    for (patches) |p| {
+        alloc.free(m.vocab[p.idx]);
+        m.vocab[p.idx] = try alloc.dupe(u8, p.s);
+    }
+
+    var prompt: [6]u32 = undefined;
+    try std.testing.expectEqual(@as(usize, 6), m.buildPrompt(&prompt, "ru"));
+    try std.testing.expectEqual(@as(u32, 10), prompt[5]);
+
+    try std.testing.expectEqual(@as(usize, 6), m.buildPrompt(&prompt, null));
+    try std.testing.expectEqual(@as(u32, 9), prompt[5]);
+
+    try std.testing.expectEqual(@as(usize, 6), m.buildPrompt(&prompt, "auto"));
+    try std.testing.expectEqual(@as(u32, 9), prompt[5]);
+}
+
+test "cohere_transcribe: Q8_0 1-pass GPU runCohereDecodeStep parity vs CPU decodeStep" {
+    const alloc = std.testing.allocator;
+    const gpu = metal_gguf.global() orelse return;
+
+    const d_model: usize = 64;
+    const d_ff: usize = 128;
+    const n_heads: usize = 4;
+    const n_kv: usize = 2;
+    const n_cross_kv: usize = 4;
+    const hd: usize = 16;
+    const kv_dim = n_kv * hd;
+    const cross_kv_dim = n_cross_kv * hd;
+    const vocab_size: usize = 64;
+    const max_seq: usize = 16;
+    const t_enc: usize = 6;
+    const n_layers: usize = 2;
+    const rms_eps: f32 = 1e-5;
+
+    var prng = std.Random.DefaultPrng.init(0xC04E_8888);
+    const rand = prng.random();
+
+    var f32_bufs: std.ArrayList([]f32) = .empty;
+    defer {
+        for (f32_bufs.items) |b| alloc.free(b);
+        f32_bufs.deinit(alloc);
+    }
+    var q8_bufs: std.ArrayList([]gguf.BlockQ8_0) = .empty;
+    defer {
+        for (q8_bufs.items) |b| alloc.free(b);
+        q8_bufs.deinit(alloc);
+    }
+
+    const mkF32 = struct {
+        fn f(a: std.mem.Allocator, list: *std.ArrayList([]f32), r: std.Random, n: usize, sc: f32, bias: f32) ![]f32 {
+            const s = try a.alloc(f32, n);
+            errdefer a.free(s);
+            for (s) |*v| v.* = (r.float(f32) * 2.0 - 1.0) * sc + bias;
+            try list.append(a, s);
+            return s;
+        }
+    }.f;
+
+    const mkQ8 = struct {
+        fn f(a: std.mem.Allocator, list: *std.ArrayList([]gguf.BlockQ8_0), r: std.Random, out_d: usize, in_d: usize) !WeightMatrix {
+            const nb = in_d / 32;
+            const blks = try a.alloc(gguf.BlockQ8_0, out_d * nb);
+            errdefer a.free(blks);
+            for (blks) |*blk| {
+                blk.d = @floatCast(0.01 + r.float(f32) * 0.02);
+                for (&blk.qs) |*q| q.* = @intCast(@as(i32, @intCast(r.intRangeAtMost(u8, 0, 200))) - 100);
+            }
+            try list.append(a, blks);
+            return .{ .out_dim = out_d, .in_dim = in_d, .data = .{ .q8_0 = blks.ptr } };
+        }
+    }.f;
+
+    var layers: [n_layers]DecLayerWeights = undefined;
+    var gpu_descs: [n_layers]metal_gguf.CohereDecLayerDesc = undefined;
+    for (0..n_layers) |li| {
+        const attn_q = try mkQ8(alloc, &q8_bufs, rand, d_model, d_model);
+        const attn_k = try mkQ8(alloc, &q8_bufs, rand, kv_dim, d_model);
+        const attn_v = try mkQ8(alloc, &q8_bufs, rand, kv_dim, d_model);
+        const attn_out = try mkQ8(alloc, &q8_bufs, rand, d_model, d_model);
+        const cross_q = try mkQ8(alloc, &q8_bufs, rand, d_model, d_model);
+        const cross_k = try mkQ8(alloc, &q8_bufs, rand, cross_kv_dim, d_model);
+        const cross_v = try mkQ8(alloc, &q8_bufs, rand, cross_kv_dim, d_model);
+        const cross_out = try mkQ8(alloc, &q8_bufs, rand, d_model, d_model);
+        const ffn_gate = try mkQ8(alloc, &q8_bufs, rand, d_ff, d_model);
+        const ffn_up = try mkQ8(alloc, &q8_bufs, rand, d_ff, d_model);
+        const ffn_down = try mkQ8(alloc, &q8_bufs, rand, d_model, d_ff);
+
+        layers[li] = .{
+            .attn_norm = try mkF32(alloc, &f32_bufs, rand, d_model, 0.1, 1.0),
+            .attn_q = attn_q,
+            .attn_k = attn_k,
+            .attn_v = attn_v,
+            .attn_out = attn_out,
+            .self_q_norm = try mkF32(alloc, &f32_bufs, rand, hd, 0.1, 1.0),
+            .self_k_norm = try mkF32(alloc, &f32_bufs, rand, hd, 0.1, 1.0),
+            .cross_norm = try mkF32(alloc, &f32_bufs, rand, d_model, 0.1, 1.0),
+            .cross_q = cross_q,
+            .cross_k = cross_k,
+            .cross_v = cross_v,
+            .cross_out = cross_out,
+            .cross_q_norm = try mkF32(alloc, &f32_bufs, rand, hd, 0.1, 1.0),
+            .cross_k_norm = null,
+            .ffn_norm = try mkF32(alloc, &f32_bufs, rand, d_model, 0.1, 1.0),
+            .ffn_gate = ffn_gate,
+            .ffn_up = ffn_up,
+            .ffn_down = ffn_down,
+        };
+        gpu_descs[li] = .{
+            .attn_norm = layers[li].attn_norm,
+            .attn_q = attn_q.toMetalDesc().?,
+            .attn_k = attn_k.toMetalDesc().?,
+            .attn_v = attn_v.toMetalDesc().?,
+            .attn_out = attn_out.toMetalDesc().?,
+            .self_q_norm = layers[li].self_q_norm,
+            .self_k_norm = layers[li].self_k_norm,
+            .cross_norm = layers[li].cross_norm,
+            .cross_q = cross_q.toMetalDesc().?,
+            .cross_out = cross_out.toMetalDesc().?,
+            .cross_q_norm = layers[li].cross_q_norm,
+            .ffn_norm = layers[li].ffn_norm,
+            .ffn_gate = ffn_gate.toMetalDesc().?,
+            .ffn_up = ffn_up.toMetalDesc().?,
+            .ffn_down = ffn_down.toMetalDesc().?,
+        };
+    }
+
+    const final_norm = try mkF32(alloc, &f32_bufs, rand, d_model, 0.1, 1.0);
+    const lm_head = try mkQ8(alloc, &q8_bufs, rand, vocab_size, d_model);
+    const cross_k = try mkF32(alloc, &f32_bufs, rand, n_layers * n_cross_kv * t_enc * hd, 0.2, 0.0);
+    const cross_v = try mkF32(alloc, &f32_bufs, rand, n_layers * n_cross_kv * t_enc * hd, 0.2, 0.0);
+
+    var rope = try RopeTable.init(alloc, max_seq, hd, 10000.0);
+    defer rope.deinit(alloc);
+
+    const gpu_cfg = metal_gguf.CohereDecGpuConfig{
+        .n_layers = n_layers,
+        .d_model = d_model,
+        .d_ff = d_ff,
+        .n_heads = n_heads,
+        .n_kv_heads = n_kv,
+        .n_cross_kv_heads = n_cross_kv,
+        .head_dim = hd,
+        .vocab_size = vocab_size,
+        .max_seq_len = max_seq,
+        .rms_norm_eps = rms_eps,
+    };
+    var gpu_ctx = gpu.initCohereDecodeCtx(gpu_cfg, &gpu_descs, final_norm, lm_head.toMetalDesc().?, rope.cos_buf, rope.sin_buf) orelse return error.MetalInitFailed;
+    defer gpu_ctx.deinit();
+    try std.testing.expect(gpu.uploadCohereCrossKv(&gpu_ctx, t_enc, cross_k, cross_v));
+
+    // CPU reference state
+    const hp = CohereV2HParams{
+        .dec_n_layers = n_layers,
+        .dec_d_model = d_model,
+        .dec_n_heads = n_heads,
+        .dec_n_kv_heads = n_kv,
+        .dec_cross_n_heads = n_cross_kv,
+        .dec_head_dim = hd,
+        .dec_d_ff = d_ff,
+        .dec_rms_eps = rms_eps,
+        .dec_max_pos = max_seq,
+        .vocab_size = vocab_size,
+        .gen_max_length = max_seq - 1,
+    };
+    var ds = try DecState.init(alloc, hp);
+    defer ds.deinit(alloc);
+
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+    const self_head_stride = max_seq * hd;
+    const self_layer_stride = n_kv * self_head_stride;
+    const cross_head_stride = t_enc * hd;
+    const cross_layer_stride = n_cross_kv * cross_head_stride;
+
+    // Compare 5 autoregressive decode steps: CPU vs 1-pass GPU
+    var emb: [d_model]f32 = undefined;
+    for (0..5) |pos| {
+        for (&emb, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(pos * 13 + i * 7))) * 0.25;
+
+        // CPU step
+        @memcpy(ds.x, &emb);
+        const cos_r = rope.cosRow(pos);
+        const sin_r = rope.sinRow(pos);
+        for (&layers, 0..) |*w, li| {
+            kernels.rmsNorm(ds.x, ds.norm, w.attn_norm.ptr, rms_eps);
+            w.attn_q.matMulCpu(null, ds.q, ds.norm, null, 1, null);
+            w.attn_k.matMulCpu(null, ds.k_step, ds.norm, null, 1, null);
+            w.attn_v.matMulCpu(null, ds.v_step, ds.norm, null, 1, null);
+            for (0..n_heads) |h| {
+                const q_h = ds.q[h * hd ..][0..hd];
+                kernels.rmsNorm(q_h, q_h, w.self_q_norm.?.ptr, rms_eps);
+                kernels.ropeNeoxInPlace(q_h, cos_r, sin_r);
+            }
+            const sk_l = ds.self_k[li * self_layer_stride .. (li + 1) * self_layer_stride];
+            const sv_l = ds.self_v[li * self_layer_stride .. (li + 1) * self_layer_stride];
+            for (0..n_kv) |kvh| {
+                const kv = ds.k_step[kvh * hd ..][0..hd];
+                kernels.rmsNorm(kv, kv, w.self_k_norm.?.ptr, rms_eps);
+                kernels.ropeNeoxInPlace(kv, cos_r, sin_r);
+                const off = kvh * self_head_stride + pos * hd;
+                @memcpy(sk_l[off .. off + hd], kv);
+                @memcpy(sv_l[off .. off + hd], ds.v_step[kvh * hd ..][0..hd]);
+            }
+            for (0..n_heads) |h| {
+                const kvh = h / (n_heads / n_kv);
+                singleQueryOnlineSoftmax(ds.q[h * hd ..][0..hd], sk_l[kvh * self_head_stride ..][0 .. (pos + 1) * hd], sv_l[kvh * self_head_stride ..][0 .. (pos + 1) * hd], ds.attn_out[h * hd ..][0..hd], pos + 1, hd, scale);
+            }
+            w.attn_out.matMulCpu(null, ds.proj, ds.attn_out, null, 1, null);
+            kernels.axpyF32(ds.x, ds.proj, 1.0);
+
+            kernels.rmsNorm(ds.x, ds.norm, w.cross_norm.ptr, rms_eps);
+            w.cross_q.matMulCpu(null, ds.q, ds.norm, null, 1, null);
+            const ck_l = cross_k[li * cross_layer_stride .. (li + 1) * cross_layer_stride];
+            const cv_l = cross_v[li * cross_layer_stride .. (li + 1) * cross_layer_stride];
+            for (0..n_heads) |h| {
+                const q_h = ds.q[h * hd ..][0..hd];
+                kernels.rmsNorm(q_h, q_h, w.cross_q_norm.?.ptr, rms_eps);
+                const kvh = h / (n_heads / n_cross_kv);
+                singleQueryOnlineSoftmax(q_h, ck_l[kvh * cross_head_stride ..][0..cross_head_stride], cv_l[kvh * cross_head_stride ..][0..cross_head_stride], ds.attn_out[h * hd ..][0..hd], t_enc, hd, scale);
+            }
+            w.cross_out.matMulCpu(null, ds.proj, ds.attn_out, null, 1, null);
+            kernels.axpyF32(ds.x, ds.proj, 1.0);
+
+            kernels.rmsNorm(ds.x, ds.norm, w.ffn_norm.ptr, rms_eps);
+            w.ffn_gate.matMulCpu(null, ds.ff_gate, ds.norm, null, 1, null);
+            w.ffn_up.matMulCpu(null, ds.ff_up, ds.norm, null, 1, null);
+            swigluInPlace(ds.ff_gate, ds.ff_up);
+            w.ffn_down.matMulCpu(null, ds.proj, ds.ff_gate, null, 1, null);
+            kernels.axpyF32(ds.x, ds.proj, 1.0);
+        }
+        kernels.rmsNorm(ds.x, ds.norm, final_norm.ptr, rms_eps);
+        lm_head.matMulCpu(null, ds.logits, ds.norm, null, 1, null);
+        const cpu_tok = argmaxDeterministic(ds.logits);
+
+        const gpu_tok = gpu.runCohereDecodeStep(&gpu_ctx, pos, &emb, t_enc, true) orelse return error.GpuDecodeFailed;
+        try std.testing.expectEqual(cpu_tok, gpu_tok);
+    }
 }

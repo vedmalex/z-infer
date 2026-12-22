@@ -2,10 +2,12 @@ const std = @import("std");
 const gguf = @import("../core/gguf.zig");
 const kernels = @import("../core/kernels.zig");
 const audio = @import("../core/audio.zig");
+const metal_gguf = @import("../core/metal_gguf.zig");
 
 const GenericGguf = gguf.GenericGguf;
 const TensorView = gguf.TensorView;
 const BlockQ8_0 = gguf.BlockQ8_0;
+const BlockQ5_0 = gguf.BlockQ5_0;
 
 pub const Config = struct {
     d_model: usize = 512,
@@ -429,6 +431,16 @@ const WeightMatrix = union(enum) {
         rows: usize,
         cols: usize,
     },
+    q5_0: struct {
+        ptr: [*]align(1) const BlockQ5_0,
+        rows: usize,
+        cols: usize,
+    },
+    f16_view: struct {
+        ptr: [*]align(1) const f16,
+        rows: usize,
+        cols: usize,
+    },
     f32_view: struct {
         ptr: [*]align(1) const f32,
         rows: usize,
@@ -441,16 +453,67 @@ const WeightMatrix = union(enum) {
     },
 
     fn fromTensor(allocator: std.mem.Allocator, tv: TensorView, expected_rows: usize, expected_cols: usize) !WeightMatrix {
+        _ = allocator;
         const ne = try tv.numElements();
         if (ne != expected_rows * expected_cols) return error.InvalidTensorShape;
+        const nbytes = try tv.byteSize();
+        if (tv.data.len < nbytes) return error.InvalidTensorShape;
         return switch (tv.dtype) {
             .q8_0 => blk: {
                 if (expected_cols % 32 != 0) return error.InvalidTensorShape;
                 break :blk .{ .q8_0 = .{ .ptr = tv.asQ8_0Ptr(), .rows = expected_rows, .cols = expected_cols } };
             },
+            .q5_0 => blk: {
+                if (expected_cols % 32 != 0) return error.InvalidTensorShape;
+                break :blk .{ .q5_0 = .{ .ptr = tv.asQ5_0Ptr(), .rows = expected_rows, .cols = expected_cols } };
+            },
+            .f16 => .{ .f16_view = .{ .ptr = @ptrCast(tv.data.ptr), .rows = expected_rows, .cols = expected_cols } },
             .f32 => .{ .f32_view = .{ .ptr = tv.asF32Ptr(), .rows = expected_rows, .cols = expected_cols } },
-            .f16 => .{ .f32_owned = .{ .data = try tv.copyToF32(allocator), .rows = expected_rows, .cols = expected_cols } },
             else => error.UnsupportedDtype,
+        };
+    }
+
+    fn toMetalDesc(self: WeightMatrix) ?metal_gguf.WeightDesc {
+        return switch (self) {
+            .q8_0 => |q| .{ .kind = .q8_0, .ptr = @ptrCast(q.ptr), .out_dim = q.rows, .in_dim = q.cols },
+            .q5_0 => |q| .{ .kind = .q5_0, .ptr = @ptrCast(q.ptr), .out_dim = q.rows, .in_dim = q.cols },
+            .f16_view => |f| .{ .kind = .f16, .ptr = @ptrCast(f.ptr), .out_dim = f.rows, .in_dim = f.cols },
+            .f32_view, .f32_owned => null,
+        };
+    }
+
+    fn sliceRowsToMetalDesc(self: WeightMatrix, row_start: usize, row_count: usize) ?metal_gguf.WeightDesc {
+        return switch (self) {
+            .q8_0 => |q| blk: {
+                if (row_start + row_count > q.rows) break :blk null;
+                const n_blocks = q.cols / 32;
+                break :blk .{
+                    .kind = .q8_0,
+                    .ptr = @ptrCast(q.ptr + row_start * n_blocks),
+                    .out_dim = row_count,
+                    .in_dim = q.cols,
+                };
+            },
+            .q5_0 => |q| blk: {
+                if (row_start + row_count > q.rows) break :blk null;
+                const n_blocks = q.cols / 32;
+                break :blk .{
+                    .kind = .q5_0,
+                    .ptr = @ptrCast(q.ptr + row_start * n_blocks),
+                    .out_dim = row_count,
+                    .in_dim = q.cols,
+                };
+            },
+            .f16_view => |f| blk: {
+                if (row_start + row_count > f.rows) break :blk null;
+                break :blk .{
+                    .kind = .f16,
+                    .ptr = @ptrCast(f.ptr + row_start * f.cols),
+                    .out_dim = row_count,
+                    .in_dim = f.cols,
+                };
+            },
+            .f32_view, .f32_owned => null,
         };
     }
 
@@ -636,9 +699,18 @@ fn linearForward(
     x: []const f32,
     y: []f32,
     n_tokens: usize,
+    allow_gpu: bool,
 ) void {
+    if (n_tokens == 0) return;
+
     switch (w) {
         .q8_0 => |q| {
+            // Dispatch large multi-token Q8_0 GEMMs to Metal GPU before any CPU PackedAct4 repacking.
+            if (allow_gpu and n_tokens >= 8 and n_tokens *| q.rows *| q.cols >= 2_000_000) {
+                if (metal_gguf.global()) |gpu| {
+                    if (gpu.matMulQ8_0(y, q.ptr, x, q.rows, q.cols, n_tokens, bias)) return;
+                }
+            }
             const n_blocks = q.cols / 32;
             const n_chunks = (n_tokens + 3) / 4;
             const needed_packed = n_chunks * n_blocks;
@@ -718,6 +790,94 @@ fn linearForward(
             if (bias) |b| {
                 for (0..n_tokens) |t| {
                     kernels.addBiasInPlace(y[t * q.rows ..][0..q.rows], b);
+                }
+            }
+        },
+        .q5_0 => |q| {
+            if (allow_gpu and n_tokens >= 8 and n_tokens *| q.rows *| q.cols >= 2_000_000) {
+                if (metal_gguf.global()) |gpu| {
+                    if (gpu.matMulQ5_0(y, q.ptr, x, q.rows, q.cols, n_tokens, bias)) return;
+                }
+            }
+            const Ctx = struct {
+                w_base: [*]align(1) const BlockQ5_0,
+                x: []const f32,
+                y: []f32,
+                n_tokens: usize,
+                cols: usize,
+                rows: usize,
+            };
+            const ctx = Ctx{
+                .w_base = q.ptr,
+                .x = x,
+                .y = y,
+                .n_tokens = n_tokens,
+                .cols = q.cols,
+                .rows = q.rows,
+            };
+            const job = struct {
+                fn run(raw: *const anyopaque, wid: usize, nw: usize) void {
+                    const c: *const Ctx = @ptrCast(@alignCast(raw));
+                    const chunk = (c.rows + nw - 1) / nw;
+                    const r0 = @min(wid * chunk, c.rows);
+                    const r1 = @min(r0 + chunk, c.rows);
+                    if (r0 < r1) {
+                        kernels.matMulQ5_0F32Range(c.y, c.rows, c.w_base, c.x, c.n_tokens, c.cols, r0, r1);
+                    }
+                }
+            }.run;
+            if (pool) |p| {
+                p.dispatch(job, &ctx);
+            } else {
+                kernels.matMulQ5_0F32Range(y, q.rows, q.ptr, x, n_tokens, q.cols, 0, q.rows);
+            }
+            if (bias) |b| {
+                for (0..n_tokens) |t| {
+                    kernels.addBiasInPlace(y[t * q.rows ..][0..q.rows], b);
+                }
+            }
+        },
+        .f16_view => |f| {
+            if (allow_gpu and n_tokens >= 8 and n_tokens *| f.rows *| f.cols >= 2_000_000) {
+                if (metal_gguf.global()) |gpu| {
+                    if (gpu.matMulF16(y, f.ptr, x, f.rows, f.cols, n_tokens, bias)) return;
+                }
+            }
+            const Ctx = struct {
+                w_base: [*]align(1) const f16,
+                x: []const f32,
+                y: []f32,
+                n_tokens: usize,
+                cols: usize,
+                rows: usize,
+            };
+            const ctx = Ctx{
+                .w_base = f.ptr,
+                .x = x,
+                .y = y,
+                .n_tokens = n_tokens,
+                .cols = f.cols,
+                .rows = f.rows,
+            };
+            const job = struct {
+                fn run(raw: *const anyopaque, wid: usize, nw: usize) void {
+                    const c: *const Ctx = @ptrCast(@alignCast(raw));
+                    const chunk = (c.rows + nw - 1) / nw;
+                    const r0 = @min(wid * chunk, c.rows);
+                    const r1 = @min(r0 + chunk, c.rows);
+                    if (r0 < r1) {
+                        kernels.matMulF16F32Range(c.y, c.rows, c.w_base, c.x, c.n_tokens, c.cols, r0, r1);
+                    }
+                }
+            }.run;
+            if (pool) |p| {
+                p.dispatch(job, &ctx);
+            } else {
+                kernels.matMulF16F32Range(y, f.rows, f.ptr, x, n_tokens, f.cols, 0, f.rows);
+            }
+            if (bias) |b| {
+                for (0..n_tokens) |t| {
+                    kernels.addBiasInPlace(y[t * f.rows ..][0..f.rows], b);
                 }
             }
         },
@@ -857,6 +1017,9 @@ pub const NemotronDiarizer = struct {
     rope_max_len: usize,
     rope_cos: []f32,
     rope_sin: []f32,
+
+    gpu_layers: ?[]metal_gguf.NemotronLayerDesc = null,
+    force_cpu: bool = false,
 
     scratch: ScratchBuf,
 
@@ -1119,6 +1282,60 @@ pub const NemotronDiarizer = struct {
         var scratch = try ScratchBuf.init(allocator, cfg, rope_max_len);
         errdefer scratch.deinit(allocator);
 
+        // Pre-build GPU layer descriptors once so forwardChunk has zero per-chunk heap allocations.
+        var gpu_layers: ?[]metal_gguf.NemotronLayerDesc = null;
+        if (cfg.headDim() <= 256) {
+            const descs = try allocator.alloc(metal_gguf.NemotronLayerDesc, cfg.n_layers);
+            var all_gpu_ok = true;
+            for (layers, 0..) |layer, i| {
+                const aq = layer.w_qkv.sliceRowsToMetalDesc(0, cfg.d_model) orelse {
+                    all_gpu_ok = false;
+                    break;
+                };
+                const ak = layer.w_qkv.sliceRowsToMetalDesc(cfg.d_model, cfg.d_model) orelse {
+                    all_gpu_ok = false;
+                    break;
+                };
+                const av = layer.w_qkv.sliceRowsToMetalDesc(2 * cfg.d_model, cfg.d_model) orelse {
+                    all_gpu_ok = false;
+                    break;
+                };
+                const ao = layer.out_proj.weight.toMetalDesc() orelse {
+                    all_gpu_ok = false;
+                    break;
+                };
+                const f0 = layer.ffn_0.weight.toMetalDesc() orelse {
+                    all_gpu_ok = false;
+                    break;
+                };
+                const f3 = layer.ffn_3.weight.toMetalDesc() orelse {
+                    all_gpu_ok = false;
+                    break;
+                };
+                descs[i] = .{
+                    .norm1_w = layer.norm1_w,
+                    .norm1_b = layer.norm1_b,
+                    .attn_q = aq,
+                    .attn_k = ak,
+                    .attn_v = av,
+                    .out_proj = ao,
+                    .out_proj_b = layer.out_proj.bias,
+                    .norm2_w = layer.norm2_w,
+                    .norm2_b = layer.norm2_b,
+                    .ffn_0 = f0,
+                    .ffn_0_b = layer.ffn_0.bias,
+                    .ffn_3 = f3,
+                    .ffn_3_b = layer.ffn_3.bias,
+                };
+            }
+            if (all_gpu_ok) {
+                gpu_layers = descs;
+            } else {
+                allocator.free(descs);
+            }
+        }
+        errdefer if (gpu_layers) |gl| allocator.free(gl);
+
         var pool_ptr: ?*kernels.ThreadPool = null;
         if (io_opt) |io| {
             if (n_threads > 1) {
@@ -1150,6 +1367,8 @@ pub const NemotronDiarizer = struct {
             .rope_max_len = rope_max_len,
             .rope_cos = rope.cos,
             .rope_sin = rope.sin,
+            .gpu_layers = gpu_layers,
+            .force_cpu = false,
             .scratch = scratch,
         };
     }
@@ -1159,6 +1378,10 @@ pub const NemotronDiarizer = struct {
             p.deinit();
             self.allocator.destroy(p);
             self.pool = null;
+        }
+        if (self.gpu_layers) |gl| {
+            self.allocator.free(gl);
+            self.gpu_layers = null;
         }
         self.scratch.deinit(self.allocator);
         self.allocator.free(self.rope_cos);
@@ -1230,227 +1453,258 @@ pub const NemotronDiarizer = struct {
         const ctx = self.scratch.ctx[0 .. t_len * d];
         const ff = self.scratch.ff[0 .. t_len * cfg.d_ff];
         const x_packed = self.scratch.x_packed;
+        const allow_gpu = !self.force_cpu;
 
-        @memcpy(x, embs[0 .. t_len * d]);
+        // Fast 1-pass Metal GPU RoPE Transformer encoder + final LayerNorm
+        // (0 inter-layer CPU<->GPU copies, 0 CPU PackedAct4 repacking, 1 waitUntilCompleted).
+        var used_gpu_enc = false;
+        if (allow_gpu and t_len >= 8) {
+            if (self.gpu_layers) |gpu_layers| {
+                if (metal_gguf.global()) |gpu| {
+                    const enc_cfg = metal_gguf.NemotronEncConfig{
+                        .d_model = d,
+                        .d_ff = cfg.d_ff,
+                        .n_heads = n_heads,
+                        .head_dim = hd,
+                        .ln_eps = eps,
+                    };
+                    used_gpu_enc = gpu.runNemotronEncoder(
+                        embs[0 .. t_len * d],
+                        h,
+                        t_len,
+                        enc_cfg,
+                        gpu_layers,
+                        self.final_norm_w,
+                        self.final_norm_b,
+                        self.rope_cos,
+                        self.rope_sin,
+                    );
+                }
+            }
+        }
 
         if (self.pool) |p| p.beginBurst();
         defer if (self.pool) |p| p.endBurst();
 
-        for (self.layers) |layer| {
-            // 1. Pre-attention LayerNorm
-            for (0..t_len) |t| {
-                kernels.layerNorm(h[t * d ..][0..d], x[t * d ..][0..d], layer.norm1_w, layer.norm1_b, eps);
-            }
+        if (!used_gpu_enc) {
+            @memcpy(x, embs[0 .. t_len * d]);
 
-            // 2. QKV projection (no bias)
-            linearForward(self.pool, x_packed, layer.w_qkv, null, h, qkv, t_len);
-
-            // Split & transpose to [n_heads, t_len, head_dim] + apply NEOX RoPE
-            for (0..t_len) |t| {
-                const qkv_row = qkv[t * 3 * d ..][0 .. 3 * d];
-                const cos_row = self.rope_cos[t * half_hd ..][0..half_hd];
-                const sin_row = self.rope_sin[t * half_hd ..][0..half_hd];
-                for (0..n_heads) |hi| {
-                    const dst_off = (hi * t_len + t) * hd;
-                    const q_dst = q_buf[dst_off..][0..hd];
-                    const k_dst = k_buf[dst_off..][0..hd];
-                    const v_dst = v_buf[dst_off..][0..hd];
-                    @memcpy(q_dst, qkv_row[hi * hd ..][0..hd]);
-                    @memcpy(k_dst, qkv_row[d + hi * hd ..][0..hd]);
-                    @memcpy(v_dst, qkv_row[2 * d + hi * hd ..][0..hd]);
-                    kernels.ropeNeoxInPlace(q_dst, cos_row, sin_row);
-                    kernels.ropeNeoxInPlace(k_dst, cos_row, sin_row);
+            for (self.layers) |layer| {
+                // 1. Pre-attention LayerNorm
+                for (0..t_len) |t| {
+                    kernels.layerNorm(h[t * d ..][0..d], x[t * d ..][0..d], layer.norm1_w, layer.norm1_b, eps);
                 }
-            }
 
-            // 3. Parallel multi-head self-attention with stack-local online softmax (`fastExp4`)
-            {
-                var next_task = std.atomic.Value(usize).init(0);
-                const total_tasks = n_heads * t_len;
-                const AttnCtx = struct {
-                    q_ptr: [*]const f32,
-                    k_ptr: [*]const f32,
-                    v_ptr: [*]const f32,
-                    ctx_ptr: [*]f32,
-                    t_len: usize,
-                    d: usize,
-                    hd: usize,
-                    scale: f32,
-                    total_tasks: usize,
-                    next_task: *std.atomic.Value(usize),
-                };
-                const attn_ctx = AttnCtx{
-                    .q_ptr = q_buf.ptr,
-                    .k_ptr = k_buf.ptr,
-                    .v_ptr = v_buf.ptr,
-                    .ctx_ptr = ctx.ptr,
-                    .t_len = t_len,
-                    .d = d,
-                    .hd = hd,
-                    .scale = scale,
-                    .total_tasks = total_tasks,
-                    .next_task = &next_task,
-                };
-                const attn_job = struct {
-                    fn run(raw: *const anyopaque, _: usize, _: usize) void {
-                        const c: *const AttnCtx = @ptrCast(@alignCast(raw));
-                        const V4 = @Vector(4, f32);
-                        const V8 = @Vector(8, f32);
-                        const tile: usize = 8;
-                        var stack_acc: [256]f32 = undefined;
+                // 2. QKV projection (no bias)
+                linearForward(self.pool, x_packed, layer.w_qkv, null, h, qkv, t_len, allow_gpu);
 
-                        while (true) {
-                            const task0 = c.next_task.fetchAdd(tile, .monotonic);
-                            if (task0 >= c.total_tasks) break;
-                            const task1 = @min(task0 + tile, c.total_tasks);
-                            var task = task0;
-                            while (task < task1) : (task += 1) {
-                                const hi = task / c.t_len;
-                                const tq = task % c.t_len;
-                                const head_base = hi * c.t_len * c.hd;
-                                const q_vec = c.q_ptr + head_base + tq * c.hd;
-                                const k_head = c.k_ptr + head_base;
-                                const v_head = c.v_ptr + head_base;
-                                const ctx_dst = c.ctx_ptr + tq * c.d + hi * c.hd;
+                // Split & transpose to [n_heads, t_len, head_dim] + apply NEOX RoPE
+                for (0..t_len) |t| {
+                    const qkv_row = qkv[t * 3 * d ..][0 .. 3 * d];
+                    const cos_row = self.rope_cos[t * half_hd ..][0..half_hd];
+                    const sin_row = self.rope_sin[t * half_hd ..][0..half_hd];
+                    for (0..n_heads) |hi| {
+                        const dst_off = (hi * t_len + t) * hd;
+                        const q_dst = q_buf[dst_off..][0..hd];
+                        const k_dst = k_buf[dst_off..][0..hd];
+                        const v_dst = v_buf[dst_off..][0..hd];
+                        @memcpy(q_dst, qkv_row[hi * hd ..][0..hd]);
+                        @memcpy(k_dst, qkv_row[d + hi * hd ..][0..hd]);
+                        @memcpy(v_dst, qkv_row[2 * d + hi * hd ..][0..hd]);
+                        kernels.ropeNeoxInPlace(q_dst, cos_row, sin_row);
+                        kernels.ropeNeoxInPlace(k_dst, cos_row, sin_row);
+                    }
+                }
 
-                                const use_stack = c.hd <= stack_acc.len;
-                                const acc: [*]f32 = if (use_stack) &stack_acc else ctx_dst;
-                                @memset(acc[0..c.hd], 0.0);
+                // 3. Parallel multi-head self-attention with stack-local online softmax (`fastExp4`)
+                {
+                    var next_task = std.atomic.Value(usize).init(0);
+                    const total_tasks = n_heads * t_len;
+                    const AttnCtx = struct {
+                        q_ptr: [*]const f32,
+                        k_ptr: [*]const f32,
+                        v_ptr: [*]const f32,
+                        ctx_ptr: [*]f32,
+                        t_len: usize,
+                        d: usize,
+                        hd: usize,
+                        scale: f32,
+                        total_tasks: usize,
+                        next_task: *std.atomic.Value(usize),
+                    };
+                    const attn_ctx = AttnCtx{
+                        .q_ptr = q_buf.ptr,
+                        .k_ptr = k_buf.ptr,
+                        .v_ptr = v_buf.ptr,
+                        .ctx_ptr = ctx.ptr,
+                        .t_len = t_len,
+                        .d = d,
+                        .hd = hd,
+                        .scale = scale,
+                        .total_tasks = total_tasks,
+                        .next_task = &next_task,
+                    };
+                    const attn_job = struct {
+                        fn run(raw: *const anyopaque, _: usize, _: usize) void {
+                            const c: *const AttnCtx = @ptrCast(@alignCast(raw));
+                            const V4 = @Vector(4, f32);
+                            const V8 = @Vector(8, f32);
+                            const tile: usize = 8;
+                            var stack_acc: [256]f32 = undefined;
 
-                                var m: f32 = -std.math.inf(f32);
-                                var l: f32 = 0.0;
-                                var tk: usize = 0;
+                            while (true) {
+                                const task0 = c.next_task.fetchAdd(tile, .monotonic);
+                                if (task0 >= c.total_tasks) break;
+                                const task1 = @min(task0 + tile, c.total_tasks);
+                                var task = task0;
+                                while (task < task1) : (task += 1) {
+                                    const hi = task / c.t_len;
+                                    const tq = task % c.t_len;
+                                    const head_base = hi * c.t_len * c.hd;
+                                    const q_vec = c.q_ptr + head_base + tq * c.hd;
+                                    const k_head = c.k_ptr + head_base;
+                                    const v_head = c.v_ptr + head_base;
+                                    const ctx_dst = c.ctx_ptr + tq * c.d + hi * c.hd;
 
-                                while (tk + 4 <= c.t_len) : (tk += 4) {
-                                    const s0 = dotF32Simd(q_vec, k_head + tk * c.hd, c.hd) * c.scale;
-                                    const s1 = dotF32Simd(q_vec, k_head + (tk + 1) * c.hd, c.hd) * c.scale;
-                                    const s2 = dotF32Simd(q_vec, k_head + (tk + 2) * c.hd, c.hd) * c.scale;
-                                    const s3 = dotF32Simd(q_vec, k_head + (tk + 3) * c.hd, c.hd) * c.scale;
-                                    const sv: V4 = .{ s0, s1, s2, s3 };
-                                    const block_max = @reduce(.Max, sv);
-                                    const m_new = @max(m, block_max);
-                                    if (m_new > m) {
-                                        if (l > 0.0) {
-                                            const corr_arr: [4]f32 = kernels.fastExp4(@splat(m - m_new));
-                                            const corr = corr_arr[0];
-                                            l *= corr;
-                                            const cv: V8 = @splat(corr);
-                                            var j: usize = 0;
-                                            while (j + 8 <= c.hd) : (j += 8) {
-                                                const av: V8 = acc[j..][0..8].*;
-                                                acc[j..][0..8].* = av * cv;
+                                    const use_stack = c.hd <= stack_acc.len;
+                                    const acc: [*]f32 = if (use_stack) &stack_acc else ctx_dst;
+                                    @memset(acc[0..c.hd], 0.0);
+
+                                    var m: f32 = -std.math.inf(f32);
+                                    var l: f32 = 0.0;
+                                    var tk: usize = 0;
+
+                                    while (tk + 4 <= c.t_len) : (tk += 4) {
+                                        const s0 = dotF32Simd(q_vec, k_head + tk * c.hd, c.hd) * c.scale;
+                                        const s1 = dotF32Simd(q_vec, k_head + (tk + 1) * c.hd, c.hd) * c.scale;
+                                        const s2 = dotF32Simd(q_vec, k_head + (tk + 2) * c.hd, c.hd) * c.scale;
+                                        const s3 = dotF32Simd(q_vec, k_head + (tk + 3) * c.hd, c.hd) * c.scale;
+                                        const sv: V4 = .{ s0, s1, s2, s3 };
+                                        const block_max = @reduce(.Max, sv);
+                                        const m_new = @max(m, block_max);
+                                        if (m_new > m) {
+                                            if (l > 0.0) {
+                                                const corr_arr: [4]f32 = kernels.fastExp4(@splat(m - m_new));
+                                                const corr = corr_arr[0];
+                                                l *= corr;
+                                                const cv: V8 = @splat(corr);
+                                                var j: usize = 0;
+                                                while (j + 8 <= c.hd) : (j += 8) {
+                                                    const av: V8 = acc[j..][0..8].*;
+                                                    acc[j..][0..8].* = av * cv;
+                                                }
+                                                while (j < c.hd) : (j += 1) acc[j] *= corr;
                                             }
-                                            while (j < c.hd) : (j += 1) acc[j] *= corr;
+                                            m = m_new;
                                         }
-                                        m = m_new;
-                                    }
-                                    const ev: [4]f32 = kernels.fastExp4(sv - @as(V4, @splat(m)));
-                                    l += (ev[0] + ev[1]) + (ev[2] + ev[3]);
+                                        const ev: [4]f32 = kernels.fastExp4(sv - @as(V4, @splat(m)));
+                                        l += (ev[0] + ev[1]) + (ev[2] + ev[3]);
 
-                                    const v0 = v_head + tk * c.hd;
-                                    const v1 = v_head + (tk + 1) * c.hd;
-                                    const v2 = v_head + (tk + 2) * c.hd;
-                                    const v3 = v_head + (tk + 3) * c.hd;
-                                    const w0: V8 = @splat(ev[0]);
-                                    const w1: V8 = @splat(ev[1]);
-                                    const w2: V8 = @splat(ev[2]);
-                                    const w3: V8 = @splat(ev[3]);
-                                    var j: usize = 0;
-                                    while (j + 8 <= c.hd) : (j += 8) {
-                                        var av: V8 = acc[j..][0..8].*;
-                                        av = @mulAdd(V8, w0, v0[j..][0..8].*, av);
-                                        av = @mulAdd(V8, w1, v1[j..][0..8].*, av);
-                                        av = @mulAdd(V8, w2, v2[j..][0..8].*, av);
-                                        av = @mulAdd(V8, w3, v3[j..][0..8].*, av);
-                                        acc[j..][0..8].* = av;
+                                        const v0 = v_head + tk * c.hd;
+                                        const v1 = v_head + (tk + 1) * c.hd;
+                                        const v2 = v_head + (tk + 2) * c.hd;
+                                        const v3 = v_head + (tk + 3) * c.hd;
+                                        const w0: V8 = @splat(ev[0]);
+                                        const w1: V8 = @splat(ev[1]);
+                                        const w2: V8 = @splat(ev[2]);
+                                        const w3: V8 = @splat(ev[3]);
+                                        var j: usize = 0;
+                                        while (j + 8 <= c.hd) : (j += 8) {
+                                            var av: V8 = acc[j..][0..8].*;
+                                            av = @mulAdd(V8, w0, v0[j..][0..8].*, av);
+                                            av = @mulAdd(V8, w1, v1[j..][0..8].*, av);
+                                            av = @mulAdd(V8, w2, v2[j..][0..8].*, av);
+                                            av = @mulAdd(V8, w3, v3[j..][0..8].*, av);
+                                            acc[j..][0..8].* = av;
+                                        }
+                                        while (j < c.hd) : (j += 1) {
+                                            var a = acc[j];
+                                            a = @mulAdd(f32, ev[0], v0[j], a);
+                                            a = @mulAdd(f32, ev[1], v1[j], a);
+                                            a = @mulAdd(f32, ev[2], v2[j], a);
+                                            a = @mulAdd(f32, ev[3], v3[j], a);
+                                            acc[j] = a;
+                                        }
                                     }
-                                    while (j < c.hd) : (j += 1) {
-                                        var a = acc[j];
-                                        a = @mulAdd(f32, ev[0], v0[j], a);
-                                        a = @mulAdd(f32, ev[1], v1[j], a);
-                                        a = @mulAdd(f32, ev[2], v2[j], a);
-                                        a = @mulAdd(f32, ev[3], v3[j], a);
-                                        acc[j] = a;
-                                    }
-                                }
 
-                                while (tk < c.t_len) : (tk += 1) {
-                                    const s = dotF32Simd(q_vec, k_head + tk * c.hd, c.hd) * c.scale;
-                                    const m_new = @max(m, s);
-                                    if (m_new > m) {
-                                        if (l > 0.0) {
-                                            const corr_arr: [4]f32 = kernels.fastExp4(@splat(m - m_new));
-                                            const corr = corr_arr[0];
-                                            l *= corr;
-                                            const cv: V8 = @splat(corr);
-                                            var j: usize = 0;
-                                            while (j + 8 <= c.hd) : (j += 8) {
-                                                const av: V8 = acc[j..][0..8].*;
-                                                acc[j..][0..8].* = av * cv;
+                                    while (tk < c.t_len) : (tk += 1) {
+                                        const s = dotF32Simd(q_vec, k_head + tk * c.hd, c.hd) * c.scale;
+                                        const m_new = @max(m, s);
+                                        if (m_new > m) {
+                                            if (l > 0.0) {
+                                                const corr_arr: [4]f32 = kernels.fastExp4(@splat(m - m_new));
+                                                const corr = corr_arr[0];
+                                                l *= corr;
+                                                const cv: V8 = @splat(corr);
+                                                var j: usize = 0;
+                                                while (j + 8 <= c.hd) : (j += 8) {
+                                                    const av: V8 = acc[j..][0..8].*;
+                                                    acc[j..][0..8].* = av * cv;
+                                                }
+                                                while (j < c.hd) : (j += 1) acc[j] *= corr;
                                             }
-                                            while (j < c.hd) : (j += 1) acc[j] *= corr;
+                                            m = m_new;
                                         }
-                                        m = m_new;
+                                        const w_arr: [4]f32 = kernels.fastExp4(@splat(s - m));
+                                        const w_attn = w_arr[0];
+                                        l += w_attn;
+                                        const v_vec = v_head + tk * c.hd;
+                                        const wv: V8 = @splat(w_attn);
+                                        var j: usize = 0;
+                                        while (j + 8 <= c.hd) : (j += 8) {
+                                            const av: V8 = acc[j..][0..8].*;
+                                            acc[j..][0..8].* = @mulAdd(V8, wv, v_vec[j..][0..8].*, av);
+                                        }
+                                        while (j < c.hd) : (j += 1) {
+                                            acc[j] = @mulAdd(f32, w_attn, v_vec[j], acc[j]);
+                                        }
                                     }
-                                    const w_arr: [4]f32 = kernels.fastExp4(@splat(s - m));
-                                    const w_attn = w_arr[0];
-                                    l += w_attn;
-                                    const v_vec = v_head + tk * c.hd;
-                                    const wv: V8 = @splat(w_attn);
+
+                                    const inv_l: f32 = if (l > 0.0) 1.0 / l else 0.0;
+                                    const inv_lv: V8 = @splat(inv_l);
                                     var j: usize = 0;
                                     while (j + 8 <= c.hd) : (j += 8) {
                                         const av: V8 = acc[j..][0..8].*;
-                                        acc[j..][0..8].* = @mulAdd(V8, wv, v_vec[j..][0..8].*, av);
+                                        ctx_dst[j..][0..8].* = av * inv_lv;
                                     }
                                     while (j < c.hd) : (j += 1) {
-                                        acc[j] = @mulAdd(f32, w_attn, v_vec[j], acc[j]);
+                                        ctx_dst[j] = acc[j] * inv_l;
                                     }
-                                }
-
-                                const inv_l: f32 = if (l > 0.0) 1.0 / l else 0.0;
-                                const inv_lv: V8 = @splat(inv_l);
-                                var j: usize = 0;
-                                while (j + 8 <= c.hd) : (j += 8) {
-                                    const av: V8 = acc[j..][0..8].*;
-                                    ctx_dst[j..][0..8].* = av * inv_lv;
-                                }
-                                while (j < c.hd) : (j += 1) {
-                                    ctx_dst[j] = acc[j] * inv_l;
                                 }
                             }
                         }
+                    }.run;
+                    if (self.pool) |p| {
+                        p.dispatch(attn_job, &attn_ctx);
+                    } else {
+                        attn_job(&attn_ctx, 0, 1);
                     }
-                }.run;
-                if (self.pool) |p| {
-                    p.dispatch(attn_job, &attn_ctx);
-                } else {
-                    attn_job(&attn_ctx, 0, 1);
                 }
+
+                // 4. Out projection + residual
+                linearForward(self.pool, x_packed, layer.out_proj.weight, layer.out_proj.bias, ctx, h, t_len, allow_gpu);
+                kernels.addBiasInPlace(x, h);
+
+                // 5. FFN: LayerNorm -> Linear(d_ff) -> GELU -> Linear(d_model) + residual
+                for (0..t_len) |t| {
+                    kernels.layerNorm(h[t * d ..][0..d], x[t * d ..][0..d], layer.norm2_w, layer.norm2_b, eps);
+                }
+                linearForward(self.pool, x_packed, layer.ffn_0.weight, layer.ffn_0.bias, h, ff, t_len, allow_gpu);
+                kernels.geluExactInPlace(ff);
+                linearForward(self.pool, x_packed, layer.ffn_3.weight, layer.ffn_3.bias, ff, h, t_len, allow_gpu);
+                kernels.addBiasInPlace(x, h);
             }
 
-            // 4. Out projection + residual
-            linearForward(self.pool, x_packed, layer.out_proj.weight, layer.out_proj.bias, ctx, h, t_len);
-            kernels.addBiasInPlace(x, h);
-
-            // 5. FFN: LayerNorm -> Linear(d_ff) -> GELU -> Linear(d_model) + residual
+            // Final LayerNorm
             for (0..t_len) |t| {
-                kernels.layerNorm(h[t * d ..][0..d], x[t * d ..][0..d], layer.norm2_w, layer.norm2_b, eps);
+                kernels.layerNorm(h[t * d ..][0..d], x[t * d ..][0..d], self.final_norm_w, self.final_norm_b, eps);
             }
-            linearForward(self.pool, x_packed, layer.ffn_0.weight, layer.ffn_0.bias, h, ff, t_len);
-            kernels.geluExactInPlace(ff);
-            linearForward(self.pool, x_packed, layer.ffn_3.weight, layer.ffn_3.bias, ff, h, t_len);
-            kernels.addBiasInPlace(x, h);
-        }
-
-        // Final LayerNorm
-        for (0..t_len) |t| {
-            kernels.layerNorm(h[t * d ..][0..d], x[t * d ..][0..d], self.final_norm_w, self.final_norm_b, eps);
         }
 
         // encoder_proj: [t_len, d_model] -> [t_len, head_hidden]
         const hh = cfg.head_hidden;
         const h192 = self.scratch.h192[0 .. t_len * hh];
-        linearForward(self.pool, x_packed, self.encoder_proj.weight, self.encoder_proj.bias, h, h192, t_len);
+        linearForward(self.pool, x_packed, self.encoder_proj.weight, self.encoder_proj.bias, h, h192, t_len, allow_gpu);
 
         // Parallel subpixel_upsample Conv1d(in=hh, out=upsample_factor*hh, k=3, pad=1)
         // Weights are repacked to [out_ch, 3, in_ch] so dotF32Simd (@Vector(8, f32) x 4 accs) is contiguous!
@@ -1518,9 +1772,9 @@ pub const NemotronDiarizer = struct {
         const t_hires = t_len * cfg.upsample_factor;
         const head_tmp = self.scratch.head_tmp[0 .. t_hires * hh];
         reluInPlace(up);
-        linearForward(self.pool, x_packed, self.head_fc1.weight, self.head_fc1.bias, up, head_tmp, t_hires);
+        linearForward(self.pool, x_packed, self.head_fc1.weight, self.head_fc1.bias, up, head_tmp, t_hires, allow_gpu);
         reluInPlace(head_tmp);
-        linearForward(self.pool, x_packed, self.head_fc2.weight, self.head_fc2.bias, head_tmp, probs_hires[0 .. t_hires * cfg.num_speakers], t_hires);
+        linearForward(self.pool, x_packed, self.head_fc2.weight, self.head_fc2.bias, head_tmp, probs_hires[0 .. t_hires * cfg.num_speakers], t_hires, allow_gpu);
         kernels.sigmoidInPlace(probs_hires[0 .. t_hires * cfg.num_speakers]);
 
         // Coarse probs: mean over upsample_factor subframes
@@ -1573,7 +1827,7 @@ pub const NemotronDiarizer = struct {
         const embs = try allocator.alloc(f32, n_sub * cfg.d_model);
         errdefer allocator.free(embs);
 
-        linearForward(self.pool, self.scratch.x_packed, self.pre_encode_proj.weight, self.pre_encode_proj.bias, stacked, embs, n_sub);
+        linearForward(self.pool, self.scratch.x_packed, self.pre_encode_proj.weight, self.pre_encode_proj.bias, stacked, embs, n_sub, !self.force_cpu);
         for (0..n_sub) |t| {
             const row = embs[t * cfg.d_model ..][0..cfg.d_model];
             kernels.layerNorm(row, row, self.embed_norm_w, self.embed_norm_b, 1e-5);
@@ -2028,6 +2282,295 @@ test "NemotronDiarizer synthetic tiny-model end-to-end streaming" {
         for (res.probs_hires) |p| {
             try std.testing.expect(std.math.isFinite(p));
             try std.testing.expect(p >= 0.0 and p <= 1.0);
+        }
+    }
+}
+
+const TinyQ8TensorDesc = struct {
+    name: []const u8,
+    n_elems: usize,
+    is_q8: bool,
+    seed: usize,
+    scale: f32,
+    bias_offset: f32 = 0.0,
+};
+
+fn buildTinySortformerQ8_0Gguf(allocator: std.mem.Allocator) ![]u8 {
+    const d_model: usize = 64;
+    const n_layers: usize = 3;
+    const n_heads: usize = 2;
+    const d_ff: usize = 128;
+    const head_hidden: usize = 32;
+    const num_speakers: usize = 4;
+    const chunk_len: usize = 12;
+    const spkcache_len: usize = 12;
+    const subsampling_factor: usize = 2;
+    const upsample_factor: usize = 2;
+    const n_mels: usize = 16;
+    const n_fft: usize = 16;
+    const n_bins: usize = n_fft / 2 + 1;
+
+    var descs = std.ArrayList(TinyQ8TensorDesc).empty;
+    defer descs.deinit(allocator);
+    var owned_names = std.ArrayList([]u8).empty;
+    defer {
+        for (owned_names.items) |s| allocator.free(s);
+        owned_names.deinit(allocator);
+    }
+
+    try descs.append(allocator, .{ .name = "preprocessor.fb", .n_elems = n_mels * n_bins, .is_q8 = false, .seed = 1, .scale = 0.02 });
+    try descs.append(allocator, .{ .name = "learnable_sil_emb", .n_elems = d_model, .is_q8 = false, .seed = 2, .scale = 0.1 });
+    try descs.append(allocator, .{ .name = "encoder.pre_encode.proj.weight", .n_elems = d_model * n_mels * subsampling_factor, .is_q8 = true, .seed = 3, .scale = 0.0004 });
+    try descs.append(allocator, .{ .name = "encoder.embed_norm.weight", .n_elems = d_model, .is_q8 = false, .seed = 4, .scale = 0.1, .bias_offset = 1.0 });
+    try descs.append(allocator, .{ .name = "encoder.embed_norm.bias", .n_elems = d_model, .is_q8 = false, .seed = 5, .scale = 0.05 });
+
+    for (0..n_layers) |i| {
+        const base_seed = 100 + i * 31;
+        const specs = [_]struct { suffix: []const u8, n: usize, q8: bool, s: usize, sc: f32, off: f32 }{
+            .{ .suffix = "norm1.weight", .n = d_model, .q8 = false, .s = base_seed + 1, .sc = 0.12, .off = 1.0 },
+            .{ .suffix = "norm1.bias", .n = d_model, .q8 = false, .s = base_seed + 2, .sc = 0.05, .off = 0.0 },
+            .{ .suffix = "attn.w_qkv.weight", .n = 3 * d_model * d_model, .q8 = true, .s = base_seed + 3, .sc = 0.00025, .off = 0.0 },
+            .{ .suffix = "attn.out_proj.weight", .n = d_model * d_model, .q8 = true, .s = base_seed + 4, .sc = 0.00025, .off = 0.0 },
+            .{ .suffix = "attn.out_proj.bias", .n = d_model, .q8 = false, .s = base_seed + 5, .sc = 0.05, .off = 0.0 },
+            .{ .suffix = "norm2.weight", .n = d_model, .q8 = false, .s = base_seed + 6, .sc = 0.12, .off = 1.0 },
+            .{ .suffix = "norm2.bias", .n = d_model, .q8 = false, .s = base_seed + 7, .sc = 0.05, .off = 0.0 },
+            .{ .suffix = "ffn.net.0.weight", .n = d_ff * d_model, .q8 = true, .s = base_seed + 8, .sc = 0.00025, .off = 0.0 },
+            .{ .suffix = "ffn.net.0.bias", .n = d_ff, .q8 = false, .s = base_seed + 9, .sc = 0.05, .off = 0.0 },
+            .{ .suffix = "ffn.net.3.weight", .n = d_model * d_ff, .q8 = true, .s = base_seed + 10, .sc = 0.0002, .off = 0.0 },
+            .{ .suffix = "ffn.net.3.bias", .n = d_model, .q8 = false, .s = base_seed + 11, .sc = 0.05, .off = 0.0 },
+        };
+        for (specs) |sp| {
+            const name = try std.fmt.allocPrint(allocator, "encoder.layers.{d}.{s}", .{ i, sp.suffix });
+            try owned_names.append(allocator, name);
+            try descs.append(allocator, .{ .name = name, .n_elems = sp.n, .is_q8 = sp.q8, .seed = sp.s, .scale = sp.sc, .bias_offset = sp.off });
+        }
+    }
+
+    try descs.append(allocator, .{ .name = "encoder.final_norm.weight", .n_elems = d_model, .is_q8 = false, .seed = 500, .scale = 0.1, .bias_offset = 1.0 });
+    try descs.append(allocator, .{ .name = "encoder.final_norm.bias", .n_elems = d_model, .is_q8 = false, .seed = 501, .scale = 0.05 });
+    try descs.append(allocator, .{ .name = "encoder_proj.weight", .n_elems = head_hidden * d_model, .is_q8 = true, .seed = 502, .scale = 0.0004 });
+    try descs.append(allocator, .{ .name = "encoder_proj.bias", .n_elems = head_hidden, .is_q8 = false, .seed = 503, .scale = 0.05 });
+    try descs.append(allocator, .{ .name = "subpixel_upsample.weight", .n_elems = upsample_factor * head_hidden * head_hidden * 3, .is_q8 = false, .seed = 504, .scale = 0.05 });
+    try descs.append(allocator, .{ .name = "subpixel_upsample.bias", .n_elems = upsample_factor * head_hidden, .is_q8 = false, .seed = 505, .scale = 0.05 });
+    try descs.append(allocator, .{ .name = "head.first_hidden_to_hidden.weight", .n_elems = head_hidden * head_hidden, .is_q8 = true, .seed = 506, .scale = 0.0005 });
+    try descs.append(allocator, .{ .name = "head.first_hidden_to_hidden.bias", .n_elems = head_hidden, .is_q8 = false, .seed = 507, .scale = 0.05 });
+    try descs.append(allocator, .{ .name = "head.single_hidden_to_spks.weight", .n_elems = num_speakers * head_hidden, .is_q8 = true, .seed = 508, .scale = 0.001 });
+    try descs.append(allocator, .{ .name = "head.single_hidden_to_spks.bias", .n_elems = num_speakers, .is_q8 = false, .seed = 509, .scale = 0.4 });
+
+    var buf = std.ArrayList(u8).empty;
+    errdefer buf.deinit(allocator);
+
+    try buf.appendSlice(allocator, "GGUF");
+    try appendU32(&buf, allocator, 3);
+    try appendU64(&buf, allocator, descs.items.len);
+    try appendU64(&buf, allocator, 12); // n_kv
+
+    try appendKvU32(&buf, allocator, "sortformer.encoder.d_model", d_model);
+    try appendKvU32(&buf, allocator, "sortformer.encoder.n_layers", n_layers);
+    try appendKvU32(&buf, allocator, "sortformer.encoder.n_heads", n_heads);
+    try appendKvU32(&buf, allocator, "sortformer.encoder.d_ff", d_ff);
+    try appendKvU32(&buf, allocator, "sortformer.head_hidden", head_hidden);
+    try appendKvU32(&buf, allocator, "sortformer.num_speakers", num_speakers);
+    try appendKvU32(&buf, allocator, "sortformer.streaming.chunk_len", chunk_len);
+    try appendKvU32(&buf, allocator, "sortformer.streaming.spkcache_len", spkcache_len);
+    try appendKvU32(&buf, allocator, "sortformer.encoder.subsampling_factor", subsampling_factor);
+    try appendKvU32(&buf, allocator, "sortformer.upsample_factor", upsample_factor);
+    try appendKvU32(&buf, allocator, "sortformer.preprocessor.n_mels", n_mels);
+    try appendKvU32(&buf, allocator, "sortformer.preprocessor.n_fft", n_fft);
+
+    // Tensor info table
+    var offset: u64 = 0;
+    for (descs.items) |desc| {
+        try appendStr(&buf, allocator, desc.name);
+        try appendU32(&buf, allocator, 1); // 1D flattened
+        try appendU64(&buf, allocator, desc.n_elems);
+        try appendU32(&buf, allocator, if (desc.is_q8) 8 else 0); // GGML_TYPE_Q8_0 (8) or F32 (0)
+        try appendU64(&buf, allocator, offset);
+        const bytes: u64 = if (desc.is_q8)
+            @as(u64, desc.n_elems / 32) * @sizeOf(BlockQ8_0)
+        else
+            @as(u64, desc.n_elems) * 4;
+        offset = std.mem.alignForward(u64, offset + bytes, 32);
+    }
+
+    // Pad header to 32-byte alignment
+    const aligned_hdr = std.mem.alignForward(usize, buf.items.len, 32);
+    try buf.appendNTimes(allocator, 0, aligned_hdr - buf.items.len);
+
+    // Tensor data
+    for (descs.items) |desc| {
+        if (desc.is_q8) {
+            const n_blocks = desc.n_elems / 32;
+            for (0..n_blocks) |b| {
+                var blk: BlockQ8_0 = .{
+                    .d = @floatCast(desc.scale * @as(f32, @floatFromInt(((desc.seed * 7 + b * 3) % 9) + 1))),
+                    .qs = undefined,
+                };
+                for (0..32) |k| {
+                    const v: i32 = @as(i32, @intCast((desc.seed * 19 + b * 29 + k * 13 + 7) % 241)) - 120;
+                    blk.qs[k] = @intCast(v);
+                }
+                try buf.appendSlice(allocator, std.mem.asBytes(&blk));
+            }
+        } else {
+            for (0..desc.n_elems) |k| {
+                const raw: i32 = @as(i32, @intCast((desc.seed * 17 + k * 23 + 5) % 97)) - 48;
+                const val = desc.bias_offset + (@as(f32, @floatFromInt(raw)) / 48.0) * desc.scale;
+                try appendF32(&buf, allocator, val);
+            }
+        }
+        const aligned_cur = std.mem.alignForward(usize, buf.items.len, 32);
+        try buf.appendNTimes(allocator, 0, aligned_cur - buf.items.len);
+    }
+
+    return try buf.toOwnedSlice(allocator);
+}
+
+test "NemotronDiarizer Metal GPU vs CPU parity (1-pass Q8_0 encoder + streaming + segments)" {
+    const allocator = std.testing.allocator;
+    const gguf_bytes = try buildTinySortformerQ8_0Gguf(allocator);
+    defer allocator.free(gguf_bytes);
+
+    var g = try GenericGguf.initFromBytes(allocator, gguf_bytes);
+    defer g.deinit();
+
+    var diar = try NemotronDiarizer.initFromGenericGguf(allocator, &g, 1);
+    defer diar.deinit();
+
+    // All encoder layers are Q8_0 and head_dim=32 <= 256 -> GPU layer descriptors must be built.
+    try std.testing.expect(diar.gpu_layers != null);
+
+    // Test single-chunk (12 >= 8), streaming multi-chunk with AOSC (24 > chunk_len=12), and small fallback (4 < 8).
+    for ([_]struct { n_sub: usize, streaming: bool }{
+        .{ .n_sub = 12, .streaming = false },
+        .{ .n_sub = 24, .streaming = true },
+        .{ .n_sub = 4, .streaming = true },
+    }) |tc| {
+        const embs = try allocator.alloc(f32, tc.n_sub * diar.cfg.d_model);
+        defer allocator.free(embs);
+        for (embs, 0..) |*v, idx| {
+            v.* = @sin(@as(f32, @floatFromInt(idx)) * 0.13 + 0.3) * 0.8;
+        }
+
+        diar.force_cpu = true;
+        var cpu_res = try diar.predictProbsFromEmbs(allocator, embs, tc.n_sub, tc.streaming);
+        defer cpu_res.deinit(allocator);
+
+        diar.force_cpu = false;
+        var gpu_res = try diar.predictProbsFromEmbs(allocator, embs, tc.n_sub, tc.streaming);
+        defer gpu_res.deinit(allocator);
+
+        try std.testing.expectEqual(cpu_res.n_frames, gpu_res.n_frames);
+        try std.testing.expectEqual(cpu_res.num_speakers, gpu_res.num_speakers);
+
+        var dot_cg: f64 = 0.0;
+        var norm_c: f64 = 0.0;
+        var norm_g: f64 = 0.0;
+        var max_abs_err: f32 = 0.0;
+        for (cpu_res.probs_hires, gpu_res.probs_hires) |c, gv| {
+            try std.testing.expect(std.math.isFinite(gv));
+            try std.testing.expect(gv >= 0.0 and gv <= 1.0);
+            const diff = @abs(c - gv);
+            if (diff > max_abs_err) max_abs_err = diff;
+            dot_cg += @as(f64, c) * @as(f64, gv);
+            norm_c += @as(f64, c) * @as(f64, c);
+            norm_g += @as(f64, gv) * @as(f64, gv);
+        }
+        const cos_sim = dot_cg / (@sqrt(norm_c * norm_g) + 1e-12);
+        try std.testing.expect(cos_sim >= 0.999);
+        try std.testing.expect(max_abs_err <= 1e-2);
+
+        // Verify speaker segments match under hysteresis decoding
+        const seg_opts = DiarOptions{
+            .onset = 0.5,
+            .offset = 0.5,
+            .pad_onset = 0.0,
+            .pad_offset = 0.0,
+            .min_duration_on = 0.01,
+            .min_duration_off = 0.02,
+            .frame_duration_s = 0.01,
+        };
+        const cpu_segs = try probsToSegments(allocator, cpu_res.probs_hires, cpu_res.n_frames, cpu_res.num_speakers, seg_opts);
+        defer allocator.free(cpu_segs);
+        const gpu_segs = try probsToSegments(allocator, gpu_res.probs_hires, gpu_res.n_frames, gpu_res.num_speakers, seg_opts);
+        defer allocator.free(gpu_segs);
+        try std.testing.expectEqual(cpu_segs.len, gpu_segs.len);
+        for (cpu_segs, gpu_segs) |cs, gs| {
+            try std.testing.expectEqual(cs.speaker, gs.speaker);
+            try std.testing.expectApproxEqAbs(cs.start_s, gs.start_s, 0.02);
+            try std.testing.expectApproxEqAbs(cs.end_s, gs.end_s, 0.02);
+        }
+    }
+
+    // Also verify standalone linearForward Q8_0 GPU path (>= 2M MACs) skips PackedAct4 & matches CPU
+    {
+        const n_tokens: usize = 32;
+        const rows: usize = 256;
+        const cols: usize = 256;
+        const n_blocks = cols / 32;
+
+        const w_blocks = try allocator.alloc(BlockQ8_0, rows * n_blocks);
+        defer allocator.free(w_blocks);
+        for (0..rows) |r| {
+            for (0..n_blocks) |b| {
+                var blk: BlockQ8_0 = .{
+                    .d = @floatCast(0.0005 * @as(f32, @floatFromInt(((r * 5 + b * 3) % 7) + 1))),
+                    .qs = undefined,
+                };
+                for (0..32) |k| {
+                    const v: i32 = @as(i32, @intCast((r * 13 + b * 17 + k * 7) % 241)) - 120;
+                    blk.qs[k] = @intCast(v);
+                }
+                w_blocks[r * n_blocks + b] = blk;
+            }
+        }
+        const bias = try allocator.alloc(f32, rows);
+        defer allocator.free(bias);
+        for (bias, 0..) |*bv, r| bv.* = @as(f32, @floatFromInt(@as(i32, @intCast(r)) - 128)) * 0.01;
+
+        const x_mat = try allocator.alloc(f32, n_tokens * cols);
+        defer allocator.free(x_mat);
+        for (x_mat, 0..) |*xv, i| xv.* = @sin(@as(f32, @floatFromInt(i)) * 0.05) * 0.5;
+
+        const y_cpu = try allocator.alloc(f32, n_tokens * rows);
+        defer allocator.free(y_cpu);
+        const y_cpu_exact = try allocator.alloc(f32, n_tokens * rows);
+        defer allocator.free(y_cpu_exact);
+        const y_gpu = try allocator.alloc(f32, n_tokens * rows);
+        defer allocator.free(y_gpu);
+
+        const packed_buf = try allocator.alloc(kernels.PackedAct4, ((n_tokens + 3) / 4) * n_blocks);
+        defer allocator.free(packed_buf);
+
+        const wm = WeightMatrix{ .q8_0 = .{ .ptr = w_blocks.ptr, .rows = rows, .cols = cols } };
+        linearForward(null, packed_buf, wm, bias, x_mat, y_cpu, n_tokens, false);
+        linearForward(null, null, wm, bias, x_mat, y_cpu_exact, n_tokens, false);
+        // Pass null x_packed_buf to prove GPU path requires zero PackedAct4 repacking.
+        linearForward(null, null, wm, bias, x_mat, y_gpu, n_tokens, true);
+
+        for ([_]struct { ref: []const f32, max_abs_tol: f32, min_cos: f64 }{
+            .{ .ref = y_cpu_exact, .max_abs_tol = 1e-2, .min_cos = 0.99999 },
+            .{ .ref = y_cpu, .max_abs_tol = 2e-2, .min_cos = 0.9999 },
+        }) |chk| {
+            var dot_cg: f64 = 0.0;
+            var norm_c: f64 = 0.0;
+            var norm_g: f64 = 0.0;
+            var sum_sq_err: f64 = 0.0;
+            var max_abs_err: f32 = 0.0;
+            for (chk.ref, y_gpu) |c, gv| {
+                const diff = @abs(c - gv);
+                if (diff > max_abs_err) max_abs_err = diff;
+                const d64 = @as(f64, c) - @as(f64, gv);
+                sum_sq_err += d64 * d64;
+                dot_cg += @as(f64, c) * @as(f64, gv);
+                norm_c += @as(f64, c) * @as(f64, c);
+                norm_g += @as(f64, gv) * @as(f64, gv);
+            }
+            const cos_sim = dot_cg / (@sqrt(norm_c * norm_g) + 1e-12);
+            const nrmse = @sqrt(sum_sq_err / (norm_c + 1e-12));
+            try std.testing.expect(cos_sim >= chk.min_cos);
+            try std.testing.expect(nrmse < 5e-3);
+            try std.testing.expect(max_abs_err <= chk.max_abs_tol);
         }
     }
 }

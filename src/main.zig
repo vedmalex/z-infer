@@ -358,7 +358,7 @@ fn cmdStt(
 ) !void {
     var model_path: ?[]const u8 = null;
     var audio_path: ?[]const u8 = null;
-    var lang: []const u8 = "en";
+    var lang: ?[]const u8 = null;
     var threads: usize = 0;
 
     var i: usize = 0;
@@ -432,7 +432,7 @@ fn cmdStt(
             var model = try z_infer.cohere_transcribe.CohereTranscribeModel.initFromGenericGguf(allocator, io, &g, threads);
             defer model.deinit();
 
-            var res = try model.transcribe(allocator, pcm_16k, .{});
+            var res = try model.transcribe(allocator, pcm_16k, .{ .lang = lang });
             defer res.deinit(allocator);
 
             try stdout.print("{s}\n", .{std.mem.trim(u8, res.text, " \r\n\t")});
@@ -456,7 +456,7 @@ fn cmdStt(
         var model = try z_infer.whisper.WhisperModel.initFromGgml(allocator, io, model_path.?, threads);
         defer model.deinit();
 
-        const text = try model.transcribe(allocator, pcm_16k, .{ .lang = lang });
+        const text = try model.transcribe(allocator, pcm_16k, .{ .lang = lang orelse "en" });
         defer allocator.free(text);
 
         try stdout.print("{s}\n", .{std.mem.trim(u8, text, " \r\n\t")});

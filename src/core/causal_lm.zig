@@ -2,6 +2,7 @@ const std = @import("std");
 const conformer = @import("conformer.zig");
 const gguf = @import("gguf.zig");
 const kernels = @import("kernels.zig");
+const metal_gguf = @import("metal_gguf.zig");
 
 pub const WeightMatrix = conformer.WeightMatrix;
 pub const RopeTable = conformer.RopeTable;
@@ -241,6 +242,10 @@ pub const CausalLm = struct {
     rope: RopeTable,
     kv: KvCache,
     scratch: CausalLmScratch,
+    gpu_dec: ?metal_gguf.CausalLmDecodeCtx = null,
+    gpu_dec_unsupported: bool = false,
+    gpu_kv_synced_pos: usize = 0,
+    gpu_kv_ahead: bool = false,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -302,6 +307,8 @@ pub const CausalLm = struct {
     }
 
     pub fn deinit(self: *CausalLm) void {
+        if (self.gpu_dec) |*ctx| ctx.deinit();
+        self.gpu_dec = null;
         self.scratch.deinit(self.allocator);
         self.kv.deinit(self.allocator);
         self.rope.deinit(self.allocator);
@@ -309,6 +316,8 @@ pub const CausalLm = struct {
 
     pub inline fn resetCache(self: *CausalLm) void {
         self.kv.reset();
+        self.gpu_kv_synced_pos = 0;
+        self.gpu_kv_ahead = false;
     }
 
     /// Lookup embedding row `tok` into `out[0..hidden_dim]`.
@@ -355,6 +364,15 @@ pub const CausalLm = struct {
 
         if (embs.len < n_tokens * hidden_dim) return error.InvalidInput;
         if (self.kv.pos + n_tokens > self.cfg.max_seq_len) return error.ContextExceeded;
+
+        if (self.gpu_kv_ahead) {
+            if (self.gpu_dec) |*ctx| {
+                if (metal_gguf.global()) |gpu| {
+                    _ = gpu.syncCausalLmKvFromGpu(ctx, self.kv.k_buf, self.kv.v_buf, self.kv.pos);
+                }
+            }
+            self.gpu_kv_ahead = false;
+        }
 
         const start_pos = self.kv.pos;
         const x = self.scratch.x_buf[0 .. n_tokens * hidden_dim];
@@ -493,6 +511,120 @@ pub const CausalLm = struct {
     /// Single-token autoregressive decode step (0 allocations).
     pub fn decodeStep(self: *CausalLm, emb: []const f32) ![]const f32 {
         return self.prefill(emb, 1);
+    }
+
+    /// Single-token greedy autoregressive decode step returning the argmax token ID.
+    /// Uses 1-pass Metal GPU decoder (persistent GPU KV-cache + GPU argmax -> 4B readback)
+    /// when available and weights are GPU-compatible, with transparent CPU fallback.
+    pub fn decodeStepArgmax(self: *CausalLm, emb: []const f32) !u32 {
+        if (emb.len < self.cfg.hidden_dim) return error.InvalidInput;
+        if (self.kv.pos >= self.cfg.max_seq_len) return error.ContextExceeded;
+
+        if (!self.gpu_dec_unsupported and
+            self.cfg.head_dim <= 128 and
+            self.cfg.n_layers <= metal_gguf.MAX_GPU_DEC_LAYERS)
+        {
+            if (metal_gguf.global()) |gpu| {
+                if (self.gpu_dec == null) {
+                    var layer_descs: [metal_gguf.MAX_GPU_DEC_LAYERS]metal_gguf.CausalLmLayerDesc = undefined;
+                    var all_ok = true;
+                    const lm_head_desc = self.lm_head.toMetalDesc() orelse blk: {
+                        all_ok = false;
+                        break :blk undefined;
+                    };
+                    if (all_ok) {
+                        for (self.layers, 0..) |l, i| {
+                            const qp = l.q_proj.toMetalDesc() orelse {
+                                all_ok = false;
+                                break;
+                            };
+                            const kp = l.k_proj.toMetalDesc() orelse {
+                                all_ok = false;
+                                break;
+                            };
+                            const vp = l.v_proj.toMetalDesc() orelse {
+                                all_ok = false;
+                                break;
+                            };
+                            const op = l.o_proj.toMetalDesc() orelse {
+                                all_ok = false;
+                                break;
+                            };
+                            const gp = l.gate_proj.toMetalDesc() orelse {
+                                all_ok = false;
+                                break;
+                            };
+                            const up = l.up_proj.toMetalDesc() orelse {
+                                all_ok = false;
+                                break;
+                            };
+                            const dp = l.down_proj.toMetalDesc() orelse {
+                                all_ok = false;
+                                break;
+                            };
+                            layer_descs[i] = .{
+                                .input_norm = l.input_norm,
+                                .q_proj = qp,
+                                .k_proj = kp,
+                                .v_proj = vp,
+                                .o_proj = op,
+                                .q_norm = l.q_norm,
+                                .k_norm = l.k_norm,
+                                .post_attn_norm = l.post_attn_norm,
+                                .gate_proj = gp,
+                                .up_proj = up,
+                                .down_proj = dp,
+                            };
+                        }
+                    }
+                    if (all_ok) {
+                        const gpu_cfg = metal_gguf.CausalLmGpuConfig{
+                            .n_layers = self.cfg.n_layers,
+                            .hidden_dim = self.cfg.hidden_dim,
+                            .intermediate_dim = self.cfg.intermediate_dim,
+                            .n_heads = self.cfg.n_heads,
+                            .n_kv_heads = self.cfg.n_kv_heads,
+                            .head_dim = self.cfg.head_dim,
+                            .vocab_size = self.cfg.vocab_size,
+                            .max_seq_len = self.cfg.max_seq_len,
+                            .rms_norm_eps = self.cfg.rms_norm_eps,
+                            .use_qk_norm = self.cfg.use_qk_norm,
+                        };
+                        self.gpu_dec = gpu.initCausalLmDecodeCtx(
+                            gpu_cfg,
+                            layer_descs[0..self.cfg.n_layers],
+                            self.final_norm,
+                            lm_head_desc,
+                            self.rope.cos_buf,
+                            self.rope.sin_buf,
+                        );
+                        self.gpu_kv_synced_pos = 0;
+                    }
+                    if (self.gpu_dec == null) {
+                        self.gpu_dec_unsupported = true;
+                    }
+                }
+
+                if (self.gpu_dec) |*ctx| {
+                    var sync_ok = true;
+                    if (self.gpu_kv_synced_pos != self.kv.pos) {
+                        sync_ok = gpu.syncCausalLmKvToGpu(ctx, self.kv.k_buf, self.kv.v_buf, self.kv.pos);
+                        if (sync_ok) self.gpu_kv_synced_pos = self.kv.pos;
+                    }
+                    if (sync_ok) {
+                        if (gpu.runCausalLmDecodeStep(ctx, self.kv.pos, emb[0..self.cfg.hidden_dim])) |tok| {
+                            self.kv.pos += 1;
+                            self.gpu_kv_synced_pos = self.kv.pos;
+                            self.gpu_kv_ahead = true;
+                            return tok;
+                        }
+                    }
+                }
+            }
+        }
+
+        const logits = try self.decodeStep(emb);
+        return argmax(logits);
     }
 
     fn causalGqaAttention(
@@ -656,6 +788,7 @@ inline fn fastExpScalar(x: f32) f32 {
 }
 
 fn needsPackedForTokens(w: WeightMatrix, n_tokens: usize) bool {
+    if (w.willUseGpu(n_tokens)) return false;
     if (n_tokens == 1 and w.data == .q8_0) return false;
     return w.needsPacked();
 }
@@ -1015,4 +1148,104 @@ test "CausalLm: 1 thread == 4 threads bitwise determinism" {
 test "CausalLm: argmax deterministic lowest-index tie-breaking" {
     const tied = [_]f32{ -1.0, 2.5, 2.5, 1.0, 2.5 };
     try std.testing.expectEqual(@as(u32, 1), argmax(&tied));
+}
+
+test "CausalLm: Q8_0 1-pass GPU decodeStepArgmax parity vs CPU decodeStep" {
+    const allocator = std.testing.allocator;
+    const cfg = CausalLmConfig{
+        .n_layers = 2,
+        .hidden_dim = 64,
+        .intermediate_dim = 128,
+        .n_heads = 4,
+        .n_kv_heads = 2,
+        .head_dim = 32, // q_dim=128 != hidden_dim=64 (matches Qwen3-ASR ratio!)
+        .vocab_size = 96,
+        .max_seq_len = 16,
+    };
+
+    var prng = std.Random.DefaultPrng.init(0xC0DE_8080);
+    const rand = prng.random();
+
+    var f32_bufs: std.ArrayList([]f32) = .empty;
+    defer {
+        for (f32_bufs.items) |b| allocator.free(b);
+        f32_bufs.deinit(allocator);
+    }
+    var q8_bufs: std.ArrayList([]gguf.BlockQ8_0) = .empty;
+    defer {
+        for (q8_bufs.items) |b| allocator.free(b);
+        q8_bufs.deinit(allocator);
+    }
+
+    const mkF32 = struct {
+        fn f(alloc: std.mem.Allocator, list: *std.ArrayList([]f32), r: std.Random, n: usize, scale: f32, bias: f32) ![]f32 {
+            const s = try alloc.alloc(f32, n);
+            errdefer alloc.free(s);
+            for (s) |*v| v.* = (r.float(f32) * 2.0 - 1.0) * scale + bias;
+            try list.append(alloc, s);
+            return s;
+        }
+    }.f;
+
+    const mkQ8 = struct {
+        fn f(alloc: std.mem.Allocator, list: *std.ArrayList([]gguf.BlockQ8_0), r: std.Random, out_d: usize, in_d: usize) !WeightMatrix {
+            const n_blocks = in_d / 32;
+            const blks = try alloc.alloc(gguf.BlockQ8_0, out_d * n_blocks);
+            errdefer alloc.free(blks);
+            for (blks) |*blk| {
+                blk.d = @floatCast(0.01 + r.float(f32) * 0.02);
+                for (&blk.qs) |*q| q.* = @intCast(@as(i32, @intCast(r.intRangeAtMost(u8, 0, 200))) - 100);
+            }
+            try list.append(alloc, blks);
+            return .{ .out_dim = out_d, .in_dim = in_d, .data = .{ .q8_0 = blks.ptr } };
+        }
+    }.f;
+
+    const layers = try allocator.alloc(LayerWeights, cfg.n_layers);
+    defer allocator.free(layers);
+
+    for (layers) |*layer| {
+        layer.* = .{
+            .input_norm = try mkF32(allocator, &f32_bufs, rand, cfg.hidden_dim, 0.1, 1.0),
+            .q_proj = try mkQ8(allocator, &q8_bufs, rand, cfg.qDim(), cfg.hidden_dim),
+            .k_proj = try mkQ8(allocator, &q8_bufs, rand, cfg.kvDim(), cfg.hidden_dim),
+            .v_proj = try mkQ8(allocator, &q8_bufs, rand, cfg.kvDim(), cfg.hidden_dim),
+            .o_proj = try mkQ8(allocator, &q8_bufs, rand, cfg.hidden_dim, cfg.qDim()),
+            .q_norm = try mkF32(allocator, &f32_bufs, rand, cfg.head_dim, 0.1, 1.0),
+            .k_norm = try mkF32(allocator, &f32_bufs, rand, cfg.head_dim, 0.1, 1.0),
+            .post_attn_norm = try mkF32(allocator, &f32_bufs, rand, cfg.hidden_dim, 0.1, 1.0),
+            .gate_proj = try mkQ8(allocator, &q8_bufs, rand, cfg.intermediate_dim, cfg.hidden_dim),
+            .up_proj = try mkQ8(allocator, &q8_bufs, rand, cfg.intermediate_dim, cfg.hidden_dim),
+            .down_proj = try mkQ8(allocator, &q8_bufs, rand, cfg.hidden_dim, cfg.intermediate_dim),
+        };
+    }
+
+    const final_norm = try mkF32(allocator, &f32_bufs, rand, cfg.hidden_dim, 0.1, 1.0);
+    const token_embd = try mkQ8(allocator, &q8_bufs, rand, cfg.vocab_size, cfg.hidden_dim);
+
+    var lm_cpu = try CausalLm.init(allocator, cfg, layers, final_norm, token_embd, token_embd, null);
+    defer lm_cpu.deinit();
+    var lm_gpu = try CausalLm.init(allocator, cfg, layers, final_norm, token_embd, token_embd, null);
+    defer lm_gpu.deinit();
+
+    // Prefill 4 tokens on both
+    const prompt = [_]u32{ 2, 19, 55, 7 };
+    var embs: [4 * 64]f32 = undefined;
+    for (prompt, 0..) |tok, i| lm_cpu.embedToken(tok, embs[i * 64 ..][0..64]);
+
+    const cpu_p = try lm_cpu.prefill(&embs, 4);
+    const gpu_p = try lm_gpu.prefill(&embs, 4);
+    var tok_cpu = argmax(cpu_p);
+    var tok_gpu = argmax(gpu_p);
+    try std.testing.expectEqual(tok_cpu, tok_gpu);
+
+    // Run 5 autoregressive decode steps comparing CPU decodeStep vs 1-pass GPU decodeStepArgmax
+    var step_emb: [64]f32 = undefined;
+    for (0..5) |_| {
+        lm_cpu.embedToken(tok_cpu, &step_emb);
+        tok_cpu = argmax(try lm_cpu.decodeStep(&step_emb));
+        tok_gpu = try lm_gpu.decodeStepArgmax(&step_emb);
+        try std.testing.expectEqual(tok_cpu, tok_gpu);
+    }
+    try std.testing.expectEqual(lm_cpu.kv.pos, lm_gpu.kv.pos);
 }

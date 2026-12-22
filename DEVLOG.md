@@ -366,3 +366,19 @@ HEAD `daf19d6cb76b4dcb3cf548c5a6562db5b86acb44`. Оба ревью провер�
 - **Wave 11 Metal Sub-Realtime Pass (`src/core/metal.zig`):**
   - Добавлены zero-barrier `half4`/`float4` GQA-ядра (`gqa_attention_f16kv_d128` / `gqa_attention_f16kv_batch_d128`, ~6× быстрее, `cos = 1.00000000`) и TG-tiled `16 rows/TG` (`128` потоков, `4.1 KB` TG SRAM) для `mlx_affine{2,4}_matvec_batch4`.
   - E2E `B=4 awq-4bit` (4 фразы набора A, `24.0 s` PCM): **`30.69 s` min (`RTF_agg = 1.28`) / `32.90 s` median (`RTF_agg = 1.37`)** — **7.3×–7.8× быстрее `cd6fdae`**.
+
+## 2026-12-23 — Metal GPU Acceleration for STT, Diarization & Whisper
+
+- **Изменённые файлы:** `src/core/metal_gguf.zig`, `src/core/causal_lm.zig`, `src/models/cohere_transcribe.zig`, `src/models/qwen3_asr.zig`, `src/models/nemotron_diarization.zig`, `src/models/whisper.zig`, `src/main.zig`.
+- **Ключевые изменения:**
+  - `metal_gguf.zig`: векторизация `gguf_q8_0_matvec` (`packed_char4`, 8 rows/TG), 1-pass GPU декодеры `runCausalLmDecodeStep` и `runCohereDecodeStep` с персистентным GPU KV-кэшем, zero-barrier `gguf_gqa_decode_attn`, GPU `argmax` (readback 4B `u32`), 1-pass GPU энкодер `runNemotronEncoder` (31L).
+  - `causal_lm.zig` + `qwen3_asr.zig`: отключение лишней CPU-перепаковки `PackedAct4` на prefill, 1-pass GPU `decodeStepArgmax`, `hasRepetitionLoop`.
+  - `cohere_transcribe.zig` + `main.zig`: 1-pass GPU декодер, декодирование SentencePiece `<0xHH>` byte-fallback токенов, проброс `--lang`, `hasRepetitionLoop`.
+  - `nemotron_diarization.zig`: 1-pass GPU энкодер (`runNemotronEncoder`) + прямой GPU matmul без CPU `PackedAct4`.
+  - `whisper.zig`: регистрация mmap-региона в `metal_gguf`, 1-pass GPU энкодер (`runWhisperEncoder`), GPU cross-KV проекции, `hasRepetitionLoop`.
+- **Замеры на 20 с RU WAV (Apple M1 16 GB, `ReleaseFast`):**
+  - `Qwen3-ASR 0.6B Q8_0`: `real 26.22s → 7.82s` (**3.35×**), `user 135.43s → 3.84s` (**35.3×**).
+  - `Cohere Transcribe 2.0 Q8_0`: `real 14.94s → 6.87s` (**2.17×**), `user 58.25s → 1.79s` (**32.5×**).
+  - `Nemotron-3-Diarization Q8_0`: `real 1.59s → 1.56s`, `user 6.38s → 0.17s` (**37.5×**), сегменты идентичны до мс.
+  - `Whisper large-v3-turbo Q5_0`: `real 42.80s → 31.56s`, `user 226.61s → 12.33s` (**18.4×**).
+- **Quality Gates:** `zig build test --summary all` (`152/152 tests passed`), `zig build -Doptimize=ReleaseFast` (exit 0).

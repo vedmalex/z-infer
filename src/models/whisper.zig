@@ -8,6 +8,7 @@ const std = @import("std");
 const gguf = @import("../core/gguf.zig");
 const kernels = @import("../core/kernels.zig");
 const audio = @import("../core/audio.zig");
+const metal_gguf = @import("../core/metal_gguf.zig");
 
 const GgmlType = gguf.GgmlType;
 const BlockQ5_0 = gguf.BlockQ5_0;
@@ -96,6 +97,45 @@ pub const TranscribeOptions = struct {
     lang: []const u8 = "en",
     no_timestamps: bool = true,
     translate: bool = false,
+};
+
+pub const WordTimestamp = struct {
+    word: []u8,
+    start_s: f64,
+    end_s: f64,
+
+    pub fn deinit(self: *WordTimestamp, allocator: std.mem.Allocator) void {
+        allocator.free(self.word);
+        self.word = &.{};
+    }
+};
+
+pub const SegmentTimestamp = struct {
+    start_s: f64,
+    end_s: f64,
+    text: []u8,
+    words: []WordTimestamp,
+
+    pub fn deinit(self: *SegmentTimestamp, allocator: std.mem.Allocator) void {
+        allocator.free(self.text);
+        self.text = &.{};
+        for (self.words) |*w| w.deinit(allocator);
+        allocator.free(self.words);
+        self.words = &.{};
+    }
+};
+
+pub const TranscribeDetailedResult = struct {
+    text: []u8,
+    segments: []SegmentTimestamp,
+
+    pub fn deinit(self: *TranscribeDetailedResult, allocator: std.mem.Allocator) void {
+        allocator.free(self.text);
+        self.text = &.{};
+        for (self.segments) |*seg| seg.deinit(allocator);
+        allocator.free(self.segments);
+        self.segments = &.{};
+    }
 };
 
 /// Whisper language codes in exact `g_lang` index order (`whisper.cpp:280`).
@@ -187,6 +227,38 @@ const WeightMatrix = struct {
             },
             else => unreachable,
         }
+    }
+
+    fn toMetalWeightDesc(self: WeightMatrix) ?metal_gguf.WeightDesc {
+        const kind: metal_gguf.WeightKind = switch (self.dtype) {
+            .q8_0 => .q8_0,
+            .q5_0 => .q5_0,
+            .f16 => .f16,
+            else => return null,
+        };
+        return .{
+            .kind = kind,
+            .ptr = @ptrCast(self.data.ptr),
+            .out_dim = self.out_dim,
+            .in_dim = self.in_dim,
+        };
+    }
+
+    fn tryGpuMatMul(
+        self: WeightMatrix,
+        y_out: []f32,
+        x_mat: []const f32,
+        bias: ?[]const f32,
+        n_tokens: usize,
+    ) bool {
+        if (n_tokens < 8) return false;
+        const gpu = metal_gguf.global() orelse return false;
+        return switch (self.dtype) {
+            .q5_0 => gpu.matMulQ5_0(y_out, @ptrCast(self.data.ptr), x_mat, self.out_dim, self.in_dim, n_tokens, bias),
+            .f16 => gpu.matMulF16(y_out, @ptrCast(self.data.ptr), x_mat, self.out_dim, self.in_dim, n_tokens, bias),
+            .q8_0 => gpu.matMulQ8_0(y_out, @ptrCast(self.data.ptr), x_mat, self.out_dim, self.in_dim, n_tokens, bias),
+            else => false,
+        };
     }
 
     fn dequantRow(self: WeightMatrix, row: usize, dst: []f32) void {
@@ -399,6 +471,7 @@ pub const WhisperModel = struct {
 
         const self = try initFromBytes(allocator, io, mapped, n_threads);
         self.mapped = mapped;
+        metal_gguf.registerMmapRegion(mapped.ptr, mapped.len);
         return self;
     }
 
@@ -604,6 +677,7 @@ pub const WhisperModel = struct {
     pub fn deinit(self: *WhisperModel) void {
         self.pool.deinit();
         if (self.mapped) |m| {
+            metal_gguf.unregisterMmapRegionIfReady(m.ptr, m.len);
             std.posix.munmap(m);
             self.mapped = null;
         }
@@ -646,6 +720,70 @@ pub const WhisperModel = struct {
         }
 
         return out.toOwnedSlice(allocator);
+    }
+
+    /// Transcribe 16 kHz mono f32 PCM audio returning full text, timestamped segments, and word spans.
+    pub fn transcribeDetailed(
+        self: *WhisperModel,
+        allocator: std.mem.Allocator,
+        pcm_16k: []const f32,
+        opts: TranscribeOptions,
+    ) !TranscribeDetailedResult {
+        var mel = try audio.computeWhisperLogMel(allocator, pcm_16k, self.filters, self.hparams.n_mels);
+        defer mel.deinit(allocator);
+
+        const actual_frames: usize = @max(1, pcm_16k.len / 160);
+        const chunk_frames: usize = @as(usize, self.hparams.n_audio_ctx) * 2; // 3000
+        const total_audio_s: f64 = @as(f64, @floatFromInt(pcm_16k.len)) / 16000.0;
+
+        var full_text = std.ArrayList(u8).empty;
+        errdefer full_text.deinit(allocator);
+
+        var all_segments = std.ArrayList(SegmentTimestamp).empty;
+        errdefer {
+            for (all_segments.items) |*seg| seg.deinit(allocator);
+            all_segments.deinit(allocator);
+        }
+
+        self.pool.beginBurst();
+        defer self.pool.endBurst();
+
+        var mel_offset: usize = 0;
+        while (mel_offset < actual_frames) : (mel_offset += chunk_frames) {
+            const enc_out = try self.encodeChunk(allocator, mel, mel_offset);
+            defer allocator.free(enc_out);
+
+            const tokens = try self.decodeChunkTokens(allocator, enc_out, opts);
+            defer allocator.free(tokens);
+
+            const chunk_offset_s: f64 = @as(f64, @floatFromInt(mel_offset)) * 0.01;
+            const max_chunk_s: f64 = @as(f64, @floatFromInt(chunk_frames)) * 0.01;
+            const chunk_dur_s: f64 = @min(max_chunk_s, @max(0.0, total_audio_s - chunk_offset_s));
+
+            const chunk_segs = try tokensToSegments(
+                allocator,
+                tokens,
+                self.vocab,
+                self.special,
+                chunk_offset_s,
+                chunk_dur_s,
+            );
+            errdefer {
+                for (chunk_segs) |*seg| seg.deinit(allocator);
+                allocator.free(chunk_segs);
+            }
+
+            for (chunk_segs) |seg| {
+                try full_text.appendSlice(allocator, seg.text);
+                try all_segments.append(allocator, seg);
+            }
+            allocator.free(chunk_segs);
+        }
+
+        return .{
+            .text = try full_text.toOwnedSlice(allocator),
+            .segments = try all_segments.toOwnedSlice(allocator),
+        };
     }
 
     // =========================================================================
@@ -791,7 +929,73 @@ pub const WhisperModel = struct {
             }.run, &ctx);
         }
 
-        // 3. Encoder Transformer layers (reusable scratch buffers, zero 180 MB attention matrix)
+        // 3. Encoder Transformer layers + final LayerNorm: try 1-pass Metal GPU encoder first
+        if (metal_gguf.global()) |gpu| {
+            const gpu_layers = try allocator.alloc(metal_gguf.WhisperEncLayerDesc, self.enc_layers.len);
+            defer allocator.free(gpu_layers);
+            var all_gpu_ok = true;
+            for (self.enc_layers, 0..) |layer, i| {
+                const q_w = layer.attn_q_w.toMetalWeightDesc() orelse {
+                    all_gpu_ok = false;
+                    break;
+                };
+                const k_w = layer.attn_k_w.toMetalWeightDesc() orelse {
+                    all_gpu_ok = false;
+                    break;
+                };
+                const v_w = layer.attn_v_w.toMetalWeightDesc() orelse {
+                    all_gpu_ok = false;
+                    break;
+                };
+                const out_w = layer.attn_out_w.toMetalWeightDesc() orelse {
+                    all_gpu_ok = false;
+                    break;
+                };
+                const mlp0_w = layer.mlp_0_w.toMetalWeightDesc() orelse {
+                    all_gpu_ok = false;
+                    break;
+                };
+                const mlp2_w = layer.mlp_2_w.toMetalWeightDesc() orelse {
+                    all_gpu_ok = false;
+                    break;
+                };
+                gpu_layers[i] = .{
+                    .attn_ln_w = layer.attn_ln_w,
+                    .attn_ln_b = layer.attn_ln_b,
+                    .attn_q = q_w,
+                    .attn_q_b = layer.attn_q_b,
+                    .attn_k = k_w,
+                    .attn_v = v_w,
+                    .attn_v_b = layer.attn_v_b,
+                    .attn_out = out_w,
+                    .attn_out_b = layer.attn_out_b,
+                    .mlp_ln_w = layer.mlp_ln_w,
+                    .mlp_ln_b = layer.mlp_ln_b,
+                    .mlp_0 = mlp0_w,
+                    .mlp_0_b = layer.mlp_0_b,
+                    .mlp_2 = mlp2_w,
+                    .mlp_2_b = layer.mlp_2_b,
+                };
+            }
+            if (all_gpu_ok and gpu.runWhisperEncoder(
+                x,
+                n_audio_ctx,
+                .{
+                    .d_model = d_audio,
+                    .d_ff = 4 * d_audio,
+                    .n_heads = n_head,
+                    .head_dim = head_dim,
+                    .ln_eps = 1e-5,
+                },
+                gpu_layers,
+                self.enc_ln_post_w,
+                self.enc_ln_post_b,
+            )) {
+                return x;
+            }
+        }
+
+        // 3 (CPU fallback). Encoder Transformer layers (reusable scratch buffers, zero 180 MB attention matrix)
         const norm_buf = try allocator.alloc(f32, n_audio_ctx * d_audio);
         defer allocator.free(norm_buf);
         const q_buf = try allocator.alloc(f32, n_audio_ctx * d_audio);
@@ -877,6 +1081,34 @@ pub const WhisperModel = struct {
         enc_out: []const f32,
         opts: TranscribeOptions,
     ) ![]u8 {
+        const tokens = try self.decodeChunkTokens(allocator, enc_out, opts);
+        defer allocator.free(tokens);
+
+        var text = std.ArrayList(u8).empty;
+        errdefer text.deinit(allocator);
+
+        for (tokens) |tok| {
+            if (tok < self.special.eot and tok < self.vocab.len) {
+                try text.appendSlice(allocator, self.vocab[tok]);
+            }
+        }
+        return text.toOwnedSlice(allocator);
+    }
+
+    const TimestampState = struct {
+        last_was_timestamp: bool = false,
+        penultimate_was_timestamp: bool = false,
+        last_ts_id: ?u32 = null,
+        has_text_since_ts: bool = false,
+    };
+
+    /// Decode a single 30-second encoded chunk `[n_audio_ctx, d_audio]` into raw token IDs (excluding EOT).
+    pub fn decodeChunkTokens(
+        self: *WhisperModel,
+        allocator: std.mem.Allocator,
+        enc_out: []const f32,
+        opts: TranscribeOptions,
+    ) ![]u32 {
         const n_audio_ctx: usize = self.hparams.n_audio_ctx;
         const n_text_ctx: usize = self.hparams.n_text_ctx;
         const d_text: usize = self.hparams.n_text_state;
@@ -899,31 +1131,32 @@ pub const WhisperModel = struct {
         @memset(cross_k, &.{});
         @memset(cross_v, &.{});
 
-        // Quantize enc_out ONCE for all decoder layers' cross_k / cross_v Q5_0 projections
-        var any_cross_q5 = false;
-        if (d_text % 32 == 0) {
-            for (self.dec_layers) |layer| {
-                if (layer.cross_attn_k_w.dtype == .q5_0 or layer.cross_attn_v_w.dtype == .q5_0) {
-                    any_cross_q5 = true;
-                    break;
-                }
-            }
-        }
-        const enc_packed_buf = if (any_cross_q5)
-            try allocator.alloc(PackedAct4, ((n_audio_ctx + 3) / 4) * (d_text / 32))
-        else
-            try allocator.alloc(PackedAct4, 0);
-        defer allocator.free(enc_packed_buf);
-        const enc_packed: ?[]const PackedAct4 = if (any_cross_q5) blk: {
-            kernels.quantizeMatrixPacked4(enc_out.ptr, enc_packed_buf.ptr, n_audio_ctx, d_text);
-            break :blk enc_packed_buf;
-        } else null;
+        // Lazily quantize enc_out for CPU Q5_0 fallback ONLY if a projection is not handled by Metal GPU.
+        var enc_packed_buf: []PackedAct4 = &.{};
+        defer if (enc_packed_buf.len > 0) allocator.free(enc_packed_buf);
+        var enc_packed: ?[]const PackedAct4 = null;
 
         for (self.dec_layers, 0..) |layer, l| {
             cross_k[l] = try allocator.alloc(f32, n_audio_ctx * d_text);
             cross_v[l] = try allocator.alloc(f32, n_audio_ctx * d_text);
-            self.parallelLinearBiasPacked(cross_k[l], enc_out, enc_packed, layer.cross_attn_k_w, null, n_audio_ctx);
-            self.parallelLinearBiasPacked(cross_v[l], enc_out, enc_packed, layer.cross_attn_v_w, layer.cross_attn_v_b, n_audio_ctx);
+
+            const k_gpu_ok = layer.cross_attn_k_w.tryGpuMatMul(cross_k[l], enc_out, null, n_audio_ctx);
+            const v_gpu_ok = layer.cross_attn_v_w.tryGpuMatMul(cross_v[l], enc_out, layer.cross_attn_v_b, n_audio_ctx);
+
+            if (!k_gpu_ok or !v_gpu_ok) {
+                const need_q5 = (d_text % 32 == 0) and ((!k_gpu_ok and layer.cross_attn_k_w.dtype == .q5_0) or (!v_gpu_ok and layer.cross_attn_v_w.dtype == .q5_0));
+                if (need_q5 and enc_packed == null) {
+                    enc_packed_buf = try allocator.alloc(PackedAct4, ((n_audio_ctx + 3) / 4) * (d_text / 32));
+                    kernels.quantizeMatrixPacked4(enc_out.ptr, enc_packed_buf.ptr, n_audio_ctx, d_text);
+                    enc_packed = enc_packed_buf;
+                }
+                if (!k_gpu_ok) {
+                    self.parallelLinearBiasPacked(cross_k[l], enc_out, enc_packed, layer.cross_attn_k_w, null, n_audio_ctx);
+                }
+                if (!v_gpu_ok) {
+                    self.parallelLinearBiasPacked(cross_v[l], enc_out, enc_packed, layer.cross_attn_v_w, layer.cross_attn_v_b, n_audio_ctx);
+                }
+            }
         }
 
         // 2. Allocate self-attention KV-cache for all decoder layers.
@@ -961,7 +1194,7 @@ pub const WhisperModel = struct {
         const logits = try allocator.alloc(f32, n_vocab);
         defer allocator.free(logits);
 
-        // 3. Build initial prompt: [sot, lang_tok, transcribe/translate, not]
+        // 3. Build initial prompt: [sot, lang_tok, transcribe/translate, (not if no_timestamps)]
         var prompt_buf: [4]u32 = undefined;
         var prompt_len: usize = 0;
         prompt_buf[prompt_len] = self.special.sot;
@@ -1006,17 +1239,29 @@ pub const WhisperModel = struct {
         }
 
         // 4. Autoregressive greedy decoding loop
-        var text = std.ArrayList(u8).empty;
-        errdefer text.deinit(allocator);
+        var tokens = std.ArrayList(u32).empty;
+        errdefer tokens.deinit(allocator);
 
+        var ts_state: TimestampState = .{};
         var step: usize = 0;
         while (pos < n_text_ctx) : (step += 1) {
-            self.suppressLogits(logits, step == 0, opts.no_timestamps);
+            self.suppressLogits(logits, step == 0, opts.no_timestamps, ts_state);
             const next_tok = argmax(logits);
             if (next_tok == self.special.eot) break;
 
-            if (next_tok < self.special.eot and next_tok < self.vocab.len) {
-                try text.appendSlice(allocator, self.vocab[next_tok]);
+            try tokens.append(allocator, next_tok);
+
+            // Repetition loop guard: stop if a suffix of length 1..8 repeats >= 6 times consecutively.
+            if (hasRepetitionLoop(tokens.items)) break;
+
+            const is_ts = next_tok >= self.special.beg;
+            ts_state.penultimate_was_timestamp = ts_state.last_was_timestamp;
+            ts_state.last_was_timestamp = is_ts;
+            if (is_ts) {
+                ts_state.last_ts_id = next_tok;
+                ts_state.has_text_since_ts = false;
+            } else if (next_tok < self.special.eot) {
+                ts_state.has_text_since_ts = true;
             }
 
             self.decoderStep(
@@ -1042,7 +1287,7 @@ pub const WhisperModel = struct {
             pos += 1;
         }
 
-        return text.toOwnedSlice(allocator);
+        return tokens.toOwnedSlice(allocator);
     }
 
     fn decoderStep(
@@ -1135,7 +1380,13 @@ pub const WhisperModel = struct {
         }
     }
 
-    fn suppressLogits(self: *const WhisperModel, logits: []f32, is_first_step: bool, no_timestamps: bool) void {
+    fn suppressLogits(
+        self: *const WhisperModel,
+        logits: []f32,
+        is_first_step: bool,
+        no_timestamps: bool,
+        ts_state: TimestampState,
+    ) void {
         const neg_inf = -std.math.inf(f32);
         const s = self.special;
 
@@ -1157,8 +1408,35 @@ pub const WhisperModel = struct {
             for (lang_start..lang_end) |id| logits[id] = neg_inf;
         }
 
-        if (no_timestamps and s.beg < logits.len) {
-            for (s.beg..logits.len) |id| logits[id] = neg_inf;
+        if (no_timestamps) {
+            if (s.beg < logits.len) {
+                for (s.beg..logits.len) |id| logits[id] = neg_inf;
+            }
+            return;
+        }
+
+        // Whisper timestamp rules (no_timestamps == false):
+        // 1. First generated token must be a timestamp.
+        if (is_first_step) {
+            const text_end: usize = @min(logits.len, @as(usize, s.beg));
+            for (0..text_end) |id| logits[id] = neg_inf;
+            return;
+        }
+
+        // 2. Monotonicity: forbid timestamps strictly earlier than last_ts_id.
+        if (ts_state.last_ts_id) |last_ts| {
+            const ts_start: usize = @min(logits.len, @as(usize, s.beg));
+            const ts_limit: usize = @min(logits.len, @as(usize, last_ts));
+            for (ts_start..ts_limit) |id| logits[id] = neg_inf;
+        }
+
+        // 3. No more than two consecutive timestamps (and after an opening timestamp with no text yet,
+        //    require text rather than another timestamp).
+        if (ts_state.last_was_timestamp and ts_state.penultimate_was_timestamp) {
+            if (s.beg < logits.len) {
+                for (s.beg..logits.len) |id| logits[id] = neg_inf;
+            }
+            if (s.eot < logits.len) logits[s.eot] = neg_inf;
         }
     }
 
@@ -1213,6 +1491,7 @@ pub const WhisperModel = struct {
         bias: ?[]const f32,
         n_tokens: usize,
     ) void {
+        if (x_packed == null and w.tryGpuMatMul(y_out, x_mat, bias, n_tokens)) return;
         var next_row = std.atomic.Value(usize).init(0);
         const Ctx = struct {
             y_out: []f32,
@@ -1940,6 +2219,133 @@ fn onlineAttentionHead(
     }
 }
 
+/// Convert raw Whisper decoder tokens (including timestamp tokens `>= special.beg`, `dt = 0.02s`)
+/// into timestamped segments and proportionally distributed word spans.
+pub fn tokensToSegments(
+    allocator: std.mem.Allocator,
+    tokens: []const u32,
+    vocab: []const []const u8,
+    special: SpecialTokens,
+    chunk_offset_s: f64,
+    chunk_duration_s: f64,
+) ![]SegmentTimestamp {
+    const dt_s: f64 = 0.02;
+
+    var segments = std.ArrayList(SegmentTimestamp).empty;
+    errdefer {
+        for (segments.items) |*seg| seg.deinit(allocator);
+        segments.deinit(allocator);
+    }
+
+    var seg_text = std.ArrayList(u8).empty;
+    defer seg_text.deinit(allocator);
+
+    var seg_start_s: ?f64 = null;
+
+    for (tokens) |tok| {
+        if (tok >= special.beg) {
+            const ts_s = chunk_offset_s + @as(f64, @floatFromInt(tok - special.beg)) * dt_s;
+            if (seg_text.items.len > 0) {
+                const t1 = seg_start_s orelse chunk_offset_s;
+                const t2 = @max(t1, ts_s);
+                const owned_text = try allocator.dupe(u8, seg_text.items);
+                errdefer allocator.free(owned_text);
+                const words = try splitWordsWithTimestamps(allocator, owned_text, t1, t2);
+                errdefer {
+                    for (words) |*w| w.deinit(allocator);
+                    allocator.free(words);
+                }
+                try segments.append(allocator, .{
+                    .start_s = t1,
+                    .end_s = t2,
+                    .text = owned_text,
+                    .words = words,
+                });
+                seg_text.clearRetainingCapacity();
+                seg_start_s = null;
+            } else {
+                seg_start_s = if (seg_start_s) |prev| @max(prev, ts_s) else ts_s;
+            }
+        } else if (tok < special.eot and tok < vocab.len) {
+            try seg_text.appendSlice(allocator, vocab[tok]);
+        }
+    }
+
+    if (seg_text.items.len > 0) {
+        const t1 = seg_start_s orelse chunk_offset_s;
+        const t2 = @max(t1, chunk_offset_s + chunk_duration_s);
+        const owned_text = try allocator.dupe(u8, seg_text.items);
+        errdefer allocator.free(owned_text);
+        const words = try splitWordsWithTimestamps(allocator, owned_text, t1, t2);
+        errdefer {
+            for (words) |*w| w.deinit(allocator);
+            allocator.free(words);
+        }
+        try segments.append(allocator, .{
+            .start_s = t1,
+            .end_s = t2,
+            .text = owned_text,
+            .words = words,
+        });
+    }
+
+    return segments.toOwnedSlice(allocator);
+}
+
+fn splitWordsWithTimestamps(
+    allocator: std.mem.Allocator,
+    text: []const u8,
+    start_s: f64,
+    end_s: f64,
+) ![]WordTimestamp {
+    var slices = std.ArrayList([]const u8).empty;
+    defer slices.deinit(allocator);
+
+    var i: usize = 0;
+    while (i < text.len) {
+        while (i < text.len and std.ascii.isWhitespace(text[i])) : (i += 1) {}
+        if (i >= text.len) break;
+        const w_start = i;
+        while (i < text.len and !std.ascii.isWhitespace(text[i])) : (i += 1) {}
+        try slices.append(allocator, text[w_start..i]);
+    }
+
+    if (slices.items.len == 0) {
+        return allocator.alloc(WordTimestamp, 0);
+    }
+
+    var total_bytes: usize = 0;
+    for (slices.items) |w| total_bytes += w.len;
+    const denom: f64 = @floatFromInt(@max(@as(usize, 1), total_bytes));
+    const dur: f64 = @max(0.0, end_s - start_s);
+
+    const out = try allocator.alloc(WordTimestamp, slices.items.len);
+    var initialized: usize = 0;
+    errdefer {
+        for (out[0..initialized]) |*w| w.deinit(allocator);
+        allocator.free(out);
+    }
+
+    var cum_bytes: usize = 0;
+    for (slices.items, 0..) |w, idx| {
+        const w_start = start_s + dur * (@as(f64, @floatFromInt(cum_bytes)) / denom);
+        cum_bytes += w.len;
+        const w_end = if (idx + 1 == slices.items.len)
+            end_s
+        else
+            start_s + dur * (@as(f64, @floatFromInt(cum_bytes)) / denom);
+
+        out[idx] = .{
+            .word = try allocator.dupe(u8, w),
+            .start_s = w_start,
+            .end_s = @max(w_start, w_end),
+        };
+        initialized += 1;
+    }
+
+    return out;
+}
+
 fn argmax(logits: []const f32) u32 {
     var best_idx: usize = 0;
     var best_val: f32 = -std.math.inf(f32);
@@ -2201,4 +2607,130 @@ test "WhisperModel synthetic tiny GGML encode/decode/multi-chunk" {
     const text = try model.transcribe(allocator, &pcm, .{ .lang = "en", .no_timestamps = true });
     defer allocator.free(text);
     try std.testing.expect(text.len > 0);
+
+    // Exercise transcribeDetailed with no_timestamps = false and verify leak-free deinit
+    var detailed = try model.transcribeDetailed(allocator, &pcm, .{ .lang = "en", .no_timestamps = false });
+    defer detailed.deinit(allocator);
+}
+
+test "tokensToSegments builds segments and proportional words without leaks" {
+    const allocator = std.testing.allocator;
+    const sp = SpecialTokens.fromVocabSize(51866);
+    const vocab = [_][]const u8{ " Hello", " world", "!", " Second", " line." };
+
+    // Segment 1: [0.00s, 2.00s] -> " Hello world!" (ts 0 = 0.00s, ts 100 = 2.00s)
+    // Segment 2: [2.00s, 4.50s] -> " Second line." (ts 100 = 2.00s, ts 225 = 4.50s)
+    const tokens = [_]u32{
+        sp.beg + 0,
+        0,
+        1,
+        2,
+        sp.beg + 100,
+        sp.beg + 100,
+        3,
+        4,
+        sp.beg + 225,
+    };
+
+    const segs = try tokensToSegments(allocator, &tokens, &vocab, sp, 10.0, 30.0);
+    var result = TranscribeDetailedResult{
+        .text = try allocator.dupe(u8, " Hello world! Second line."),
+        .segments = segs,
+    };
+    defer result.deinit(allocator);
+
+    try std.testing.expectEqual(@as(usize, 2), result.segments.len);
+
+    // Segment 0
+    try std.testing.expectApproxEqAbs(@as(f64, 10.0), result.segments[0].start_s, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 12.0), result.segments[0].end_s, 1e-6);
+    try std.testing.expectEqualStrings(" Hello world!", result.segments[0].text);
+    try std.testing.expectEqual(@as(usize, 2), result.segments[0].words.len);
+    try std.testing.expectEqualStrings("Hello", result.segments[0].words[0].word);
+    try std.testing.expectEqualStrings("world!", result.segments[0].words[1].word);
+    try std.testing.expectApproxEqAbs(@as(f64, 10.0), result.segments[0].words[0].start_s, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 12.0), result.segments[0].words[1].end_s, 1e-6);
+    try std.testing.expect(result.segments[0].words[0].end_s <= result.segments[0].words[1].start_s + 1e-9);
+
+    // Segment 1
+    try std.testing.expectApproxEqAbs(@as(f64, 12.0), result.segments[1].start_s, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 14.5), result.segments[1].end_s, 1e-6);
+    try std.testing.expectEqualStrings(" Second line.", result.segments[1].text);
+    try std.testing.expectEqual(@as(usize, 2), result.segments[1].words.len);
+    try std.testing.expectEqualStrings("Second", result.segments[1].words[0].word);
+    try std.testing.expectEqualStrings("line.", result.segments[1].words[1].word);
+}
+
+test "suppressLogits enforces Whisper timestamp rules when no_timestamps = false" {
+    const allocator = std.testing.allocator;
+    const sp = SpecialTokens.fromVocabSize(51866);
+    var fake_model: WhisperModel = undefined;
+    fake_model.special = sp;
+    fake_model.space_token_id = 1;
+
+    const logits = try allocator.alloc(f32, 51866);
+    defer allocator.free(logits);
+
+    // 1. First step: text tokens suppressed, timestamp tokens allowed
+    @memset(logits, 1.0);
+    fake_model.suppressLogits(logits, true, false, .{});
+    try std.testing.expect(std.math.isNegativeInf(logits[0]));
+    try std.testing.expect(std.math.isNegativeInf(logits[sp.eot]));
+    try std.testing.expect(!std.math.isNegativeInf(logits[sp.beg]));
+
+    // 2. Monotonicity: timestamps < last_ts_id suppressed, >= last_ts_id allowed
+    @memset(logits, 1.0);
+    fake_model.suppressLogits(logits, false, false, .{
+        .last_was_timestamp = false,
+        .penultimate_was_timestamp = false,
+        .last_ts_id = sp.beg + 50,
+        .has_text_since_ts = true,
+    });
+    try std.testing.expect(!std.math.isNegativeInf(logits[0]));
+    try std.testing.expect(std.math.isNegativeInf(logits[sp.beg + 49]));
+    try std.testing.expect(!std.math.isNegativeInf(logits[sp.beg + 50]));
+
+    // 3. No more than two consecutive timestamps
+    @memset(logits, 1.0);
+    fake_model.suppressLogits(logits, false, false, .{
+        .last_was_timestamp = true,
+        .penultimate_was_timestamp = true,
+        .last_ts_id = sp.beg + 50,
+        .has_text_since_ts = false,
+    });
+    try std.testing.expect(!std.math.isNegativeInf(logits[0]));
+    try std.testing.expect(std.math.isNegativeInf(logits[sp.beg + 50]));
+    try std.testing.expect(std.math.isNegativeInf(logits[sp.eot]));
+}
+
+/// Detect degenerate repetition loops: returns `true` if any suffix of length `1..=8`
+/// repeats at least `6` consecutive times at the end of `tokens`.
+fn hasRepetitionLoop(tokens: []const u32) bool {
+    const min_repeats: usize = 6;
+    const max_pat_len: usize = 8;
+    const len = tokens.len;
+    var pat_len: usize = 1;
+    while (pat_len <= max_pat_len) : (pat_len += 1) {
+        const needed = pat_len * min_repeats;
+        if (len < needed) break;
+        const tail = tokens[len - pat_len .. len];
+        var matched = true;
+        var r: usize = 1;
+        while (r < min_repeats) : (r += 1) {
+            const start = len - (r + 1) * pat_len;
+            if (!std.mem.eql(u32, tokens[start .. start + pat_len], tail)) {
+                matched = false;
+                break;
+            }
+        }
+        if (matched) return true;
+    }
+    return false;
+}
+
+test "whisper: hasRepetitionLoop detects 1..8 token suffix repeated >= 6 times" {
+    try std.testing.expect(!hasRepetitionLoop(&.{ 1, 1, 1, 1, 1 }));
+    try std.testing.expect(hasRepetitionLoop(&.{ 1, 1, 1, 1, 1, 1 }));
+    try std.testing.expect(hasRepetitionLoop(&.{ 99, 42, 7, 8, 7, 8, 7, 8, 7, 8, 7, 8, 7, 8 }));
+    try std.testing.expect(!hasRepetitionLoop(&.{ 7, 8, 7, 8, 7, 8, 7, 8, 7, 8 }));
 }
