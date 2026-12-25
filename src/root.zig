@@ -9,6 +9,7 @@ pub const core = struct {
     pub const vector_index = @import("core/vector_index.zig");
     pub const model_manager = @import("core/model_manager.zig");
     pub const audio = @import("core/audio.zig");
+    pub const audio_master = @import("core/audio_master.zig");
     pub const conformer = @import("core/conformer.zig");
     pub const causal_lm = @import("core/causal_lm.zig");
     pub const safetensors = @import("core/safetensors.zig");
@@ -16,6 +17,23 @@ pub const core = struct {
     pub const dac_decoder = @import("core/dac_decoder.zig");
     pub const quantize_safetensors = @import("core/quantize_safetensors.zig");
     pub const metal = @import("core/metal.zig");
+    pub const metal_f5 = @import("core/metal_f5.zig");
+    pub const metal_gguf = @import("core/metal_gguf.zig");
+    pub const metal_pocket = @import("core/metal_pocket.zig");
+    pub const metal_openvoice = @import("core/metal_openvoice.zig");
+    pub const metal_profile = @import("core/metal_profile.zig");
+    pub const prune_safetensors = @import("core/prune_safetensors.zig");
+    pub const tts_eval = @import("core/tts_eval.zig");
+    pub const sync = @import("core/sync.zig");
+};
+
+pub const server = struct {
+    pub const chunking = @import("server/chunking.zig");
+    pub const diarize_align = @import("server/diarize_align.zig");
+    pub const multipart = @import("server/multipart.zig");
+    pub const jobs = @import("server/jobs.zig");
+    pub const registry = @import("server/registry.zig");
+    pub const http = @import("server/http.zig");
 };
 
 pub const models = struct {
@@ -33,6 +51,14 @@ pub const models = struct {
     pub const qwen3_tts = @import("models/qwen3_tts.zig");
     pub const higgs_tts = @import("models/higgs_tts.zig");
     pub const higgs_tts_v3 = @import("models/higgs_tts_v3.zig");
+    pub const higgs_tts_analyze = @import("models/higgs_tts_analyze.zig");
+    pub const higgs_tts_ablation = @import("models/higgs_tts_ablation.zig");
+    pub const higgs_tts_mlp_reuse = @import("models/higgs_tts_mlp_reuse.zig");
+    pub const vocos = @import("models/vocos.zig");
+    pub const f5_tts = @import("models/f5_tts.zig");
+    pub const mimi = @import("models/mimi.zig");
+    pub const pocket_tts = @import("models/pocket_tts.zig");
+    pub const openvoice_v2 = @import("models/openvoice_v2.zig");
 };
 
 // Convenience top-level re-exports
@@ -42,6 +68,7 @@ pub const kernels = core.kernels;
 pub const vector_index = core.vector_index;
 pub const model_manager = core.model_manager;
 pub const audio = core.audio;
+pub const audio_master = core.audio_master;
 pub const conformer = core.conformer;
 pub const causal_lm = core.causal_lm;
 pub const safetensors = core.safetensors;
@@ -49,6 +76,20 @@ pub const hf_tokenizer = core.hf_tokenizer;
 pub const dac_decoder = core.dac_decoder;
 pub const quantize_safetensors = core.quantize_safetensors;
 pub const metal = core.metal;
+pub const metal_f5 = core.metal_f5;
+pub const metal_gguf = core.metal_gguf;
+pub const metal_pocket = core.metal_pocket;
+pub const metal_openvoice = core.metal_openvoice;
+pub const metal_profile = core.metal_profile;
+pub const prune_safetensors = core.prune_safetensors;
+pub const tts_eval = core.tts_eval;
+pub const sync = core.sync;
+pub const chunking = server.chunking;
+pub const diarize_align = server.diarize_align;
+pub const multipart = server.multipart;
+pub const jobs = server.jobs;
+pub const registry = server.registry;
+pub const http = server.http;
 pub const embeddinggemma = models.embeddinggemma;
 pub const silero_vad = models.silero_vad;
 pub const nemotron_diarization = models.nemotron_diarization;
@@ -63,6 +104,14 @@ pub const higgs_stt = models.higgs_stt;
 pub const qwen3_tts = models.qwen3_tts;
 pub const higgs_tts = models.higgs_tts;
 pub const higgs_tts_v3 = models.higgs_tts_v3;
+pub const higgs_tts_analyze = models.higgs_tts_analyze;
+pub const higgs_tts_ablation = models.higgs_tts_ablation;
+pub const higgs_tts_mlp_reuse = models.higgs_tts_mlp_reuse;
+pub const vocos = models.vocos;
+pub const f5_tts = models.f5_tts;
+pub const mimi = models.mimi;
+pub const pocket_tts = models.pocket_tts;
+pub const openvoice_v2 = models.openvoice_v2;
 
 test {
     std.testing.refAllDecls(core.gguf);
@@ -71,6 +120,7 @@ test {
     std.testing.refAllDecls(core.vector_index);
     std.testing.refAllDecls(core.model_manager);
     std.testing.refAllDecls(core.audio);
+    std.testing.refAllDecls(core.audio_master);
     std.testing.refAllDecls(core.conformer);
     std.testing.refAllDecls(core.causal_lm);
     std.testing.refAllDecls(core.safetensors);
@@ -78,6 +128,20 @@ test {
     std.testing.refAllDecls(core.dac_decoder);
     std.testing.refAllDecls(core.quantize_safetensors);
     std.testing.refAllDecls(core.metal);
+    std.testing.refAllDecls(core.metal_f5);
+    std.testing.refAllDecls(core.metal_gguf);
+    std.testing.refAllDecls(core.metal_pocket);
+    std.testing.refAllDecls(core.metal_openvoice);
+    std.testing.refAllDecls(core.metal_profile);
+    std.testing.refAllDecls(core.prune_safetensors);
+    std.testing.refAllDecls(core.tts_eval);
+    std.testing.refAllDecls(core.sync);
+    std.testing.refAllDecls(server.chunking);
+    std.testing.refAllDecls(server.diarize_align);
+    std.testing.refAllDecls(server.multipart);
+    std.testing.refAllDecls(server.jobs);
+    std.testing.refAllDecls(server.registry);
+    std.testing.refAllDecls(server.http);
     std.testing.refAllDecls(models.embeddinggemma);
     std.testing.refAllDecls(models.silero_vad);
     std.testing.refAllDecls(models.nemotron_diarization);
@@ -92,4 +156,9 @@ test {
     std.testing.refAllDecls(models.qwen3_tts);
     std.testing.refAllDecls(models.higgs_tts);
     std.testing.refAllDecls(models.higgs_tts_v3);
+    std.testing.refAllDecls(models.vocos);
+    std.testing.refAllDecls(models.f5_tts);
+    std.testing.refAllDecls(models.mimi);
+    std.testing.refAllDecls(models.pocket_tts);
+    std.testing.refAllDecls(models.openvoice_v2);
 }

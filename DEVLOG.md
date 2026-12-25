@@ -382,3 +382,67 @@ HEAD `daf19d6cb76b4dcb3cf548c5a6562db5b86acb44`. Оба ревью провер�
   - `Nemotron-3-Diarization Q8_0`: `real 1.59s → 1.56s`, `user 6.38s → 0.17s` (**37.5×**), сегменты идентичны до мс.
   - `Whisper large-v3-turbo Q5_0`: `real 42.80s → 31.56s`, `user 226.61s → 12.33s` (**18.4×**).
 - **Quality Gates:** `zig build test --summary all` (`152/152 tests passed`), `zig build -Doptimize=ReleaseFast` (exit 0).
+
+
+## 2026-12-23 — Wave 12 (F5-TTS) & Wave 13 (Pocket-TTS IPA 336M)
+
+- **Цель:** оценить альтернативные TTS-архитектуры (F5-TTS Russian v2, Pocket-TTS IPA, Dialogs-RU VITS2), портировать и оптимизировать перспективные модели в pure-Zig + Metal (`0 C/C++`, `0 Python`, `0 inline asm`) для локальной генерации аудиокниг на Apple M1 16 GB.
+- **Wave 12 — F5-TTS (`337M DiT + 13.5M Vocos 24 kHz`):**
+  - Файлы: `docs/WAVE12_PLAN.md` (прошёл Critic R1), `docs/WAVE12_MANIFEST.md`, `src/core/audio.zig` (`center_reflect`, `htk_none`, `magnitude`, `clamp_min`, `irfft`), `src/models/vocos.zig`, `src/models/f5_tts.zig`, `src/core/metal_f5.zig`, `src/core/metal.zig`, `src/main.zig` (`z-infer tts --arch f5 --gpu`), `src/root.zig`.
+  - Parity: `Vocos` `mel max_abs_err = 3.39e-5`, `recon cos = 1.000000`; `Metal FP16 vs CPU FP32` `cos = 0.999989` (0 NaN/Inf).
+  - E2E (`stress_test`, `5.83 с`, `Misha24-10/F5-TTS_RUSSIAN v2`, `GigaAM v4 WER = 0.0%`): FlashAttention + GEMM64 ускорил Metal с `111.20 с` до `19.71 с` (`RTF = 3.38`, `nfe=24`) и `24.94 с` (`RTF = 4.27`, `nfe=32`, паритет с PyTorch MPS `25.09 с`). TeaCache (`--teacache 0.12`) снизил до `15.23 с` (`RTF = 2.61`). Вывод: без Reflow-дистилляции до 4–8 шагов диффузия упирается в TFLOPS M1.
+- **Wave 13 — Pocket-TTS IPA (`336M`: 24-layer FlowLM + Mimi 24 kHz, CC-BY-4.0):**
+  - Файлы: `docs/WAVE13_PLAN.md`, `src/models/mimi.zig`, `src/models/pocket_tts.zig`, `src/core/metal_pocket.zig`, `src/main.zig` (`z-infer tts --arch pocket --gpu --voice-cache`), `src/root.zig`.
+  - Parity: `Mimi` encode/decode `cos = 1.000000` (`max_abs_err = 1e-6`), `FlowLM` `cos = 1.000000`, `Metal FP16 vs CPU FP32` `cos = 1.000000` (0 NaN/Inf), `UnigramTokenizer` (`byte_fallback` `<0xXX>` + `Metaspace split=true`) — 125/125 токенов 1-в-1 с Python.
+  - Оптимизации: batched Metal FP16 GEMM prefill (`~8000 ms` → `122.1 ms` на 194 токенах, ~65×), `--voice-cache` (пропуск повторного Mimi encode), многопоточный SIMD Mimi decoder (`538 ms` → `106.1 ms` на 1 с аудио, `9.4× RT`).
+  - E2E (`RU-literary-01`, `7.20 с`, `gabrione/pocket-tts-phonemes-multilang`, `GigaAM v4 WER = 0.0%`):
+    - Cold (с encode голоса): `gen_ms = 3023.0 ms` (`flow = 1805.8 ms`, `mimi = 1217.0 ms`), **`RTF = 0.420` (`2.38× RT`)**.
+    - Warm (`--voice-cache`): `gen_ms = 2280.1 ms` (`flow = 1619.4 ms`, `mimi = 660.6 ms`), **`RTF = 0.317` (`3.16× RT`)** — **11.1×** ускорение vs v1 и **2.7× быстрее** Python PyTorch (`RTF = 0.867`).
+- **Проверки:** `zig build test` (0 fail), `zig build -Doptimize=ReleaseFast` (exit 0), `zig build release` (exit 0).
+- **DST (Rule 8):** `DST: N/A` для `vocos.zig`, `f5_tts.zig`, `metal_f5.zig`, `mimi.zig`, `pocket_tts.zig`, `metal_pocket.zig` (stateless deterministic inference).
+
+## 2026-12-26 — Wave 16: 3-Stage Studio TTS Pipeline (`Pocket-TTS Experts → OpenVoice v2 VC → DSP Mastering`)
+
+- **Цель:** собрать в `z-infer` (pure-Zig `0.17.1`, `0 C/C++`, `0 Python` в рантайме, `0 inline asm`) единый in-memory 3-звенный пайплайн поверх 5 языковых экспертов (`expert_ru`, `expert_sa`, `expert_hi`, `expert_en`, `expert_bn`): чистая фонетика → языконезависимая перекраска тембра (`OpenVoice v2` ToneColorConverter, `32.79M`, `0 Whisper`) → программный DSP-мастеринг, паузы `||` и WSOLA time-stretch.
+- **Файлы:**
+  - `src/core/audio_master.zig` (W16-A): парсер двойных/одинарных данд (`||`/`॥` → разрез + `--pause-ms` с 5 мс cosine fade; `|`/`।` → пробел по умолчанию, устраняет необученный токен `|` в `expert_sa`), Butterworth HPF (`--master-hp-hz`), STFT Wiener denoiser (`--master-denoise`), soft-knee RMS compressor, LUFS нормализация (`--master-lufs`) + true-peak soft limiter (`--master-peak-db`), WSOLA time-stretch (`--target-duration`, clamp `0.85×..1.15×`), ресэмплер (`--master-sr`).
+  - `scripts/export_openvoice_v2.py` (W16-B): экспорт `checkpoint.pth` (`486` raw → `335` pre-folded `weight_norm` FP32 тензоров, `124.9 MB`) в `openvoice_v2.safetensors` + дамп parity-эталонов `voice_conversion(tau=0.0)`.
+  - `src/models/openvoice_v2.zig` (W16-B): `spectrogram22k` (reflect-pad STFT 1024/256), `ref_enc` (LayerNorm + 6×Conv2d + GRU + Linear → `.vce` кэш `1024B`), `enc_q` (16-слойный WN, `zero_g=true`), `flow` (4× ResidualCouplingLayer + channel Flip), `dec` (HiFi-GAN `ups=[8,8,2,2]`, 12× ResBlock1, `LRELU_POST_SLOPE=0.01`, `zero_g=true`).
+  - `src/root.zig`, `src/main.zig` (W16-C): CLI-флаги `--vc-model`, `--vc-ref`, `--vc-cache`, `--vc-tau`, `--master`, `--master-hp-hz`, `--master-denoise`, `--master-lufs`, `--master-peak-db`, `--master-sr`, `--pause-ms`, `--single-danda-pause-ms`, `--target-duration`.
+  - `docs/WAVE16_PLAN.md`: утверждённый `PLAN_GATE`.
+- **Parity (`OpenVoiceV2` vs Python PyTorch `voice_conversion`, `tau=0.0`):**
+  - `spec_src`: `cos = 1.000000` (`66177/66177`)
+  - `tgt_se`: `cos = 1.000000`
+  - `src_se`: `cos = 1.000000`
+  - `z`: `cos = 1.000000`
+  - `z_p`: `cos = 1.000000`
+  - `z_hat`: `cos = 1.000000`
+  - `o_hat`: `cos = 1.000000` (`33024/33024`)
+- **Живой E2E (`Pocket-TTS Metal + OpenVoice v2 + DSP Master`, `ReleaseFast`):**
+  - `zig_e2e_sa_sb_2_3_10.wav` (ШБ 2.3.10 с `|` и `||`, `11.44s`): `flow_ms = 5074.2`, `vc_ms = 74185.7` (single-thread CPU baseline), `rms = -20.0 dB`, `p10 = -76.6 dB`, **`SNR = 60.4 dB`**, **`clicks = 0`**, Whisper `[hi]`: чистая шлока без `интиврена` и без пропажи `a-`.
+  - `zig_e2e_ru_literary.wav` (`7.51s`): `flow_ms = 3779.3`, `vc_ms = 58863.1`, `rms = -20.6 dB`, `p10 = -73.9 dB`, **`SNR = 58.6 dB`**, **`clicks = 0`**.
+  - `sa_sb_2_3_10_zig_master.wav` (без VC, только `--master`): `gen_ms = 6514.8`, `post_ms = 73.5` (**`>155× RT`**), **`RTF = 0.569`**.
+- **Follow-up (Perf):** ускорение `OpenVoiceV2` CPU/Metal (`vc_ms = 58–74s` в single-thread baseline vs `1.95–4.88s` в PyTorch CPU) — выполнено ниже в `Wave 16 Perf Pass`.
+- **Quality Gates (базовый HEAD `74432e1`, после правок W16):**
+  - `zig build test`: **exit 0** (0 fail).
+  - `zig build release`: **exit 0**.
+  - `zig build -Doptimize=ReleaseFast`: **exit 0**.
+- **DST (Rule 8):** `DST: N/A` для `audio_master.zig` и `openvoice_v2.zig` (stateless deterministic DSP/inference).
+
+## 2026-12-26 — Wave 16 Perf Pass: `OpenVoiceV2` `ThreadPool` + Metal `4×4` FP16-Weight HiFi-GAN (`12.8×–17.4×` ускорение VC)
+
+- **Что оптимизировано:**
+  - `src/models/openvoice_v2.zig`: `ThreadPool` (4 P-ядра Apple M1, `beginBurst`/`endBurst`), `Vec8` (`@mulAdd`) с `4-OC` тайлингом и L1 `TILE_T=2048` для `conv1dForward`, переупорядоченный безбранчевый `convTranspose1dForward`, SIMD `leakyReluInPlace`, вынесен `encodeTargetLatents` (без циклических импортов с Metal).
+  - `src/core/metal_openvoice.zig` (новый): pure-Zig Apple Metal бэкенд для HiFi-GAN `dec` (`14.47M`, ~107G MACs на 11.44s аудио) — **один `MTLCommandBuffer`**, gather-only `ov2_conv_transpose1d_f32` (по `k/stride = 2` выборки на выход, 0 атомиков), **4 `oc` × 4 `t` register-blocked `ov2_conv1d_f16w_4x4`** (`half` веса, `float4` аккумуляторы, fused input LeakyReLU + fused residual add + fused `conv_pre.bias + cond.bias`), fused `conv_post` (`slope=0.01` + `tanh`).
+  - `src/root.zig`, `src/main.zig`: при `--gpu` `OpenVoiceV2` автоматически использует `MetalOpenVoiceDec`.
+- **Parity (`MetalOpenVoiceDec` vs CPU FP32 `decodeHiFiGAN`, `len=8192`):**
+  - FP32 kernel: `cos = 1.0000000`
+  - **FP16-weight `4×4` kernel: `cos = 0.9999998`**
+- **Замеры (Apple M1 `ReleaseFast`, `vc_ms` включает холодный `init` + компиляцию MSL + 58 MB upload + `ref_enc` + `enc_q` + `flow` + `dec`):**
+  - **SA ШБ 2.3.10 (`11.44s`):**
+    - `vc_ms`: `74,185.7 ms` (1T CPU) → `21,384.7 ms` (4T `Vec8` CPU) → `12,401.5 ms` (Metal FP32) → **`5,794.0 ms`** (Metal `4×4` FP16W) — **`12.8×` ускорение (`VC RTF = 0.506`, `2.0× RT`!)**.
+    - Full 3-stage E2E `RTF`: `6.937` → **`1.139`** (`6.1×` быстрее); `rms = -20.0 dB`, `p10 = -76.6 dB`, `SNR = 60.4 dB`, `clicks = 0`, Whisper `[hi]` без искажений.
+  - **RU Литературный (`7.51s`):**
+    - `vc_ms`: `58,863.1 ms` (1T CPU) → `15,260.0 ms` (4T `Vec8` CPU) → `7,316.4 ms` (Metal FP32) → **`3,380.8 ms`** (Metal `4×4` FP16W) — **`17.4×` ускорение (`VC RTF = 0.450`, `2.2× RT`!)**.
+    - Full 3-stage E2E `RTF`: `8.345` → **`1.047`** (`8.0×` быстрее); `rms = -20.6 dB`, `p10 = -73.9 dB`, `SNR = 58.6 dB`, `clicks = 0`, Whisper `[ru]` чистый.
+- **DST (Rule 8):** `DST: N/A` для `metal_openvoice.zig` (stateless deterministic GPU inference).
