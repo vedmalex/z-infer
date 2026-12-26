@@ -39,10 +39,12 @@ pub const TensorView = struct {
     dtype: GgmlType,
     data: []const u8,
 
-    pub fn numElements(self: TensorView) error{Overflow}!usize {
+    pub fn numElements(self: TensorView) error{ Overflow, InvalidTensorShape }!usize {
+        if (self.n_dims == 0 or self.n_dims > 4) return error.InvalidTensorShape;
         var n: usize = 1;
         var i: u32 = 0;
         while (i < self.n_dims) : (i += 1) {
+            if (self.dims[i] == 0) return error.InvalidTensorShape;
             const dim: usize = std.math.cast(usize, self.dims[i]) orelse return error.Overflow;
             n = try std.math.mul(usize, n, dim);
         }
@@ -55,11 +57,11 @@ pub const TensorView = struct {
             .f32 => std.math.mul(usize, ne, 4),
             .f16 => std.math.mul(usize, ne, 2),
             .q5_0 => blk: {
-                if (ne % 32 != 0) return error.InvalidTensorShape;
+                if (self.dims[0] % 32 != 0 or ne % 32 != 0) return error.InvalidTensorShape;
                 break :blk std.math.mul(usize, ne / 32, @sizeOf(BlockQ5_0));
             },
             .q8_0 => blk: {
-                if (ne % 32 != 0) return error.InvalidTensorShape;
+                if (self.dims[0] % 32 != 0 or ne % 32 != 0) return error.InvalidTensorShape;
                 break :blk std.math.mul(usize, ne / 32, @sizeOf(BlockQ8_0));
             },
             else => error.UnsupportedDtype,
@@ -68,6 +70,11 @@ pub const TensorView = struct {
 
     pub fn asF32Ptr(self: TensorView) [*]align(1) const f32 {
         std.debug.assert(self.dtype == .f32);
+        return @ptrCast(self.data.ptr);
+    }
+
+    pub fn asF16Ptr(self: TensorView) [*]align(1) const f16 {
+        std.debug.assert(self.dtype == .f16);
         return @ptrCast(self.data.ptr);
     }
 
@@ -88,7 +95,7 @@ pub const TensorView = struct {
                 const nbytes = try std.math.mul(usize, ne, 4);
                 if (self.data.len < nbytes) return error.TruncatedTensorData;
                 const out = try allocator.alloc(f32, ne);
-                const src: [*]align(1) const f32 = @ptrCast(self.data.ptr);
+                const src = self.asF32Ptr();
                 for (out, 0..ne) |*dst, i| dst.* = src[i];
                 return out;
             },
@@ -96,8 +103,25 @@ pub const TensorView = struct {
                 const nbytes = try std.math.mul(usize, ne, 2);
                 if (self.data.len < nbytes) return error.TruncatedTensorData;
                 const out = try allocator.alloc(f32, ne);
-                const src: [*]align(1) const f16 = @ptrCast(self.data.ptr);
+                const src = self.asF16Ptr();
                 for (out, 0..ne) |*dst, i| dst.* = @floatCast(src[i]);
+                return out;
+            },
+            .q8_0 => {
+                const nbytes = try self.byteSize();
+                if (self.data.len < nbytes) return error.TruncatedTensorData;
+                const out = try allocator.alloc(f32, ne);
+                const src = self.asQ8_0Ptr();
+                const n_blocks = ne / 32;
+                var b: usize = 0;
+                while (b < n_blocks) : (b += 1) {
+                    const blk = src[b];
+                    const d: f32 = @floatCast(blk.d);
+                    const base = b * 32;
+                    for (0..32) |j| {
+                        out[base + j] = @as(f32, @floatFromInt(blk.qs[j])) * d;
+                    }
+                }
                 return out;
             },
             else => return error.UnsupportedDtype,
@@ -123,7 +147,15 @@ pub const GenericGguf = struct {
     tensors: std.StringHashMapUnmanaged(TensorView) = .{},
     tokens: [][]const u8 = &.{},
 
+    pub const OpenOptions = struct {
+        register_metal: bool = true,
+    };
+
     pub fn open(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !GenericGguf {
+        return openWithOptions(allocator, io, path, .{ .register_metal = true });
+    }
+
+    pub fn openWithOptions(allocator: std.mem.Allocator, io: std.Io, path: []const u8, opts: OpenOptions) !GenericGguf {
         const file = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only });
         defer file.close(io);
 
@@ -144,7 +176,7 @@ pub const GenericGguf = struct {
         var gguf = try initFromBytes(allocator, mapped);
         gguf.mapped = mapped;
         gguf.owns_mmap = true;
-        if (file_size >= 4 * 1024 * 1024) {
+        if (opts.register_metal and file_size >= 4 * 1024 * 1024) {
             metal_gguf.registerMmapRegion(mapped.ptr, file_size);
         }
         return gguf;
@@ -337,6 +369,19 @@ pub const GenericGguf = struct {
         self.bytes = &.{};
     }
 
+    /// Lazily register small mmap'd GGUF files (< 4 MiB) with Metal on demand,
+    /// without paying Metal shader compilation overhead during CPU-only loads.
+    /// Idempotent: duplicate regions are deduplicated inside `metal_gguf`.
+    pub fn ensureMetalRegistered(self: *const GenericGguf) void {
+        if (self.owns_mmap) {
+            if (self.mapped) |m| {
+                if (m.len >= 16 * 1024) {
+                    metal_gguf.registerMmapRegion(m.ptr, m.len);
+                }
+            }
+        }
+    }
+
     pub fn getString(self: *const GenericGguf, key: []const u8) ?[]const u8 {
         if (self.metadata.get(key)) |v| {
             return switch (v) {
@@ -366,6 +411,46 @@ pub const GenericGguf = struct {
             };
         }
         return default;
+    }
+
+    pub fn getU32Opt(self: *const GenericGguf, key: []const u8) ?u32 {
+        const v = self.metadata.get(key) orelse return null;
+        return switch (v) {
+            .u32 => |x| x,
+            else => null,
+        };
+    }
+
+    pub fn getI32Opt(self: *const GenericGguf, key: []const u8) ?i32 {
+        const v = self.metadata.get(key) orelse return null;
+        return switch (v) {
+            .i32 => |x| x,
+            else => null,
+        };
+    }
+
+    pub fn getF32Opt(self: *const GenericGguf, key: []const u8) ?f32 {
+        const v = self.metadata.get(key) orelse return null;
+        return switch (v) {
+            .f32 => |x| x,
+            else => null,
+        };
+    }
+
+    pub fn getBoolOpt(self: *const GenericGguf, key: []const u8) ?bool {
+        const v = self.metadata.get(key) orelse return null;
+        return switch (v) {
+            .bool => |x| x,
+            else => null,
+        };
+    }
+
+    pub fn getU64Opt(self: *const GenericGguf, key: []const u8) ?u64 {
+        const v = self.metadata.get(key) orelse return null;
+        return switch (v) {
+            .u64 => |x| x,
+            else => null,
+        };
     }
 
     pub fn getTensor(self: *const GenericGguf, name: []const u8) ?TensorView {
@@ -913,4 +998,166 @@ test "GenericGguf: getString and tokenizer.ggml.tokens array parsing" {
     try std.testing.expectEqualStrings("<unk>", gguf.tokens[0]);
     try std.testing.expectEqualStrings("\xe2\x96\x81привет", gguf.tokens[1]);
     try std.testing.expectEqualStrings("мир", gguf.tokens[2]);
+}
+
+test "W17-A gguf: TensorView shape guards (n_dims == 0, dims[i] == 0, q8_0/q5_0 dims[0] % 32 != 0)" {
+    // n_dims == 0 or > 4 -> InvalidTensorShape
+    const zero_ndims = TensorView{ .name = "z0", .n_dims = 0, .dims = .{ 4, 1, 1, 1 }, .dtype = .f32, .data = &.{} };
+    try std.testing.expectError(error.InvalidTensorShape, zero_ndims.numElements());
+    try std.testing.expectError(error.InvalidTensorShape, zero_ndims.byteSize());
+
+    const five_ndims = TensorView{ .name = "z5", .n_dims = 5, .dims = .{ 2, 2, 2, 2 }, .dtype = .f32, .data = &.{} };
+    try std.testing.expectError(error.InvalidTensorShape, five_ndims.numElements());
+    try std.testing.expectError(error.InvalidTensorShape, five_ndims.byteSize());
+
+    // dims[i] == 0 -> InvalidTensorShape
+    const zero_dim0 = TensorView{ .name = "d0", .n_dims = 2, .dims = .{ 0, 8, 1, 1 }, .dtype = .f32, .data = &.{} };
+    try std.testing.expectError(error.InvalidTensorShape, zero_dim0.numElements());
+    try std.testing.expectError(error.InvalidTensorShape, zero_dim0.byteSize());
+
+    const zero_dim1 = TensorView{ .name = "d1", .n_dims = 2, .dims = .{ 8, 0, 1, 1 }, .dtype = .f16, .data = &.{} };
+    try std.testing.expectError(error.InvalidTensorShape, zero_dim1.numElements());
+    try std.testing.expectError(error.InvalidTensorShape, zero_dim1.byteSize());
+
+    // dims = [16, 2] => ne = 32, but dims[0] % 32 != 0 -> MUST fail closed for both q8_0 and q5_0!
+    const bad_q8_ne0 = TensorView{ .name = "bad_q8_ne0", .n_dims = 2, .dims = .{ 16, 2, 1, 1 }, .dtype = .q8_0, .data = &.{} };
+    try std.testing.expectError(error.InvalidTensorShape, bad_q8_ne0.byteSize());
+
+    const bad_q5_ne0 = TensorView{ .name = "bad_q5_ne0", .n_dims = 2, .dims = .{ 16, 2, 1, 1 }, .dtype = .q5_0, .data = &.{} };
+    try std.testing.expectError(error.InvalidTensorShape, bad_q5_ne0.byteSize());
+
+    // Valid [32, 2] passes for both q8_0 and q5_0
+    const ok_q8 = TensorView{ .name = "ok_q8", .n_dims = 2, .dims = .{ 32, 2, 1, 1 }, .dtype = .q8_0, .data = &.{} };
+    try std.testing.expectEqual(@as(usize, 2 * @sizeOf(BlockQ8_0)), try ok_q8.byteSize());
+
+    const ok_q5 = TensorView{ .name = "ok_q5", .n_dims = 2, .dims = .{ 32, 2, 1, 1 }, .dtype = .q5_0, .data = &.{} };
+    try std.testing.expectEqual(@as(usize, 2 * @sizeOf(BlockQ5_0)), try ok_q5.byteSize());
+}
+
+test "W17-A gguf: asF16Ptr, copyToF32 on q8_0, and GenericGguf optional getters" {
+    const allocator = std.testing.allocator;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(allocator);
+
+    // Header: magic, version=3, n_tensors=2 (f16 + q8_0), n_kv=5 (u32, i32, f32, bool, u64)
+    try buf.appendSlice(allocator, "GGUF");
+    try appendInt(&buf, allocator, u32, 3);
+    try appendInt(&buf, allocator, u64, 2);
+    try appendInt(&buf, allocator, u64, 5);
+
+    // KV 0: u32
+    try appendString(&buf, allocator, "panini.d_model");
+    try appendInt(&buf, allocator, u32, 4);
+    try appendInt(&buf, allocator, u32, 256);
+
+    // KV 1: i32
+    try appendString(&buf, allocator, "panini.offset");
+    try appendInt(&buf, allocator, u32, 5);
+    try appendInt(&buf, allocator, i32, -42);
+
+    // KV 2: f32
+    try appendString(&buf, allocator, "panini.eps");
+    try appendInt(&buf, allocator, u32, 6);
+    try appendInt(&buf, allocator, u32, @bitCast(@as(f32, 1e-5)));
+
+    // KV 3: bool
+    try appendString(&buf, allocator, "panini.flag");
+    try appendInt(&buf, allocator, u32, 7);
+    try buf.append(allocator, 1);
+
+    // KV 4: u64 (must NOT be returned by getU32Opt!)
+    try appendString(&buf, allocator, "panini.big_u64");
+    try appendInt(&buf, allocator, u32, 10);
+    try appendInt(&buf, allocator, u64, 123);
+
+    // Tensor 0: "w_f16", dims=[4], f16, offset=0 (8 bytes -> padded to 32)
+    try appendString(&buf, allocator, "w_f16");
+    try appendInt(&buf, allocator, u32, 1);
+    try appendInt(&buf, allocator, u64, 4);
+    try appendInt(&buf, allocator, u32, @intFromEnum(GgmlType.f16));
+    try appendInt(&buf, allocator, u64, 0);
+
+    // Tensor 1: "w_q8", dims=[32, 2], q8_0, offset=32 (2 * 34 = 68 bytes)
+    try appendString(&buf, allocator, "w_q8");
+    try appendInt(&buf, allocator, u32, 2);
+    try appendInt(&buf, allocator, u64, 32);
+    try appendInt(&buf, allocator, u64, 2);
+    try appendInt(&buf, allocator, u32, @intFromEnum(GgmlType.q8_0));
+    try appendInt(&buf, allocator, u64, 32);
+
+    // Align to 32 bytes
+    const aligned = std.mem.alignForward(usize, buf.items.len, 32);
+    try buf.appendNTimes(allocator, 0, aligned - buf.items.len);
+
+    // Data for w_f16 (4 x f16 = 8 bytes) + 24 bytes padding
+    const f16_vals = [_]f16{ 1.25, -0.5, 0.0, 4.75 };
+    for (f16_vals) |v| {
+        try appendInt(&buf, allocator, u16, @bitCast(v));
+    }
+    try buf.appendNTimes(allocator, 0, 24);
+
+    // Data for w_q8: 2 BlockQ8_0 blocks
+    var blk0 = BlockQ8_0{ .d = @floatCast(@as(f32, 0.5)), .qs = undefined };
+    var blk1 = BlockQ8_0{ .d = @floatCast(@as(f32, 0.25)), .qs = undefined };
+    for (0..32) |j| {
+        blk0.qs[j] = @intCast(@as(i32, @intCast(j)) - 16);
+        blk1.qs[j] = @intCast(31 - @as(i32, @intCast(j)));
+    }
+    try buf.appendSlice(allocator, std.mem.asBytes(&blk0));
+    try buf.appendSlice(allocator, std.mem.asBytes(&blk1));
+
+    var g = try GenericGguf.initFromBytes(allocator, buf.items);
+    defer g.deinit();
+
+    // ensureMetalRegistered must be safe no-op when not mmap'd
+    g.ensureMetalRegistered();
+
+    // Optional getters: strict type match
+    try std.testing.expectEqual(@as(?u32, 256), g.getU32Opt("panini.d_model"));
+    try std.testing.expectEqual(@as(?u32, null), g.getU32Opt("panini.big_u64"));
+    try std.testing.expectEqual(@as(?u32, null), g.getU32Opt("panini.offset"));
+    try std.testing.expectEqual(@as(?u32, null), g.getU32Opt("missing"));
+
+    try std.testing.expectEqual(@as(?i32, -42), g.getI32Opt("panini.offset"));
+    try std.testing.expectEqual(@as(?i32, null), g.getI32Opt("panini.d_model"));
+    try std.testing.expectEqual(@as(?i32, null), g.getI32Opt("missing"));
+
+    try std.testing.expectApproxEqAbs(@as(f32, 1e-5), g.getF32Opt("panini.eps").?, 1e-9);
+    try std.testing.expectEqual(@as(?f32, null), g.getF32Opt("panini.d_model"));
+    try std.testing.expectEqual(@as(?f32, null), g.getF32Opt("missing"));
+
+    try std.testing.expectEqual(@as(?bool, true), g.getBoolOpt("panini.flag"));
+    try std.testing.expectEqual(@as(?bool, null), g.getBoolOpt("panini.d_model"));
+    try std.testing.expectEqual(@as(?bool, null), g.getBoolOpt("missing"));
+
+    try std.testing.expectEqual(@as(?u64, 123), g.getU64Opt("panini.big_u64"));
+    try std.testing.expectEqual(@as(?u64, null), g.getU64Opt("panini.d_model"));
+    try std.testing.expectEqual(@as(?u64, null), g.getU64Opt("missing"));
+
+    // Existing getU32 still casts u64 for backward compatibility
+    try std.testing.expectEqual(@as(u32, 123), g.getU32("panini.big_u64", 0));
+
+    // asF16Ptr check
+    const tv_f16 = try g.requireTensor("w_f16");
+    const f16_ptr = tv_f16.asF16Ptr();
+    for (f16_vals, 0..) |expected, idx| {
+        try std.testing.expectEqual(expected, f16_ptr[idx]);
+    }
+
+    // copyToF32 on q8_0
+    const tv_q8 = try g.requireTensor("w_q8");
+    const deq = try tv_q8.copyToF32(allocator);
+    defer allocator.free(deq);
+    try std.testing.expectEqual(@as(usize, 64), deq.len);
+    for (0..32) |j| {
+        const exp0: f32 = @as(f32, @floatFromInt(@as(i32, @intCast(j)) - 16)) * 0.5;
+        const exp1: f32 = @as(f32, @floatFromInt(31 - @as(i32, @intCast(j)))) * 0.25;
+        try std.testing.expectApproxEqAbs(exp0, deq[j], 1e-5);
+        try std.testing.expectApproxEqAbs(exp1, deq[32 + j], 1e-5);
+    }
+
+    // copyToF32 on truncated q8_0 fails closed with TruncatedTensorData
+    var trunc_q8 = tv_q8;
+    trunc_q8.data = tv_q8.data[0 .. tv_q8.data.len - 1];
+    try std.testing.expectError(error.TruncatedTensorData, trunc_q8.copyToF32(allocator));
 }

@@ -446,3 +446,29 @@ HEAD `daf19d6cb76b4dcb3cf548c5a6562db5b86acb44`. Оба ревью провер�
     - `vc_ms`: `58,863.1 ms` (1T CPU) → `15,260.0 ms` (4T `Vec8` CPU) → `7,316.4 ms` (Metal FP32) → **`3,380.8 ms`** (Metal `4×4` FP16W) — **`17.4×` ускорение (`VC RTF = 0.450`, `2.2× RT`!)**.
     - Full 3-stage E2E `RTF`: `8.345` → **`1.047`** (`8.0×` быстрее); `rms = -20.6 dB`, `p10 = -73.9 dB`, `SNR = 58.6 dB`, `clicks = 0`, Whisper `[ru]` чистый.
 - **DST (Rule 8):** `DST: N/A` для `metal_openvoice.zig` (stateless deterministic GPU inference).
+
+
+## 2026-12-26 — Wave 17: Panini Sanskrit ML Suite (`panini-morph-v1`, `panini-phon-v1`, `panini-ctx-v1`) + `128d` Vector Index + Metal GPU Ragged-Batch Encoder
+
+- **План:** `docs/WAVE17_PLAN.md` (прошёл `Critic R1 → R2 → R3 → R4` на `vedmalex / gemini-helium (thought_level: high)` с чистым `PASS`, `PLAN_GATE APPROVED`).
+- **Треки и файлы (0 C/C++, 0 Python, 0 inline `asm`, 0 циклических зависимостей от `ashtadhyaya`):**
+  - `W17-A`: `src/core/gguf.zig` (`asF16Ptr`, `get*Opt`, `copyToF32(.q8_0)`, строгий `numElements`/`byteSize`, `openWithOptions(.register_metal = false)` + `ensureMetalRegistered`), `src/core/vector_index.zig` (`128d`/`256d` `MappedVectorIndex`, `parseNpyHeaderAnyDim`, `validateI8Scale` `[1e-6, 16.0]`, `safeThreshI32`, `loadPhonIndexMeta` + `phonetic_{dims}d_fp16.npy`).
+  - `W17-B`: `src/core/metal_gguf.zig` (MSL-ядра `gguf_rope_ragged` и `gguf_bidir_attn_ragged`, `ParamPacker.pushU32`, 1-pass `runPaniniEncoderRagged` с checked `std.math.add`/`mul` и `align256` workspace, фикс `isCoveredByRegions` в `acquireWeightBuffer`, устраняющий stale `weight_cache` на незарегистрированных heap-буферах).
+  - `W17-C`: `src/models/panini_common.zig` (схема `panini-morph-schema/v1` + `panini-ctx-v1`, `EXPECTED_SCHEMA_SHA256`, безопасное Q8_0 квантование, CPU/GPU ragged-энкодер), `src/models/panini_morph.zig` (`PaniniMorphModel`: `inferSlp1`/`inferIpa`/`inferBatch`, KV-cached beam decoder с `a.order < b.order` + `NaN`-last tie-break, bounded `dec_arena`).
+  - `W17-D`: `src/models/panini_phon.zig` (`PaniniPhonModel`: `embedSlp1`/`embedIpa`/`embedBatch`, `128d`/`256d`, `l2NormalizeSafe`), `src/models/panini_ctx.zig` (`PaniniCtxModel`: `rankPosition`/`rankVerse`, `linearExactVec` для `ctx_proj`).
+  - `W17-E`: `src/root.zig` (экспорт и `refAllDecls`), `src/main.zig` (CLI `z-infer panini morph|phon|ctx` с `--aligned-ipa-json`, `--allow-cross-modal`, `--max-len 1..63`, `--candidates-json`, 6 CLI unit-тестов).
+- **Real-Weights Parity (против 3 чекпоинтов `sanskrit-ml-pipeline` и `ashtadhyaya`):**
+  - `panini-morph-v1` (`f16`/`q8_0`, `<mode_ipa>` и `<mode_slp1>` + `--aligned-ipa-json`): `4/4` top-леммы, `16/16` слотов `op_argmax`, CPU vs `ashtadhyaya` **`0.00e+00`**, Metal GPU vs CPU `ref_f32` `op_logits <= 6.18e-3`.
+  - `panini-phon-v1` + `phon_index/` (`432 071 × 128` `i8`): CPU vs `ashtadhyaya` **`0.00e+00`** (`5/5` top-хитов), Metal GPU vs CPU `ref_f32` **`cos = 1.000000`** (`max_abs_diff = 2.88e-5..7.49e-5`), fail-closed exit `2` (кросс-модальный) и exit `1` (`--dtype f16` на `i8`-индексе).
+  - `panini-ctx-v1` (БГ 2.47 и БГ 1.1): CPU vs `ashtadhyaya` **`0.00e+00`** (`karmaRi → karma` `0.9775`, `te → yusmad` `0.5252`), `Z_INFER_CPU=1 --gpu` vs CPU default **`0.00e+00`**, Metal GPU vs CPU `ref_f32` `max_logit_diff = 1.10e-3`, `max_prob_diff = 1.53e-5`, `best_idx` 100%.
+- **Perf Audit (`vedmalex / gemini-4-neon (high)`, Apple M1 `ReleaseFast`, 1 warmup + 5 runs):**
+  - `panini-phon-v1` (`Q8_0`): Metal GPU `B=64` **`8.86 ms` (`7,221 слов/с`, 9.67× vs CPU)**, `B=128` **`17.31 ms` (`7,394 слов/с`, 9.88×)**, точка безубыточности **`B* = 2`** (`1.39×`).
+  - `panini-morph-v1` (`Q8_0`): CPU `B=1` full (`beam=4`) **`2.24–2.83 ms/слово`** (цель `<= 4.2 ms`), Metal GPU `B=64` encoder **`8.23 ms` (`7,772 слов/с`, 10.67×)**.
+  - `panini-ctx-v1` (`Q8_0`): CPU `rankVerse` (11 слов) **`2.25 ms/шлоку`** (`4.48 MiB` RSS).
+  - `phon_index/` (`432 071 × 128` `i8`): `searchTopK128` 4T **`1.20 ms/запрос`** (цель `< 2.0 ms`).
+  - CPU-only CLI (`z-infer panini phon` без `--gpu`): после фикса `openWithOptions(.register_metal = false)` — `< 10 ms` wall, **`7.53 MiB` Peak RSS / `1.28 MiB` Peak Footprint** (`0 page faults`, 0 eager Metal init).
+- **Quality Gates & DA/LV:**
+  - `zig build dst`: **4/4 симуляций PASS, 0 violations** (`DST: N/A` для новых stateless-модулей, Rule 8).
+  - `zig build test --summary all` (чистый кэш): **`206/207 tests passed (1 skipped), 0 fail`**.
+  - `zig build -Doptimize=ReleaseFast` & `zig build release`: **exit 0** (0 предупреждений, 0 утечек путей build-машины).
+  - `DA_VERIFY R1` (`vedmalex / gemini-helium (high)`): `0 CRITICAL / 0 HIGH`, `1 MEDIUM` + `3 LOW` → все исправлены → **`DA_VERIFY R2`: `PASS` (0 открытых замечаний)**. Риски `W17-R1..W17-R5` закрыты в `RISK_REGISTER.md`.

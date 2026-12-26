@@ -54,3 +54,11 @@
 - [ ] W7-B: `src/core/sync.zig` + `src/server/multipart.zig` + `src/server/jobs.zig` + `src/dst/jobs_sim.zig` (streaming 2 GiB + SHA-256, crash-safe `stt-jobs/v1`, 50-seed DST)
 - [ ] W7-C: `src/server/registry.zig` + `src/server/http.zig` + CLI `z-infer serve` + loopback & schema-diff тесты
 - [ ] W7-D: интеграция в `audiobook-studio` (`make stt-server`), dual-run, прогон `audio_transcript_check`, затем очистка legacy Python STT-сервера
+
+
+## Wave 17 (P1) — Panini Sanskrit ML Suite (`panini-morph-v1`, `panini-phon-v1`, `panini-ctx-v1`) + `128d` Vector Index + Metal GPU Ragged-Batch Encoder
+- [x] `W17-A`: `src/core/gguf.zig` (`asF16Ptr`, `get*Opt`, `copyToF32(.q8_0)`, строгий `numElements`/`byteSize`, `openWithOptions(.register_metal = false)` + `ensureMetalRegistered()`) + `src/core/vector_index.zig` (`128d`/`256d` `MappedVectorIndex`, `validateI8Scale` `[1e-6, 16.0]`, `safeThreshI32`, `loadPhonIndexMeta` `fp16`/`embed_mode`)
+- [x] `W17-B`: `src/core/metal_gguf.zig` (`gguf_rope_ragged`, `gguf_bidir_attn_ragged`, `ParamPacker.pushU32`, 1-pass `runPaniniEncoderRagged`, фикс `isCoveredByRegions` в `acquireWeightBuffer`)
+- [x] `W17-C`: `src/models/panini_common.zig` + `src/models/panini_morph.zig` (`PaniniMorphModel` `inferSlp1`/`inferIpa`/`inferBatch`, KV-cached beam decoder, bounded `dec_arena`)
+- [x] `W17-D`: `src/models/panini_phon.zig` (`PaniniPhonModel` `128d`/`256d`, `embedBatch`) + `src/models/panini_ctx.zig` (`PaniniCtxModel` `rankPosition`/`rankVerse`)
+- [x] `W17-E`: `src/root.zig` + `src/main.zig` (CLI `z-infer panini morph|phon|ctx`, real-weights parity `0.00e+00` CPU vs `ashtadhyaya`, Perf Audit `9.67×–10.67×` Metal GPU batch speedup, `1.20 ms` 4T на `432k × 128` `i8`, `DA_VERIFY R2 PASS`)

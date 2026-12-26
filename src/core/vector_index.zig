@@ -1,8 +1,11 @@
 const std = @import("std");
+const kernels = @import("kernels.zig");
 
 const Allocator = std.mem.Allocator;
 
 pub const kDims: usize = 256;
+pub const kDefaultI8Scale256: f32 = 0.25;
+pub const kDefaultI8Scale128: f32 = 0.35;
 
 pub const Hit = struct {
     row: usize,
@@ -38,10 +41,17 @@ pub const SemanticIndexError = error{
     InvalidNpyShape,
     BufferTooSmall,
     InvalidTopK,
+    Overflow,
+    InvalidScale,
+    SchemaMismatch,
+    InvalidMetaJson,
+    UnsupportedIndexDtype,
+    CrossModalSearchRejected,
 };
 
-/// Parse a NumPy `.npy` v1.0/v2.0 header for a 2D little-endian float16 (`<f2`) array.
-pub fn parseNpyHeader(bytes: []const u8) SemanticIndexError!NpyHeader {
+/// Parse a NumPy `.npy` v1.0/v2.0 header for a 2D `<f2` (f16) or `|i1` (i8) array
+/// with `cols == 128` or `cols == 256`, using checked arithmetic against overflow.
+pub fn parseNpyHeaderAnyDim(bytes: []const u8) SemanticIndexError!NpyHeader {
     if (bytes.len < 10) return error.BufferTooSmall;
     if (!std.mem.eql(u8, bytes[0..6], "\x93NUMPY")) return error.InvalidNpyMagic;
 
@@ -62,7 +72,7 @@ pub fn parseNpyHeader(bytes: []const u8) SemanticIndexError!NpyHeader {
         return error.UnsupportedNpyVersion;
     }
 
-    const data_offset = header_start + header_len;
+    const data_offset = std.math.add(usize, header_start, header_len) catch return error.Overflow;
     if (data_offset > bytes.len) return error.BufferTooSmall;
     const header_text = bytes[header_start..data_offset];
 
@@ -89,14 +99,16 @@ pub fn parseNpyHeader(bytes: []const u8) SemanticIndexError!NpyHeader {
 
     const rows = std.fmt.parseInt(usize, rows_str, 10) catch return error.InvalidNpyShape;
     const cols = std.fmt.parseInt(usize, cols_str, 10) catch return error.InvalidNpyShape;
-    if (cols != kDims) return error.InvalidNpyShape;
+    if (cols != 128 and cols != 256) return error.InvalidNpyShape;
 
     const elem_size: usize = switch (dtype) {
         .f16 => @sizeOf(f16),
         .i8 => @sizeOf(i8),
     };
-    const required_bytes = rows * cols * elem_size;
-    if (data_offset + required_bytes > bytes.len) return error.BufferTooSmall;
+    const total_elems = std.math.mul(usize, rows, cols) catch return error.Overflow;
+    const required_bytes = std.math.mul(usize, total_elems, elem_size) catch return error.Overflow;
+    const total_bytes = std.math.add(usize, data_offset, required_bytes) catch return error.Overflow;
+    if (total_bytes > bytes.len) return error.BufferTooSmall;
 
     return .{
         .data_offset = data_offset,
@@ -106,13 +118,23 @@ pub fn parseNpyHeader(bytes: []const u8) SemanticIndexError!NpyHeader {
     };
 }
 
-/// Compute dot product of a normalized 256d f32 query against a 256d f16 row using
+/// Parse a NumPy `.npy` v1.0/v2.0 header for a 2D little-endian float16 (`<f2`) or int8 (`|i1`) 256d array.
+pub fn parseNpyHeader(bytes: []const u8) SemanticIndexError!NpyHeader {
+    const hdr = try parseNpyHeaderAnyDim(bytes);
+    if (hdr.cols != kDims) return error.InvalidNpyShape;
+    return hdr;
+}
+
+/// Compute dot product of a normalized `D`-dim f32 query against a `D`-dim f16 row using
 /// direct 8-wide SIMD f16->f32 widening (`fcvtl`/`fcvtl2` on ARM64 NEON) and
 /// 4-accumulator fused multiply-add (`@mulAdd` -> `fmla.4s`) pipelining.
-/// Safe on arbitrary alignment (ARM64 `ldp q, q` has zero unaligned penalty; standard
-/// NumPy `.npy` headers pad `data_offset` to 64-byte alignment and each 256d f16 row
-/// is 512 bytes).
-inline fn dotF32F16(query: *const [kDims]f32, row_bytes: [*]const u8) f32 {
+/// Safe on arbitrary alignment (`D` must be 128 or 256, `D % 32 == 0`).
+inline fn dotF32F16Dim(comptime D: usize, query: *const [D]f32, row_bytes: [*]const u8) f32 {
+    comptime {
+        if ((D != 128 and D != 256) or (D % 32 != 0)) {
+            @compileError("dotF32F16Dim supports only D == 128 or D == 256");
+        }
+    }
     const V8h = @Vector(8, f16);
     const V8f = @Vector(8, f32);
     var acc0: V8f = @splat(0.0);
@@ -120,7 +142,7 @@ inline fn dotF32F16(query: *const [kDims]f32, row_bytes: [*]const u8) f32 {
     var acc2: V8f = @splat(0.0);
     var acc3: V8f = @splat(0.0);
     var i: usize = 0;
-    while (i < kDims) : (i += 32) {
+    while (i < D) : (i += 32) {
         const q0: V8f = query[i .. i + 8][0..8].*;
         const q1: V8f = query[i + 8 .. i + 16][0..8].*;
         const q2: V8f = query[i + 16 .. i + 24][0..8].*;
@@ -167,34 +189,69 @@ fn insertTopK(buf: []Hit, count: *usize, row: usize, score: f32) void {
     }
 }
 
-/// Pure-Zig integer SIMD dot product of quantized 256d i8 query against 256d i8 row.
-/// Zero inline assembly: LLVM lowers `@Vector(16, i8)` widening multiply-add to ARM64 NEON
-/// `smull`/`smlal` (or `sdot`) / x86 AVX2 `vpmaddubsw` / WASM SIMD128 automatically.
-inline fn dotI32I8(query_i8: *const [kDims]i8, row_bytes: [*]const u8) i32 {
-    const V16i8 = @Vector(16, i8);
-    const V16i16 = @Vector(16, i16);
-    const V16i32 = @Vector(16, i32);
-    var acc0: V16i32 = @splat(0);
-    var acc1: V16i32 = @splat(0);
-    var i: usize = 0;
-    while (i < kDims) : (i += 32) {
-        const q0: V16i16 = @as(V16i8, query_i8[i .. i + 16][0..16].*);
-        const q1: V16i16 = @as(V16i8, query_i8[i + 16 .. i + 32][0..16].*);
-        const r0: V16i16 = @as(*align(1) const V16i8, @ptrCast(row_bytes + i)).*;
-        const r1: V16i16 = @as(*align(1) const V16i8, @ptrCast(row_bytes + i + 16)).*;
-        acc0 += @as(V16i32, q0 * r0);
-        acc1 += @as(V16i32, q1 * r1);
+/// Pure-Zig 4-accumulator integer SIMD dot product of quantized `D`-dim i8 query
+/// against `D`-dim i8 row via `@Vector(32, i8)` / `kernels.dot32i8`.
+/// Zero inline assembly: LLVM lowers directly to ARM64 NEON `sdot.4s` / x86 AVX2 / WASM SIMD128.
+inline fn dotI8I8Dim(comptime D: usize, query_i8: *const [D]i8, row_bytes: [*]const u8) i32 {
+    comptime {
+        if ((D != 128 and D != 256) or (D % 128 != 0)) {
+            @compileError("dotI8I8Dim supports only D == 128 or D == 256");
+        }
     }
-    return @reduce(.Add, acc0 + acc1);
+    const V32i8 = @Vector(32, i8);
+    var acc0: i32 = 0;
+    var acc1: i32 = 0;
+    var acc2: i32 = 0;
+    var acc3: i32 = 0;
+    var i: usize = 0;
+    while (i < D) : (i += 128) {
+        const q0: V32i8 = query_i8[i .. i + 32][0..32].*;
+        const q1: V32i8 = query_i8[i + 32 .. i + 64][0..32].*;
+        const q2: V32i8 = query_i8[i + 64 .. i + 96][0..32].*;
+        const q3: V32i8 = query_i8[i + 96 .. i + 128][0..32].*;
+
+        const r0: V32i8 = @as(*align(1) const V32i8, @ptrCast(row_bytes + i)).*;
+        const r1: V32i8 = @as(*align(1) const V32i8, @ptrCast(row_bytes + i + 32)).*;
+        const r2: V32i8 = @as(*align(1) const V32i8, @ptrCast(row_bytes + i + 64)).*;
+        const r3: V32i8 = @as(*align(1) const V32i8, @ptrCast(row_bytes + i + 96)).*;
+
+        acc0 += kernels.dot32i8(q0, r0);
+        acc1 += kernels.dot32i8(q1, r1);
+        acc2 += kernels.dot32i8(q2, r2);
+        acc3 += kernels.dot32i8(q3, r3);
+    }
+    return (acc0 + acc1) + (acc2 + acc3);
 }
 
-const kI8GlobalScale: f32 = 0.25;
+const kI8GlobalScale: f32 = kDefaultI8Scale256;
 
-fn scanRowRange(
+/// Fail-closed validation of the i8 quantization scale factor (`[1e-6, 16.0]` finite).
+pub fn validateI8Scale(dtype: NpyDtype, i8_scale: f32) SemanticIndexError!void {
+    if (dtype == .i8 and (!std.math.isFinite(i8_scale) or i8_scale < 1e-6 or i8_scale > 16.0)) {
+        return error.InvalidScale;
+    }
+}
+
+/// Safely convert a float threshold to `i32` without ever overflowing `@intFromFloat`
+/// in `ReleaseSafe` (even for extreme, subnormal, or non-finite values).
+pub fn safeThreshI32(min_score: f32, i8_score_scale: f32) i32 {
+    if (!(i8_score_scale > 0.0) or !std.math.isFinite(min_score)) return std.math.minInt(i32);
+    const scaled = @floor(min_score / i8_score_scale);
+    if (!std.math.isFinite(scaled)) {
+        return if (scaled > 0.0) std.math.maxInt(i32) else std.math.minInt(i32);
+    }
+    const min_f: f32 = @floatFromInt(std.math.minInt(i32));
+    if (scaled <= min_f) return std.math.minInt(i32);
+    if (scaled >= 2147483648.0) return std.math.maxInt(i32);
+    return @intFromFloat(scaled);
+}
+
+fn scanRowRangeDim(
+    comptime D: usize,
     data_ptr: [*]const u8,
     dtype: NpyDtype,
-    query: *const [kDims]f32,
-    query_i8: *const [kDims]i8,
+    query: *const [D]f32,
+    query_i8: *const [D]i8,
     i8_score_scale: f32,
     start_row: usize,
     end_row: usize,
@@ -206,10 +263,10 @@ fn scanRowRange(
     var r = start_row;
     switch (dtype) {
         .f16 => {
-            const stride = kDims * @sizeOf(f16);
+            const stride = D * @sizeOf(f16);
             var thresh: f32 = if (count.* >= k) hits[k - 1].score else -std.math.inf(f32);
             while (r < end_row) : (r += 1) {
-                const s = dotF32F16(query, data_ptr + r * stride);
+                const s = dotF32F16Dim(D, query, data_ptr + r * stride);
                 if (s >= thresh) {
                     insertTopK(hits, count, r, s);
                     if (count.* >= k) thresh = hits[k - 1].score;
@@ -217,18 +274,18 @@ fn scanRowRange(
             }
         },
         .i8 => {
-            const stride = kDims * @sizeOf(i8);
-            var thresh_i32: i32 = if (count.* >= k and i8_score_scale > 0.0)
-                @intFromFloat(@floor(hits[k - 1].score / i8_score_scale))
+            const stride = D * @sizeOf(i8);
+            var thresh_i32: i32 = if (count.* >= k)
+                safeThreshI32(hits[k - 1].score, i8_score_scale)
             else
                 std.math.minInt(i32);
             while (r < end_row) : (r += 1) {
-                const s_i32 = dotI32I8(query_i8, data_ptr + r * stride);
+                const s_i32 = dotI8I8Dim(D, query_i8, data_ptr + r * stride);
                 if (s_i32 >= thresh_i32) {
                     const s: f32 = @as(f32, @floatFromInt(s_i32)) * i8_score_scale;
                     insertTopK(hits, count, r, s);
-                    if (count.* >= k and i8_score_scale > 0.0) {
-                        thresh_i32 = @intFromFloat(@floor(hits[k - 1].score / i8_score_scale));
+                    if (count.* >= k) {
+                        thresh_i32 = safeThreshI32(hits[k - 1].score, i8_score_scale);
                     }
                 }
             }
@@ -258,25 +315,57 @@ pub fn searchTopKSliceTyped(
     top_k: usize,
     threads: usize,
 ) ![]Hit {
+    return searchTopKSliceDim(kDims, allocator, data, rows, dtype, kI8GlobalScale, query, top_k, threads);
+}
+
+pub fn searchTopKSliceDim(
+    comptime D: usize,
+    allocator: Allocator,
+    data: []const u8,
+    rows: usize,
+    dtype: NpyDtype,
+    i8_scale: f32,
+    query: *const [D]f32,
+    top_k: usize,
+    threads: usize,
+) ![]Hit {
+    comptime {
+        if ((D != 128 and D != 256) or (D % 32 != 0)) {
+            @compileError("searchTopKSliceDim supports only D == 128 or D == 256");
+        }
+    }
+    try validateI8Scale(dtype, i8_scale);
     if (top_k == 0) return error.InvalidTopK;
+    const elem_size: usize = switch (dtype) {
+        .f16 => @sizeOf(f16),
+        .i8 => @sizeOf(i8),
+    };
+    const required_bytes = std.math.mul(usize, rows, D * elem_size) catch return error.Overflow;
+    if (data.len < required_bytes) return error.BufferTooSmall;
     const k = @min(top_k, rows);
     if (k == 0) return try allocator.alloc(Hit, 0);
 
-    var query_i8: [kDims]i8 = @splat(0);
+    var query_i8: [D]i8 = @splat(0);
     var i8_score_scale: f32 = 0.0;
     if (dtype == .i8) {
         var max_abs: f32 = 0.0;
         for (query.*) |v| {
-            const a = @abs(v);
-            if (a > max_abs) max_abs = a;
-        }
-        if (max_abs > 0.0) {
-            const inv_q = 127.0 / max_abs;
-            for (0..kDims) |idx| {
-                const scaled = @round(query[idx] * inv_q);
-                query_i8[idx] = @intFromFloat(std.math.clamp(scaled, -127.0, 127.0));
+            if (std.math.isFinite(v)) {
+                const a = @abs(v);
+                if (a > max_abs) max_abs = a;
             }
-            i8_score_scale = (max_abs / 127.0) * (kI8GlobalScale / 127.0);
+        }
+        if (max_abs > 0.0 and std.math.isFinite(max_abs)) {
+            const inv_q = 127.0 / max_abs;
+            if (std.math.isFinite(inv_q)) {
+                for (0..D) |idx| {
+                    const v = query[idx];
+                    const scaled = if (std.math.isFinite(v)) @round(v * inv_q) else 0.0;
+                    const clamped = if (std.math.isFinite(scaled)) std.math.clamp(scaled, -127.0, 127.0) else 0.0;
+                    query_i8[idx] = @intFromFloat(clamped);
+                }
+                i8_score_scale = (max_abs / 127.0) * (i8_scale / 127.0);
+            }
         }
     }
 
@@ -285,7 +374,7 @@ pub fn searchTopKSliceTyped(
     if (n_threads == 1) {
         const out = try allocator.alloc(Hit, k);
         var count: usize = 0;
-        scanRowRange(data.ptr, dtype, query, &query_i8, i8_score_scale, 0, rows, out, &count);
+        scanRowRangeDim(D, data.ptr, dtype, query, &query_i8, i8_score_scale, 0, rows, out, &count);
         return out;
     }
 
@@ -294,8 +383,8 @@ pub fn searchTopKSliceTyped(
     const WorkerCtx = struct {
         data_ptr: [*]const u8,
         dtype: NpyDtype,
-        query: *const [kDims]f32,
-        query_i8: *const [kDims]i8,
+        query: *const [D]f32,
+        query_i8: *const [D]i8,
         i8_score_scale: f32,
         total_rows: usize,
         next_row: *std.atomic.Value(usize),
@@ -308,7 +397,7 @@ pub fn searchTopKSliceTyped(
                 const start = self.next_row.fetchAdd(chunk_rows, .monotonic);
                 if (start >= self.total_rows) break;
                 const end = @min(self.total_rows, start + chunk_rows);
-                scanRowRange(self.data_ptr, self.dtype, self.query, self.query_i8, self.i8_score_scale, start, end, self.hits, &self.count);
+                scanRowRangeDim(D, self.data_ptr, self.dtype, self.query, self.query_i8, self.i8_score_scale, start, end, self.hits, &self.count);
             }
         }
     };
@@ -317,7 +406,7 @@ pub fn searchTopKSliceTyped(
     const kStackHits = 256;
 
     var stack_hits: [kStackHits]Hit = undefined;
-    const total_hits_slots = n_threads * k;
+    const total_hits_slots = std.math.mul(usize, n_threads, k) catch return error.Overflow;
     const heap_hits: ?[]Hit = if (total_hits_slots > kStackHits) try allocator.alloc(Hit, total_hits_slots) else null;
     defer if (heap_hits) |h| allocator.free(h);
     const all_hits: []Hit = heap_hits orelse stack_hits[0..total_hits_slots];
@@ -409,6 +498,207 @@ pub const MappedSemanticIndex = struct {
         );
     }
 };
+
+pub const MappedVectorIndex = struct {
+    file: std.Io.File,
+    mapped: []align(std.heap.page_size_min) const u8,
+    header: NpyHeader,
+    dims: usize,
+    rows: usize,
+    dtype: NpyDtype,
+    i8_scale: f32,
+
+    pub fn open(io: std.Io, path: []const u8, i8_scale: f32) !MappedVectorIndex {
+        const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+        errdefer file.close(io);
+        const stat = try file.stat(io);
+        const len = std.math.cast(usize, stat.size) orelse return error.Overflow;
+        if (len < 10) return error.BufferTooSmall;
+        const mapped = try std.posix.mmap(
+            null,
+            len,
+            .{ .READ = true },
+            .{ .TYPE = .PRIVATE },
+            file.handle,
+            0,
+        );
+        errdefer std.posix.munmap(mapped);
+        const header = try parseNpyHeaderAnyDim(mapped);
+        try validateI8Scale(header.dtype, i8_scale);
+        return .{
+            .file = file,
+            .mapped = mapped,
+            .header = header,
+            .dims = header.cols,
+            .rows = header.rows,
+            .dtype = header.dtype,
+            .i8_scale = i8_scale,
+        };
+    }
+
+    pub fn deinit(self: *const MappedVectorIndex, io: std.Io) void {
+        std.posix.munmap(self.mapped);
+        self.file.close(io);
+    }
+
+    pub fn searchTopK128(
+        self: *const MappedVectorIndex,
+        allocator: Allocator,
+        query: *const [128]f32,
+        top_k: usize,
+        threads: usize,
+    ) ![]Hit {
+        if (self.dims != 128) return error.InvalidNpyShape;
+        return searchTopKSliceDim(
+            128,
+            allocator,
+            self.mapped[self.header.data_offset..],
+            self.rows,
+            self.dtype,
+            self.i8_scale,
+            query,
+            top_k,
+            threads,
+        );
+    }
+
+    pub fn searchTopK256(
+        self: *const MappedVectorIndex,
+        allocator: Allocator,
+        query: *const [256]f32,
+        top_k: usize,
+        threads: usize,
+    ) ![]Hit {
+        if (self.dims != 256) return error.InvalidNpyShape;
+        return searchTopKSliceDim(
+            256,
+            allocator,
+            self.mapped[self.header.data_offset..],
+            self.rows,
+            self.dtype,
+            self.i8_scale,
+            query,
+            top_k,
+            threads,
+        );
+    }
+};
+
+pub const PhonEmbedMode = enum { ipa, slp1 };
+
+pub const PhonIndexMeta = struct {
+    dims: usize,
+    dtype: NpyDtype,
+    has_i8: bool,
+    has_f16: bool,
+    i8_scale: f32,
+    rows: usize,
+    embed_mode: PhonEmbedMode,
+};
+
+pub const kPhonIndexSchemaVersion = "panini-phon-index/v1";
+
+fn parseMetaDtype(s: []const u8) SemanticIndexError!NpyDtype {
+    if (std.mem.eql(u8, s, "i8")) return .i8;
+    if (std.mem.eql(u8, s, "fp16") or std.mem.eql(u8, s, "f16")) return .f16;
+    return error.UnsupportedIndexDtype;
+}
+
+/// Format the canonical phonetic index `.npy` filename (`phonetic_{dims}d_i8.npy` or
+/// `phonetic_{dims}d_fp16.npy`). Fails closed with `error.InvalidNpyShape` if `dims` is not 128 or 256.
+pub fn phonIndexNpyFilename(dims: usize, dtype: NpyDtype, buf: []u8) ![]const u8 {
+    if (dims != 128 and dims != 256) return error.InvalidNpyShape;
+    const suffix = switch (dtype) {
+        .i8 => "i8",
+        .f16 => "fp16",
+    };
+    return std.fmt.bufPrint(buf, "phonetic_{d}d_{s}.npy", .{ dims, suffix });
+}
+
+/// Load and strictly validate `<dir_path>/meta.json` (`panini-phon-index/v1`, max 64 KiB).
+pub fn loadPhonIndexMeta(
+    allocator: Allocator,
+    io: std.Io,
+    dir_path: []const u8,
+    expected_schema_sha256: []const u8,
+) !PhonIndexMeta {
+    const meta_path = try std.fmt.allocPrint(allocator, "{s}/meta.json", .{dir_path});
+    defer allocator.free(meta_path);
+
+    const meta_bytes = try std.Io.Dir.cwd().readFileAlloc(io, meta_path, allocator, .limited(64 * 1024));
+    defer allocator.free(meta_bytes);
+
+    const RawMeta = struct {
+        schema_version: []const u8,
+        dims: usize,
+        dtype: []const u8,
+        available_dtypes: []const []const u8,
+        i8_scale: ?f32 = null,
+        rows: usize,
+        model_schema_sha256: []const u8,
+        embed_mode: []const u8,
+    };
+
+    const parsed = std.json.parseFromSlice(RawMeta, allocator, meta_bytes, .{
+        .ignore_unknown_fields = true,
+    }) catch return error.InvalidMetaJson;
+    defer parsed.deinit();
+    const raw = parsed.value;
+
+    if (!std.mem.eql(u8, raw.schema_version, kPhonIndexSchemaVersion)) {
+        return error.SchemaMismatch;
+    }
+    if (!std.mem.eql(u8, raw.model_schema_sha256, expected_schema_sha256)) {
+        return error.SchemaMismatch;
+    }
+    if (raw.dims != 128 and raw.dims != 256) {
+        return error.InvalidNpyShape;
+    }
+    if (raw.rows == 0) {
+        return error.InvalidMetaJson;
+    }
+
+    const dtype = try parseMetaDtype(raw.dtype);
+
+    if (raw.available_dtypes.len == 0) {
+        return error.InvalidMetaJson;
+    }
+    var has_i8 = false;
+    var has_f16 = false;
+    for (raw.available_dtypes) |dt_str| {
+        const dt = try parseMetaDtype(dt_str);
+        switch (dt) {
+            .i8 => has_i8 = true,
+            .f16 => has_f16 = true,
+        }
+    }
+    if ((dtype == .i8 and !has_i8) or (dtype == .f16 and !has_f16)) {
+        return error.InvalidMetaJson;
+    }
+
+    const embed_mode: PhonEmbedMode = if (std.mem.eql(u8, raw.embed_mode, "ipa"))
+        .ipa
+    else if (std.mem.eql(u8, raw.embed_mode, "slp1"))
+        .slp1
+    else
+        return error.InvalidMetaJson;
+
+    const i8_scale: f32 = if (has_i8) blk: {
+        const s = raw.i8_scale orelse return error.InvalidScale;
+        try validateI8Scale(.i8, s);
+        break :blk s;
+    } else (raw.i8_scale orelse 0.0);
+
+    return .{
+        .dims = raw.dims,
+        .dtype = dtype,
+        .has_i8 = has_i8,
+        .has_f16 = has_f16,
+        .i8_scale = i8_scale,
+        .rows = raw.rows,
+        .embed_mode = embed_mode,
+    };
+}
 
 const IdRecord = struct {
     row: usize = 0,
@@ -691,4 +981,353 @@ test "semantic_index: findRowLineBSearch resolves boundary and interior rows" {
         try std.testing.expectEqual(@as(?usize, target), parseRowPrefix(line));
     }
     try std.testing.expectEqual(@as(?[]const u8, null), findRowLineBSearch(bytes, 120));
+}
+
+fn buildTestNpy(allocator: Allocator, rows: usize, cols: usize, dtype: NpyDtype, payload: []const u8) ![]u8 {
+    const descr = switch (dtype) {
+        .f16 => "<f2",
+        .i8 => "|i1",
+    };
+    const header_dict = try std.fmt.allocPrint(
+        allocator,
+        "{{'descr': '{s}', 'fortran_order': False, 'shape': ({d}, {d}), }}",
+        .{ descr, rows, cols },
+    );
+    defer allocator.free(header_dict);
+
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    try buf.appendSlice(allocator, "\x93NUMPY\x01\x00");
+    var hlen_bytes: [2]u8 = undefined;
+    std.mem.writeInt(u16, &hlen_bytes, @intCast(header_dict.len), .little);
+    try buf.appendSlice(allocator, &hlen_bytes);
+    try buf.appendSlice(allocator, header_dict);
+    try buf.appendSlice(allocator, payload);
+    return buf.toOwnedSlice(allocator);
+}
+
+test "W17-A vector_index: 128d and 256d i8/f16 search accuracy, brute-force parity, and thread determinism" {
+    const allocator = std.testing.allocator;
+    inline for (.{ 128, 256 }) |D| {
+        const rows: usize = 8192; // >= 2 * 4096 so multi-thread chunking executes
+        var prng = std.Random.DefaultPrng.init(0x57313741 + D);
+        const rand = prng.random();
+
+        const vecs = try allocator.alloc([D]f32, rows);
+        defer allocator.free(vecs);
+
+        var max_abs_coord: f32 = 0.0;
+        for (0..rows) |r| {
+            var norm_sq: f32 = 0.0;
+            for (0..D) |c| {
+                const v: f32 = rand.floatNorm(f32);
+                vecs[r][c] = v;
+                norm_sq += v * v;
+            }
+            const inv_norm = 1.0 / @sqrt(norm_sq);
+            for (0..D) |c| {
+                vecs[r][c] *= inv_norm;
+                const a = @abs(vecs[r][c]);
+                if (a > max_abs_coord) max_abs_coord = a;
+            }
+        }
+
+        const i8_scale = std.math.clamp(max_abs_coord, 0.25, 1.0);
+        const i8_data = try allocator.alloc(u8, rows * D);
+        defer allocator.free(i8_data);
+        const f16_data = try allocator.alloc(u8, rows * D * 2);
+        defer allocator.free(f16_data);
+
+        for (0..rows) |r| {
+            for (0..D) |c| {
+                const q_f = @round(vecs[r][c] / i8_scale * 127.0);
+                const q_i8: i8 = @intFromFloat(std.math.clamp(q_f, -127.0, 127.0));
+                i8_data[r * D + c] = @bitCast(q_i8);
+
+                const h: f16 = @floatCast(vecs[r][c]);
+                const hb: [2]u8 = @bitCast(h);
+                @memcpy(f16_data[(r * D + c) * 2 .. (r * D + c) * 2 + 2], &hb);
+            }
+        }
+
+        // Test 5 queries including exact brute-force verification on f16 and thread determinism on both
+        for (0..5) |qi| {
+            const target_row = (qi * 1531 + 17) % rows;
+            const query = vecs[target_row];
+
+            const h_f16_t1 = try searchTopKSliceDim(D, allocator, f16_data, rows, .f16, i8_scale, &query, 5, 1);
+            defer allocator.free(h_f16_t1);
+            const h_f16_t4 = try searchTopKSliceDim(D, allocator, f16_data, rows, .f16, i8_scale, &query, 5, 4);
+            defer allocator.free(h_f16_t4);
+            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(h_f16_t1), std.mem.sliceAsBytes(h_f16_t4));
+            try std.testing.expectEqual(target_row, h_f16_t1[0].row);
+
+            // Exact scalar brute-force check on f16
+            var brute_best_row: usize = 0;
+            var brute_best_score: f32 = -std.math.inf(f32);
+            for (0..rows) |r| {
+                var acc: f32 = 0.0;
+                for (0..D) |c| {
+                    const h: f16 = @bitCast(f16_data[(r * D + c) * 2 ..][0..2].*);
+                    acc += query[c] * @as(f32, @floatCast(h));
+                }
+                if (acc > brute_best_score or (acc == brute_best_score and r < brute_best_row)) {
+                    brute_best_score = acc;
+                    brute_best_row = r;
+                }
+            }
+            try std.testing.expectEqual(brute_best_row, h_f16_t1[0].row);
+            try std.testing.expectApproxEqAbs(brute_best_score, h_f16_t1[0].score, 1e-4);
+
+            const h_i8_t1 = try searchTopKSliceDim(D, allocator, i8_data, rows, .i8, i8_scale, &query, 5, 1);
+            defer allocator.free(h_i8_t1);
+            const h_i8_t4 = try searchTopKSliceDim(D, allocator, i8_data, rows, .i8, i8_scale, &query, 5, 4);
+            defer allocator.free(h_i8_t4);
+            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(h_i8_t1), std.mem.sliceAsBytes(h_i8_t4));
+            try std.testing.expectEqual(target_row, h_i8_t1[0].row);
+            try std.testing.expectApproxEqAbs(@as(f32, 1.0), h_i8_t1[0].score, 0.03);
+        }
+    }
+}
+
+test "W17-A vector_index: validateI8Scale, safeThreshI32 extremes, and parseNpyHeaderAnyDim Overflow" {
+    const allocator = std.testing.allocator;
+
+    // 1. validateI8Scale fail-closed on invalid values
+    const bad_scales = [_]f32{ 0.0, -0.1, 1e-30, 16.5, std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) };
+    for (bad_scales) |s| {
+        try std.testing.expectError(error.InvalidScale, validateI8Scale(.i8, s));
+        // f16 ignores i8_scale
+        try validateI8Scale(.f16, s);
+    }
+    try validateI8Scale(.i8, 1e-6);
+    try validateI8Scale(.i8, 0.482421875);
+    try validateI8Scale(.i8, 16.0);
+
+    // 2. safeThreshI32 on extreme/non-finite/subnormal values without panic
+    try std.testing.expectEqual(std.math.minInt(i32), safeThreshI32(0.5, 0.0));
+    try std.testing.expectEqual(std.math.minInt(i32), safeThreshI32(0.5, -1.0));
+    try std.testing.expectEqual(std.math.minInt(i32), safeThreshI32(std.math.nan(f32), 0.1));
+    try std.testing.expectEqual(std.math.minInt(i32), safeThreshI32(std.math.inf(f32), 0.1));
+    try std.testing.expectEqual(std.math.minInt(i32), safeThreshI32(-std.math.inf(f32), 0.1));
+    try std.testing.expectEqual(std.math.maxInt(i32), safeThreshI32(1.0, 1e-40));
+    try std.testing.expectEqual(std.math.minInt(i32), safeThreshI32(-1.0, 1e-40));
+    try std.testing.expectEqual(std.math.maxInt(i32), safeThreshI32(2147483648.0, 1.0));
+    try std.testing.expectEqual(std.math.minInt(i32), safeThreshI32(-2147483648.0, 1.0));
+    try std.testing.expectEqual(std.math.maxInt(i32), safeThreshI32(1e30, 1.0));
+    try std.testing.expectEqual(std.math.minInt(i32), safeThreshI32(-1e30, 1.0));
+    try std.testing.expectEqual(@as(i32, 3), safeThreshI32(0.35, 0.1));
+    try std.testing.expectEqual(@as(i32, -4), safeThreshI32(-0.35, 0.1));
+
+    // 3. parseNpyHeaderAnyDim Overflow & invalid dims
+    {
+        const header_dict = "{'descr': '<f2', 'fortran_order': False, 'shape': (18446744073709551615, 128), }";
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(allocator);
+        try buf.appendSlice(allocator, "\x93NUMPY\x01\x00");
+        var hlen: [2]u8 = undefined;
+        std.mem.writeInt(u16, &hlen, @intCast(header_dict.len), .little);
+        try buf.appendSlice(allocator, &hlen);
+        try buf.appendSlice(allocator, header_dict);
+        try std.testing.expectError(error.Overflow, parseNpyHeaderAnyDim(buf.items));
+    }
+    {
+        const zeros: [128]u8 = @splat(0);
+        const bad_cols = try buildTestNpy(allocator, 2, 64, .i8, &zeros);
+        defer allocator.free(bad_cols);
+        try std.testing.expectError(error.InvalidNpyShape, parseNpyHeaderAnyDim(bad_cols));
+    }
+
+    // 4. phonIndexNpyFilename
+    var fname_buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("phonetic_128d_i8.npy", try phonIndexNpyFilename(128, .i8, &fname_buf));
+    try std.testing.expectEqualStrings("phonetic_128d_fp16.npy", try phonIndexNpyFilename(128, .f16, &fname_buf));
+    try std.testing.expectEqualStrings("phonetic_256d_i8.npy", try phonIndexNpyFilename(256, .i8, &fname_buf));
+    try std.testing.expectEqualStrings("phonetic_256d_fp16.npy", try phonIndexNpyFilename(256, .f16, &fname_buf));
+    try std.testing.expectError(error.InvalidNpyShape, phonIndexNpyFilename(64, .i8, &fname_buf));
+}
+
+fn writeFileBytes(io: std.Io, path: []const u8, content: []const u8) !void {
+    const f = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
+    defer f.close(io);
+    try f.writePositionalAll(io, content, 0);
+}
+
+test "W17-A vector_index: MappedVectorIndex + loadPhonIndexMeta fail-closed and positive cases" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const tmp_base = if (std.c.getenv("TMPDIR")) |p| std.mem.trimEnd(u8, std.mem.span(p), "/") else "/tmp";
+    const tmp_root = try std.fmt.allocPrint(allocator, "{s}/z_infer_target/w17-a_vector_index_test", .{tmp_base});
+    defer allocator.free(tmp_root);
+    std.Io.Dir.cwd().deleteTree(io, tmp_root) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, tmp_root) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, tmp_root);
+
+    const expected_sha = "454fa4cb1fb5b3c767628ef435efc792c522d5b5a03ea0575898eb4d39fe5676";
+    const meta_path = try std.fmt.allocPrint(allocator, "{s}/meta.json", .{tmp_root});
+    defer allocator.free(meta_path);
+
+    // Positive: exact real meta.json format
+    const valid_meta =
+        \\{
+        \\  "schema_version": "panini-phon-index/v1",
+        \\  "dims": 128,
+        \\  "dtype": "i8",
+        \\  "available_dtypes": ["i8"],
+        \\  "i8_scale": 0.482421875,
+        \\  "rows": 432071,
+        \\  "model_schema_sha256": "454fa4cb1fb5b3c767628ef435efc792c522d5b5a03ea0575898eb4d39fe5676",
+        \\  "embed_mode": "ipa"
+        \\}
+    ;
+    try writeFileBytes(io, meta_path, valid_meta);
+    const meta = try loadPhonIndexMeta(allocator, io, tmp_root, expected_sha);
+    try std.testing.expectEqual(@as(usize, 128), meta.dims);
+    try std.testing.expectEqual(NpyDtype.i8, meta.dtype);
+    try std.testing.expect(meta.has_i8);
+    try std.testing.expect(!meta.has_f16);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.482421875), meta.i8_scale, 1e-7);
+    try std.testing.expectEqual(@as(usize, 432071), meta.rows);
+    try std.testing.expectEqual(PhonEmbedMode.ipa, meta.embed_mode);
+
+    // Positive: dual dtype with fp16 and slp1 mode
+    const dual_meta =
+        \\{
+        \\  "schema_version": "panini-phon-index/v1",
+        \\  "dims": 256,
+        \\  "dtype": "fp16",
+        \\  "available_dtypes": ["i8", "fp16"],
+        \\  "i8_scale": 0.25,
+        \\  "rows": 100,
+        \\  "model_schema_sha256": "454fa4cb1fb5b3c767628ef435efc792c522d5b5a03ea0575898eb4d39fe5676",
+        \\  "embed_mode": "slp1"
+        \\}
+    ;
+    try writeFileBytes(io, meta_path, dual_meta);
+    const meta2 = try loadPhonIndexMeta(allocator, io, tmp_root, expected_sha);
+    try std.testing.expectEqual(@as(usize, 256), meta2.dims);
+    try std.testing.expectEqual(NpyDtype.f16, meta2.dtype);
+    try std.testing.expect(meta2.has_i8);
+    try std.testing.expect(meta2.has_f16);
+    try std.testing.expectEqual(PhonEmbedMode.slp1, meta2.embed_mode);
+
+    // Fail-closed: wrong schema_sha256
+    try std.testing.expectError(error.SchemaMismatch, loadPhonIndexMeta(allocator, io, tmp_root, "deadbeef"));
+
+    // Fail-closed: wrong schema_version
+    try writeFileBytes(io, meta_path,
+        \\{"schema_version":"panini-phon-index/v99","dims":128,"dtype":"i8","available_dtypes":["i8"],"i8_scale":0.35,"rows":10,"model_schema_sha256":"454fa4cb1fb5b3c767628ef435efc792c522d5b5a03ea0575898eb4d39fe5676","embed_mode":"ipa"}
+    );
+    try std.testing.expectError(error.SchemaMismatch, loadPhonIndexMeta(allocator, io, tmp_root, expected_sha));
+
+    // Fail-closed: invalid embed_mode
+    try writeFileBytes(io, meta_path,
+        \\{"schema_version":"panini-phon-index/v1","dims":128,"dtype":"i8","available_dtypes":["i8"],"i8_scale":0.35,"rows":10,"model_schema_sha256":"454fa4cb1fb5b3c767628ef435efc792c522d5b5a03ea0575898eb4d39fe5676","embed_mode":"devanagari"}
+    );
+    try std.testing.expectError(error.InvalidMetaJson, loadPhonIndexMeta(allocator, io, tmp_root, expected_sha));
+
+    // Fail-closed: empty available_dtypes
+    try writeFileBytes(io, meta_path,
+        \\{"schema_version":"panini-phon-index/v1","dims":128,"dtype":"i8","available_dtypes":[],"i8_scale":0.35,"rows":10,"model_schema_sha256":"454fa4cb1fb5b3c767628ef435efc792c522d5b5a03ea0575898eb4d39fe5676","embed_mode":"ipa"}
+    );
+    try std.testing.expectError(error.InvalidMetaJson, loadPhonIndexMeta(allocator, io, tmp_root, expected_sha));
+
+    // Fail-closed: unsupported dtype in available_dtypes
+    try writeFileBytes(io, meta_path,
+        \\{"schema_version":"panini-phon-index/v1","dims":128,"dtype":"i8","available_dtypes":["i8","bf16"],"i8_scale":0.35,"rows":10,"model_schema_sha256":"454fa4cb1fb5b3c767628ef435efc792c522d5b5a03ea0575898eb4d39fe5676","embed_mode":"ipa"}
+    );
+    try std.testing.expectError(error.UnsupportedIndexDtype, loadPhonIndexMeta(allocator, io, tmp_root, expected_sha));
+
+    // Fail-closed: invalid i8_scale
+    try writeFileBytes(io, meta_path,
+        \\{"schema_version":"panini-phon-index/v1","dims":128,"dtype":"i8","available_dtypes":["i8"],"i8_scale":0.0,"rows":10,"model_schema_sha256":"454fa4cb1fb5b3c767628ef435efc792c522d5b5a03ea0575898eb4d39fe5676","embed_mode":"ipa"}
+    );
+    try std.testing.expectError(error.InvalidScale, loadPhonIndexMeta(allocator, io, tmp_root, expected_sha));
+
+    // MappedVectorIndex: 128d i8 round-trip + wrong-dim guard + ids.jsonl with "kind" field
+    {
+        var payload: [3 * 128]u8 = @splat(0);
+        payload[0 * 128 + 0] = @bitCast(@as(i8, 40));
+        payload[1 * 128 + 0] = @bitCast(@as(i8, 127));
+        payload[2 * 128 + 0] = @bitCast(@as(i8, 80));
+        const npy_bytes = try buildTestNpy(allocator, 3, 128, .i8, &payload);
+        defer allocator.free(npy_bytes);
+
+        const npy_path = try std.fmt.allocPrint(allocator, "{s}/phonetic_128d_i8.npy", .{tmp_root});
+        defer allocator.free(npy_path);
+        try writeFileBytes(io, npy_path, npy_bytes);
+
+        // Invalid scale fails closed at open()
+        try std.testing.expectError(error.InvalidScale, MappedVectorIndex.open(io, npy_path, 0.0));
+
+        const idx = try MappedVectorIndex.open(io, npy_path, kDefaultI8Scale128);
+        defer idx.deinit(io);
+        try std.testing.expectEqual(@as(usize, 128), idx.dims);
+        try std.testing.expectEqual(@as(usize, 3), idx.rows);
+        try std.testing.expectEqual(NpyDtype.i8, idx.dtype);
+
+        var q128: [128]f32 = @splat(0.0);
+        q128[0] = 1.0;
+        const hits = try idx.searchTopK128(allocator, &q128, 2, 1);
+        defer allocator.free(hits);
+        try std.testing.expectEqual(@as(usize, 2), hits.len);
+        try std.testing.expectEqual(@as(usize, 1), hits[0].row);
+        try std.testing.expectEqual(@as(usize, 2), hits[1].row);
+
+        // Calling searchTopK256 on 128d index fails closed
+        var q256: [256]f32 = @splat(0.0);
+        q256[0] = 1.0;
+        try std.testing.expectError(error.InvalidNpyShape, idx.searchTopK256(allocator, &q256, 2, 1));
+
+        // resolveHitsFromIdsJsonl ignores extra "kind" field cleanly
+        const ids_path = try std.fmt.allocPrint(allocator, "{s}/ids.jsonl", .{tmp_root});
+        defer allocator.free(ids_path);
+        try writeFileBytes(
+            io,
+            ids_path,
+            "{\"row\":0,\"entry_id\":10,\"key_slp1\":\"a\",\"key_iast\":\"a\",\"kind\":\"stem\"}\n" ++
+                "{\"row\":1,\"entry_id\":20,\"key_slp1\":\"rAma\",\"key_iast\":\"rāma\",\"kind\":\"lemma\"}\n" ++
+                "{\"row\":2,\"entry_id\":30,\"key_slp1\":\"rAmaH\",\"key_iast\":\"rāmaḥ\",\"kind\":\"form\"}\n",
+        );
+        const resolved = try resolveHitsFromIdsJsonl(io, allocator, ids_path, hits);
+        defer {
+            for (resolved) |*r| r.deinit(allocator);
+            allocator.free(resolved);
+        }
+        try std.testing.expectEqual(@as(u64, 20), resolved[0].entry_id);
+        try std.testing.expectEqualStrings("rAma", resolved[0].key_slp1);
+        try std.testing.expectEqual(@as(u64, 30), resolved[1].entry_id);
+        try std.testing.expectEqualStrings("rAmaH", resolved[1].key_slp1);
+    }
+
+    // MappedVectorIndex: 256d f16 round-trip + wrong-dim guard
+    {
+        var payload: [2 * 256 * 2]u8 = @splat(0);
+        const h0: [2]u8 = @bitCast(@as(f16, 0.25));
+        const h1: [2]u8 = @bitCast(@as(f16, 0.90));
+        @memcpy(payload[0..2], &h0);
+        @memcpy(payload[256 * 2 .. 256 * 2 + 2], &h1);
+        const npy_bytes = try buildTestNpy(allocator, 2, 256, .f16, &payload);
+        defer allocator.free(npy_bytes);
+
+        const npy_path = try std.fmt.allocPrint(allocator, "{s}/phonetic_256d_fp16.npy", .{tmp_root});
+        defer allocator.free(npy_path);
+        try writeFileBytes(io, npy_path, npy_bytes);
+
+        const idx = try MappedVectorIndex.open(io, npy_path, 0.0);
+        defer idx.deinit(io);
+        try std.testing.expectEqual(@as(usize, 256), idx.dims);
+        try std.testing.expectEqual(NpyDtype.f16, idx.dtype);
+
+        var q256: [256]f32 = @splat(0.0);
+        q256[0] = 1.0;
+        const hits = try idx.searchTopK256(allocator, &q256, 2, 1);
+        defer allocator.free(hits);
+        try std.testing.expectEqual(@as(usize, 1), hits[0].row);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.90), hits[0].score, 1e-3);
+
+        var q128: [128]f32 = @splat(0.0);
+        try std.testing.expectError(error.InvalidNpyShape, idx.searchTopK128(allocator, &q128, 1, 1));
+    }
 }

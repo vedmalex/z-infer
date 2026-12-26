@@ -20,6 +20,9 @@ const usage =
     \\                            [--master [--master-hp-hz <f>] [--master-denoise <f>] [--master-lufs <f>] [--master-peak-db <f>] [--master-sr <n>]]
     \\                            [--pause-ms <n>] [--single-danda-pause-ms <n>] [--target-duration <f>])
     \\  z-infer quantize --src <model_dir> --dst <out_dir> [--bits 2|3]
+    \\  z-infer panini  morph --model <gguf> (--slp1 <word> [--aligned-ipa-json <path>] | --ipa-ids <csv>) [--beam-size <1..8>] [--max-len <1..63>] [--gpu] [--ref-f32]
+    \\  z-infer panini  phon  --model <gguf> (--slp1 <word> [--aligned-ipa-json <path>] | --ipa-ids <csv>) [--index-dir <dir>] [--dtype i8|f16] [--allow-cross-modal] [--top-k <n>] [--threads <n>] [--gpu] [--ref-f32]
+    \\  z-infer panini  ctx   --model <gguf> --candidates-json <path> [--mask-pos <n>] [--gpu] [--ref-f32]
     \\  z-infer serve   [--host 127.0.0.1] [--port 8093] [--models-dir <dir>] [--model <id>] [--language ru] [--jobs-dir <dir>] [--api-key <key>] [--cors-origin <origins>] [--allow-audio-root <dir>] [--tts-model <dir>] [--voice-cache <vcache>] [--no-gpu] [--threads <n>]
     \\  z-infer --help
     \\
@@ -63,6 +66,8 @@ pub fn main(init: std.process.Init) !void {
         try cmdTts(gpa, io, args[2..], stdout, stderr);
     } else if (std.mem.eql(u8, cmd, "quantize")) {
         try cmdQuantize(gpa, io, args[2..], stdout, stderr);
+    } else if (std.mem.eql(u8, cmd, "panini")) {
+        try cmdPanini(gpa, io, args[2..], stdout, stderr);
     } else if (std.mem.eql(u8, cmd, "serve")) {
         try cmdServe(gpa, io, args[2..], stdout, stderr);
     } else {
@@ -1541,4 +1546,1254 @@ fn cmdServe(
     try stdout.flush();
 
     try srv.serve();
+}
+
+// ============================================================================
+// Panini Sanskrit ML Suite CLI (`z-infer panini morph|phon|ctx`) — Wave 17 W17-E
+// ============================================================================
+
+const panini_usage =
+    \\Usage:
+    \\  z-infer panini morph --model <gguf> (--slp1 <word> [--aligned-ipa-json <path>] | --ipa-ids <csv>) [--beam-size <1..8>] [--max-len <1..63>] [--gpu] [--ref-f32]
+    \\  z-infer panini phon  --model <gguf> (--slp1 <word> [--aligned-ipa-json <path>] | --ipa-ids <csv>) [--index-dir <dir>] [--dtype i8|f16] [--allow-cross-modal] [--top-k <n>] [--threads <n>] [--gpu] [--ref-f32]
+    \\  z-infer panini ctx   --model <gguf> --candidates-json <path> [--mask-pos <n>] [--gpu] [--ref-f32]
+    \\
+;
+
+const kSchemaMorphInfer = "panini-morph-infer/v1";
+const kSchemaPhonEmbed = "panini-phon-embed/v1";
+const kSchemaPhonSearch = "panini-phon-search/v1";
+const kSchemaCtxRank = "panini-ctx-rank/v1";
+
+const PaniniErrorEnvelope = struct {
+    schema_version: []const u8,
+    status: []const u8 = "error",
+    @"error": []const u8,
+    detail: []const u8,
+};
+
+fn writePaniniErrorEnvelope(
+    writer: *std.Io.Writer,
+    schema_version: []const u8,
+    err_code: []const u8,
+    detail: []const u8,
+) !void {
+    const env = PaniniErrorEnvelope{
+        .schema_version = schema_version,
+        .@"error" = err_code,
+        .detail = detail,
+    };
+    try writer.print("{f}\n", .{std.json.fmt(env, .{})});
+}
+
+fn parseCliFlagValue(args: []const []const u8, index: *usize, name: []const u8) error{MissingCliValue}!?[]const u8 {
+    const arg = args[index.*];
+    if (std.mem.eql(u8, arg, name)) {
+        if (index.* + 1 >= args.len) return error.MissingCliValue;
+        index.* += 1;
+        return args[index.*];
+    }
+    if (arg.len > name.len and std.mem.startsWith(u8, arg, name) and arg[name.len] == '=') {
+        return arg[name.len + 1 ..];
+    }
+    return null;
+}
+
+pub const PaniniCliParseError = error{
+    DisplayHelp,
+    MissingCliValue,
+    InvalidCliValue,
+    ConflictingCliArguments,
+    UnknownCliArgument,
+};
+
+/// Parse comma-separated IPA phoneme IDs (`0..61`). Fails closed on empty string,
+/// empty parts, negative/non-digit tokens, or IDs `>= 62`.
+pub fn parseIpaIdsCsv(allocator: std.mem.Allocator, csv: []const u8) (std.mem.Allocator.Error || error{InvalidCliValue})![]u8 {
+    if (csv.len == 0) return error.InvalidCliValue;
+    var list: std.ArrayList(u8) = .empty;
+    errdefer list.deinit(allocator);
+
+    var it = std.mem.splitScalar(u8, csv, ',');
+    while (it.next()) |raw_part| {
+        const part = std.mem.trim(u8, raw_part, " \t");
+        if (part.len == 0) return error.InvalidCliValue;
+        for (part) |ch| {
+            if (ch < '0' or ch > '9') return error.InvalidCliValue;
+        }
+        const val = std.fmt.parseInt(u8, part, 10) catch return error.InvalidCliValue;
+        if (val >= z_infer.panini_common.IPA_COUNT) return error.InvalidCliValue;
+        try list.append(allocator, val);
+    }
+    if (list.items.len == 0) return error.InvalidCliValue;
+    return list.toOwnedSlice(allocator);
+}
+
+/// Strictly parse `--aligned-ipa-json` payload:
+/// Outer JSON array length must equal `expected_len` (`slp1_word.len`).
+/// Each position must be an array of `0..2` pairs `[phoneme_id, coarse_id]` where both
+/// elements are strict JSON integers (`0 <= phoneme_id < 62`, `0 <= coarse_id < 14`).
+pub fn parseAlignedIpaJson(
+    allocator: std.mem.Allocator,
+    raw: []const u8,
+    expected_len: usize,
+) (std.mem.Allocator.Error || error{InvalidAlignedIpaJson})![][z_infer.panini_common.MAX_ALIGNED_PHONEMES]?z_infer.panini_common.AlignedIpa {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidAlignedIpaJson,
+    };
+    defer parsed.deinit();
+
+    if (parsed.value != .array) return error.InvalidAlignedIpaJson;
+    const outer = parsed.value.array.items;
+    if (outer.len != expected_len) return error.InvalidAlignedIpaJson;
+
+    const out = try allocator.alloc([z_infer.panini_common.MAX_ALIGNED_PHONEMES]?z_infer.panini_common.AlignedIpa, expected_len);
+    errdefer allocator.free(out);
+
+    for (outer, 0..) |pos_val, i| {
+        if (pos_val != .array) return error.InvalidAlignedIpaJson;
+        const pairs = pos_val.array.items;
+        if (pairs.len > z_infer.panini_common.MAX_ALIGNED_PHONEMES) return error.InvalidAlignedIpaJson;
+
+        var slot: [z_infer.panini_common.MAX_ALIGNED_PHONEMES]?z_infer.panini_common.AlignedIpa = .{ null, null };
+        for (pairs, 0..) |pair_val, j| {
+            if (pair_val != .array) return error.InvalidAlignedIpaJson;
+            const elems = pair_val.array.items;
+            if (elems.len != 2) return error.InvalidAlignedIpaJson;
+
+            if (elems[0] != .integer or elems[1] != .integer) return error.InvalidAlignedIpaJson;
+            const ph = elems[0].integer;
+            const co = elems[1].integer;
+            if (ph < 0 or ph >= z_infer.panini_common.IPA_COUNT) return error.InvalidAlignedIpaJson;
+            if (co < 0 or co >= z_infer.panini_common.COARSE_COUNT) return error.InvalidAlignedIpaJson;
+
+            slot[j] = .{
+                .phoneme_id = @intCast(ph),
+                .coarse_id = @intCast(co),
+            };
+        }
+        out[i] = slot;
+    }
+
+    return out;
+}
+
+pub const PaniniMorphCliArgs = struct {
+    model_path: []const u8,
+    slp1_word: ?[]const u8 = null,
+    aligned_ipa_json: ?[]const u8 = null,
+    ipa_ids_csv: ?[]const u8 = null,
+    beam_size: usize = 4,
+    max_len: usize = 48,
+    use_gpu: bool = false,
+    ref_f32: bool = false,
+};
+
+pub fn parsePaniniMorphArgs(args: []const []const u8) PaniniCliParseError!PaniniMorphCliArgs {
+    var model_path: ?[]const u8 = null;
+    var slp1_word: ?[]const u8 = null;
+    var aligned_ipa_json: ?[]const u8 = null;
+    var ipa_ids_csv: ?[]const u8 = null;
+    var beam_size: usize = 4;
+    var max_len: usize = 48;
+    var use_gpu = false;
+    var ref_f32 = false;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            return error.DisplayHelp;
+        } else if (std.mem.eql(u8, arg, "--gpu")) {
+            use_gpu = true;
+        } else if (std.mem.eql(u8, arg, "--ref-f32")) {
+            ref_f32 = true;
+        } else if (try parseCliFlagValue(args, &i, "--model")) |val| {
+            if (val.len == 0) return error.MissingCliValue;
+            model_path = val;
+        } else if (try parseCliFlagValue(args, &i, "--slp1")) |val| {
+            slp1_word = val;
+        } else if (try parseCliFlagValue(args, &i, "--aligned-ipa-json")) |val| {
+            if (val.len == 0) return error.MissingCliValue;
+            aligned_ipa_json = val;
+        } else if (try parseCliFlagValue(args, &i, "--ipa-ids")) |val| {
+            if (val.len == 0) return error.InvalidCliValue;
+            ipa_ids_csv = val;
+        } else if (try parseCliFlagValue(args, &i, "--beam-size")) |val| {
+            const parsed = std.fmt.parseInt(usize, val, 10) catch return error.InvalidCliValue;
+            if (parsed < 1 or parsed > z_infer.panini_morph.MAX_BEAM_SIZE) return error.InvalidCliValue;
+            beam_size = parsed;
+        } else if (try parseCliFlagValue(args, &i, "--max-len")) |val| {
+            const parsed = std.fmt.parseInt(usize, val, 10) catch return error.InvalidCliValue;
+            if (parsed < 1 or parsed > 63) return error.InvalidCliValue;
+            max_len = parsed;
+        } else {
+            return error.UnknownCliArgument;
+        }
+    }
+
+    const mp = model_path orelse return error.MissingCliValue;
+    const has_slp1 = slp1_word != null;
+    const has_ipa = ipa_ids_csv != null;
+    if (has_slp1 == has_ipa) return error.ConflictingCliArguments;
+    if (aligned_ipa_json != null and !has_slp1) return error.ConflictingCliArguments;
+
+    return .{
+        .model_path = mp,
+        .slp1_word = slp1_word,
+        .aligned_ipa_json = aligned_ipa_json,
+        .ipa_ids_csv = ipa_ids_csv,
+        .beam_size = beam_size,
+        .max_len = max_len,
+        .use_gpu = use_gpu,
+        .ref_f32 = ref_f32,
+    };
+}
+
+pub const PaniniPhonCliArgs = struct {
+    model_path: []const u8,
+    slp1_word: ?[]const u8 = null,
+    aligned_ipa_json: ?[]const u8 = null,
+    ipa_ids_csv: ?[]const u8 = null,
+    index_dir: ?[]const u8 = null,
+    dtype: z_infer.vector_index.NpyDtype = .i8,
+    allow_cross_modal: bool = false,
+    top_k: usize = 10,
+    threads: usize = 4,
+    use_gpu: bool = false,
+    ref_f32: bool = false,
+};
+
+pub fn parsePaniniPhonArgs(args: []const []const u8) PaniniCliParseError!PaniniPhonCliArgs {
+    var model_path: ?[]const u8 = null;
+    var slp1_word: ?[]const u8 = null;
+    var aligned_ipa_json: ?[]const u8 = null;
+    var ipa_ids_csv: ?[]const u8 = null;
+    var index_dir: ?[]const u8 = null;
+    var dtype: z_infer.vector_index.NpyDtype = .i8;
+    var allow_cross_modal = false;
+    var top_k: usize = 10;
+    var threads: usize = 4;
+    var use_gpu = false;
+    var ref_f32 = false;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            return error.DisplayHelp;
+        } else if (std.mem.eql(u8, arg, "--allow-cross-modal")) {
+            allow_cross_modal = true;
+        } else if (std.mem.eql(u8, arg, "--gpu")) {
+            use_gpu = true;
+        } else if (std.mem.eql(u8, arg, "--ref-f32")) {
+            ref_f32 = true;
+        } else if (try parseCliFlagValue(args, &i, "--model")) |val| {
+            if (val.len == 0) return error.MissingCliValue;
+            model_path = val;
+        } else if (try parseCliFlagValue(args, &i, "--slp1")) |val| {
+            slp1_word = val;
+        } else if (try parseCliFlagValue(args, &i, "--aligned-ipa-json")) |val| {
+            if (val.len == 0) return error.MissingCliValue;
+            aligned_ipa_json = val;
+        } else if (try parseCliFlagValue(args, &i, "--ipa-ids")) |val| {
+            if (val.len == 0) return error.InvalidCliValue;
+            ipa_ids_csv = val;
+        } else if (try parseCliFlagValue(args, &i, "--index-dir")) |val| {
+            if (val.len == 0) return error.MissingCliValue;
+            index_dir = val;
+        } else if (try parseCliFlagValue(args, &i, "--dtype")) |val| {
+            if (std.mem.eql(u8, val, "i8")) {
+                dtype = .i8;
+            } else if (std.mem.eql(u8, val, "f16")) {
+                dtype = .f16;
+            } else {
+                return error.InvalidCliValue;
+            }
+        } else if (try parseCliFlagValue(args, &i, "--top-k")) |val| {
+            const parsed = std.fmt.parseInt(usize, val, 10) catch return error.InvalidCliValue;
+            if (parsed == 0) return error.InvalidCliValue;
+            top_k = parsed;
+        } else if (try parseCliFlagValue(args, &i, "--threads")) |val| {
+            const parsed = std.fmt.parseInt(usize, val, 10) catch return error.InvalidCliValue;
+            if (parsed == 0) return error.InvalidCliValue;
+            threads = parsed;
+        } else {
+            return error.UnknownCliArgument;
+        }
+    }
+
+    const mp = model_path orelse return error.MissingCliValue;
+    const has_slp1 = slp1_word != null;
+    const has_ipa = ipa_ids_csv != null;
+    if (has_slp1 == has_ipa) return error.ConflictingCliArguments;
+    if (aligned_ipa_json != null and !has_slp1) return error.ConflictingCliArguments;
+
+    return .{
+        .model_path = mp,
+        .slp1_word = slp1_word,
+        .aligned_ipa_json = aligned_ipa_json,
+        .ipa_ids_csv = ipa_ids_csv,
+        .index_dir = index_dir,
+        .dtype = dtype,
+        .allow_cross_modal = allow_cross_modal,
+        .top_k = top_k,
+        .threads = threads,
+        .use_gpu = use_gpu,
+        .ref_f32 = ref_f32,
+    };
+}
+
+pub const PaniniCtxCliArgs = struct {
+    model_path: []const u8,
+    candidates_json: []const u8,
+    mask_pos: ?usize = null,
+    use_gpu: bool = false,
+    ref_f32: bool = false,
+};
+
+pub fn parsePaniniCtxArgs(args: []const []const u8) PaniniCliParseError!PaniniCtxCliArgs {
+    var model_path: ?[]const u8 = null;
+    var candidates_json: ?[]const u8 = null;
+    var mask_pos: ?usize = null;
+    var use_gpu = false;
+    var ref_f32 = false;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            return error.DisplayHelp;
+        } else if (std.mem.eql(u8, arg, "--gpu")) {
+            use_gpu = true;
+        } else if (std.mem.eql(u8, arg, "--ref-f32")) {
+            ref_f32 = true;
+        } else if (try parseCliFlagValue(args, &i, "--model")) |val| {
+            if (val.len == 0) return error.MissingCliValue;
+            model_path = val;
+        } else if (try parseCliFlagValue(args, &i, "--candidates-json")) |val| {
+            if (val.len == 0) return error.MissingCliValue;
+            candidates_json = val;
+        } else if (try parseCliFlagValue(args, &i, "--mask-pos")) |val| {
+            mask_pos = std.fmt.parseInt(usize, val, 10) catch return error.InvalidCliValue;
+        } else {
+            return error.UnknownCliArgument;
+        }
+    }
+
+    const mp = model_path orelse return error.MissingCliValue;
+    const cj = candidates_json orelse return error.MissingCliValue;
+
+    return .{
+        .model_path = mp,
+        .candidates_json = cj,
+        .mask_pos = mask_pos,
+        .use_gpu = use_gpu,
+        .ref_f32 = ref_f32,
+    };
+}
+
+fn runPaniniMorph(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    args: []const []const u8,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+) !u8 {
+    const opts = parsePaniniMorphArgs(args) catch |err| switch (err) {
+        error.DisplayHelp => {
+            try stdout.writeAll(panini_usage);
+            return 0;
+        },
+        else => {
+            try stderr.print("Invalid arguments for panini morph: {s}\n{s}", .{ @errorName(err), panini_usage });
+            return 2;
+        },
+    };
+
+    var ipa_ids_owned: ?[]u8 = null;
+    defer if (ipa_ids_owned) |ids| allocator.free(ids);
+
+    var aligned_owned: ?[][z_infer.panini_common.MAX_ALIGNED_PHONEMES]?z_infer.panini_common.AlignedIpa = null;
+    defer if (aligned_owned) |al| allocator.free(al);
+
+    if (opts.ipa_ids_csv) |csv| {
+        ipa_ids_owned = parseIpaIdsCsv(allocator, csv) catch |err| {
+            try stderr.print("Invalid --ipa-ids value: {s}\n", .{@errorName(err)});
+            return 2;
+        };
+    } else if (opts.aligned_ipa_json) |json_path| {
+        const raw = std.Io.Dir.cwd().readFileAlloc(io, json_path, allocator, .limited(1024 * 1024)) catch |err| {
+            try stderr.print("Failed to read --aligned-ipa-json ({s}): {s}\n", .{ json_path, @errorName(err) });
+            return 2;
+        };
+        defer allocator.free(raw);
+        aligned_owned = parseAlignedIpaJson(allocator, raw, opts.slp1_word.?.len) catch |err| {
+            try stderr.print("Invalid --aligned-ipa-json ({s}): {s}\n", .{ json_path, @errorName(err) });
+            return 2;
+        };
+    }
+
+    var model = z_infer.panini_morph.PaniniMorphModel.init(allocator, io, opts.model_path) catch |err| {
+        const err_code: []const u8 = switch (err) {
+            error.SchemaHashMismatch => "schema_hash_mismatch",
+            error.SchemaVersionMismatch => "schema_version_mismatch",
+            error.UnsupportedArchitecture => "unsupported_architecture",
+            else => "model_load_failed",
+        };
+        try writePaniniErrorEnvelope(stdout, kSchemaMorphInfer, err_code, @errorName(err));
+        return 1;
+    };
+    defer model.deinit();
+
+    const infer_opts = z_infer.panini_morph.InferOptions{
+        .beam_size = opts.beam_size,
+        .max_len = opts.max_len,
+        .ref_f32 = opts.ref_f32,
+        .use_gpu = opts.use_gpu,
+    };
+
+    var res = if (opts.slp1_word) |word|
+        model.inferSlp1(allocator, word, aligned_owned, infer_opts) catch |err| {
+            try writePaniniErrorEnvelope(stdout, kSchemaMorphInfer, "infer_error", @errorName(err));
+            return 1;
+        }
+    else
+        model.inferIpa(allocator, ipa_ids_owned.?, infer_opts) catch |err| {
+            try writePaniniErrorEnvelope(stdout, kSchemaMorphInfer, "infer_error", @errorName(err));
+            return 1;
+        };
+    defer res.deinit(allocator);
+
+    const LemmaOut = struct {
+        lemma: []const u8,
+        log_prob: f32,
+    };
+    const lemmas = try allocator.alloc(LemmaOut, res.beams.len);
+    defer allocator.free(lemmas);
+    for (res.beams, 0..) |b, idx| {
+        lemmas[idx] = .{ .lemma = b.lemma, .log_prob = b.log_prob };
+    }
+
+    var op_argmax_u16: [z_infer.panini_common.NUM_SLOTS]u16 = undefined;
+    var op_logits_const: [z_infer.panini_common.NUM_SLOTS][]const f32 = undefined;
+    for (0..z_infer.panini_common.NUM_SLOTS) |s| {
+        op_argmax_u16[s] = res.op_argmax[s];
+        op_logits_const[s] = res.op_logits[s];
+    }
+
+    const op_tag = if (res.op_argmax[0] < z_infer.panini_common.OP_TAG_NAMES.len)
+        z_infer.panini_common.OP_TAG_NAMES[res.op_argmax[0]]
+    else
+        "unknown";
+
+    const MorphPayload = struct {
+        schema_version: []const u8 = kSchemaMorphInfer,
+        status: []const u8 = "ok",
+        mode: []const u8,
+        input: []const u8,
+        file_type: u32,
+        ref_f32: bool,
+        use_gpu: bool,
+        beam_size: usize,
+        elapsed_ms: f64,
+        lemmas: []const LemmaOut,
+        op_argmax: [z_infer.panini_common.NUM_SLOTS]u16,
+        op_tag: []const u8,
+        op_logits: [z_infer.panini_common.NUM_SLOTS][]const f32,
+    };
+
+    const payload = MorphPayload{
+        .mode = if (opts.slp1_word != null) "slp1" else "ipa",
+        .input = opts.slp1_word orelse opts.ipa_ids_csv.?,
+        .file_type = model.fileType(),
+        .ref_f32 = opts.ref_f32,
+        .use_gpu = opts.use_gpu,
+        .beam_size = opts.beam_size,
+        .elapsed_ms = @as(f64, @floatFromInt(res.elapsed_ns)) / 1_000_000.0,
+        .lemmas = lemmas,
+        .op_argmax = op_argmax_u16,
+        .op_tag = op_tag,
+        .op_logits = op_logits_const,
+    };
+    try stdout.print("{f}\n", .{std.json.fmt(payload, .{})});
+    return 0;
+}
+
+fn runPaniniPhon(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    args: []const []const u8,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+) !u8 {
+    const opts = parsePaniniPhonArgs(args) catch |err| switch (err) {
+        error.DisplayHelp => {
+            try stdout.writeAll(panini_usage);
+            return 0;
+        },
+        else => {
+            try stderr.print("Invalid arguments for panini phon: {s}\n{s}", .{ @errorName(err), panini_usage });
+            return 2;
+        },
+    };
+
+    var ipa_ids_owned: ?[]u8 = null;
+    defer if (ipa_ids_owned) |ids| allocator.free(ids);
+
+    var aligned_owned: ?[][z_infer.panini_common.MAX_ALIGNED_PHONEMES]?z_infer.panini_common.AlignedIpa = null;
+    defer if (aligned_owned) |al| allocator.free(al);
+
+    if (opts.ipa_ids_csv) |csv| {
+        ipa_ids_owned = parseIpaIdsCsv(allocator, csv) catch |err| {
+            try stderr.print("Invalid --ipa-ids value: {s}\n", .{@errorName(err)});
+            return 2;
+        };
+    } else if (opts.aligned_ipa_json) |json_path| {
+        const raw = std.Io.Dir.cwd().readFileAlloc(io, json_path, allocator, .limited(1024 * 1024)) catch |err| {
+            try stderr.print("Failed to read --aligned-ipa-json ({s}): {s}\n", .{ json_path, @errorName(err) });
+            return 2;
+        };
+        defer allocator.free(raw);
+        aligned_owned = parseAlignedIpaJson(allocator, raw, opts.slp1_word.?.len) catch |err| {
+            try stderr.print("Invalid --aligned-ipa-json ({s}): {s}\n", .{ json_path, @errorName(err) });
+            return 2;
+        };
+    }
+
+    const query_mode: z_infer.vector_index.PhonEmbedMode = if (opts.ipa_ids_csv != null) .ipa else .slp1;
+    const mode_label: []const u8 = if (query_mode == .ipa) "ipa" else "slp1";
+    const err_schema: []const u8 = if (opts.index_dir != null) kSchemaPhonSearch else kSchemaPhonEmbed;
+
+    // Validate index meta.json and cross-modal policy BEFORE loading model/index
+    var index_meta: ?z_infer.vector_index.PhonIndexMeta = null;
+    if (opts.index_dir) |dir_path| {
+        const meta = z_infer.vector_index.loadPhonIndexMeta(
+            allocator,
+            io,
+            dir_path,
+            z_infer.panini_common.EXPECTED_SCHEMA_SHA256,
+        ) catch |err| {
+            const err_code: []const u8 = switch (err) {
+                error.SchemaMismatch => "schema_mismatch",
+                error.InvalidMetaJson => "invalid_meta_json",
+                error.InvalidScale => "invalid_scale",
+                error.UnsupportedIndexDtype => "unsupported_index_dtype",
+                else => "meta_load_failed",
+            };
+            try writePaniniErrorEnvelope(stdout, kSchemaPhonSearch, err_code, @errorName(err));
+            return 1;
+        };
+
+        const dtype_available = switch (opts.dtype) {
+            .i8 => meta.has_i8,
+            .f16 => meta.has_f16,
+        };
+        if (!dtype_available) {
+            try writePaniniErrorEnvelope(
+                stdout,
+                kSchemaPhonSearch,
+                "unsupported_index_dtype",
+                "requested --dtype is not listed in meta.json available_dtypes",
+            );
+            return 1;
+        }
+
+        if (query_mode != meta.embed_mode and !opts.allow_cross_modal) {
+            try stderr.print(
+                "Cross-modal search rejected: query mode '{s}' does not match index embed_mode '{s}' (pass --allow-cross-modal to override)\n",
+                .{ mode_label, @tagName(meta.embed_mode) },
+            );
+            return 2;
+        }
+
+        index_meta = meta;
+    }
+
+    var model = z_infer.panini_phon.PaniniPhonModel.init(allocator, io, opts.model_path) catch |err| {
+        const err_code: []const u8 = switch (err) {
+            error.SchemaHashMismatch => "schema_hash_mismatch",
+            error.SchemaVersionMismatch => "schema_version_mismatch",
+            error.UnsupportedArchitecture => "unsupported_architecture",
+            error.UnsupportedEmbedDim => "unsupported_embed_dim",
+            else => "model_load_failed",
+        };
+        try writePaniniErrorEnvelope(stdout, err_schema, err_code, @errorName(err));
+        return 1;
+    };
+    defer model.deinit();
+
+    const embed_opts = z_infer.panini_phon.EmbedOptions{
+        .ref_f32 = opts.ref_f32,
+        .use_gpu = opts.use_gpu,
+    };
+
+    if (opts.index_dir == null) {
+        var embed_res = if (opts.slp1_word) |word|
+            model.embedSlp1(allocator, word, aligned_owned, embed_opts) catch |err| {
+                try writePaniniErrorEnvelope(stdout, kSchemaPhonEmbed, "embed_error", @errorName(err));
+                return 1;
+            }
+        else
+            model.embedIpa(allocator, ipa_ids_owned.?, embed_opts) catch |err| {
+                try writePaniniErrorEnvelope(stdout, kSchemaPhonEmbed, "embed_error", @errorName(err));
+                return 1;
+            };
+        defer embed_res.deinit(allocator);
+
+        const EmbedPayload = struct {
+            schema_version: []const u8 = kSchemaPhonEmbed,
+            status: []const u8 = "ok",
+            mode: []const u8,
+            dims: usize,
+            file_type: u32,
+            ref_f32: bool,
+            use_gpu: bool,
+            elapsed_ms: f64,
+            vector: []const f32,
+        };
+        const payload = EmbedPayload{
+            .mode = mode_label,
+            .dims = model.embedDim(),
+            .file_type = model.fileType(),
+            .ref_f32 = opts.ref_f32,
+            .use_gpu = opts.use_gpu,
+            .elapsed_ms = @as(f64, @floatFromInt(embed_res.elapsed_ns)) / 1_000_000.0,
+            .vector = embed_res.vector,
+        };
+        try stdout.print("{f}\n", .{std.json.fmt(payload, .{})});
+        return 0;
+    }
+
+    // Search mode (`--index-dir` set)
+    const dir_path = opts.index_dir.?;
+    const meta = index_meta.?;
+
+    var fname_buf: [64]u8 = undefined;
+    const fname = z_infer.vector_index.phonIndexNpyFilename(meta.dims, opts.dtype, &fname_buf) catch |err| {
+        try writePaniniErrorEnvelope(stdout, kSchemaPhonSearch, "index_load_failed", @errorName(err));
+        return 1;
+    };
+    const npy_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir_path, fname });
+    defer allocator.free(npy_path);
+
+    var index = z_infer.vector_index.MappedVectorIndex.open(io, npy_path, meta.i8_scale) catch |err| {
+        try writePaniniErrorEnvelope(stdout, kSchemaPhonSearch, "index_load_failed", @errorName(err));
+        return 1;
+    };
+    defer index.deinit(io);
+
+    if (index.dims != meta.dims or index.rows != meta.rows or index.dtype != opts.dtype or index.dims != model.embedDim()) {
+        try writePaniniErrorEnvelope(
+            stdout,
+            kSchemaPhonSearch,
+            "index_mismatch",
+            "npy dims/rows/dtype does not match meta.json, --dtype, or model embed_dim",
+        );
+        return 1;
+    }
+
+    const t_e0 = std.Io.Timestamp.now(io, .awake);
+    var embed_res = if (opts.slp1_word) |word|
+        model.embedSlp1(allocator, word, aligned_owned, embed_opts) catch |err| {
+            try writePaniniErrorEnvelope(stdout, kSchemaPhonSearch, "embed_error", @errorName(err));
+            return 1;
+        }
+    else
+        model.embedIpa(allocator, ipa_ids_owned.?, embed_opts) catch |err| {
+            try writePaniniErrorEnvelope(stdout, kSchemaPhonSearch, "embed_error", @errorName(err));
+            return 1;
+        };
+    defer embed_res.deinit(allocator);
+    const t_e1 = std.Io.Timestamp.now(io, .awake);
+
+    const hits = if (index.dims == 128) blk: {
+        const q_ptr: *const [128]f32 = @ptrCast(embed_res.vector.ptr);
+        break :blk index.searchTopK128(allocator, q_ptr, opts.top_k, opts.threads) catch |err| {
+            try writePaniniErrorEnvelope(stdout, kSchemaPhonSearch, "search_failed", @errorName(err));
+            return 1;
+        };
+    } else blk: {
+        const q_ptr: *const [256]f32 = @ptrCast(embed_res.vector.ptr);
+        break :blk index.searchTopK256(allocator, q_ptr, opts.top_k, opts.threads) catch |err| {
+            try writePaniniErrorEnvelope(stdout, kSchemaPhonSearch, "search_failed", @errorName(err));
+            return 1;
+        };
+    };
+    defer allocator.free(hits);
+    const t_s1 = std.Io.Timestamp.now(io, .awake);
+
+    const ids_path = try std.fmt.allocPrint(allocator, "{s}/ids.jsonl", .{dir_path});
+    defer allocator.free(ids_path);
+
+    const resolved = z_infer.vector_index.resolveHitsFromIdsJsonl(io, allocator, ids_path, hits) catch |err| {
+        try writePaniniErrorEnvelope(stdout, kSchemaPhonSearch, "ids_load_failed", @errorName(err));
+        return 1;
+    };
+    defer {
+        for (resolved) |*r| r.deinit(allocator);
+        allocator.free(resolved);
+    }
+
+    for (resolved) |r| {
+        if (r.key_slp1.len == 0 or r.key_iast.len == 0) {
+            try writePaniniErrorEnvelope(
+                stdout,
+                kSchemaPhonSearch,
+                "ids_unresolved_hit",
+                "ids.jsonl missing or empty key_slp1/key_iast for matched row",
+            );
+            return 1;
+        }
+    }
+
+    const HitOut = struct {
+        row: usize,
+        score: f32,
+        entry_id: u64,
+        key_slp1: []const u8,
+        key_iast: []const u8,
+    };
+    const json_hits = try allocator.alloc(HitOut, resolved.len);
+    defer allocator.free(json_hits);
+    for (resolved, 0..) |r, idx| {
+        json_hits[idx] = .{
+            .row = r.row,
+            .score = r.score,
+            .entry_id = r.entry_id,
+            .key_slp1 = r.key_slp1,
+            .key_iast = r.key_iast,
+        };
+    }
+
+    const e_ns = t_e0.durationTo(t_e1).toNanoseconds();
+    const s_ns = t_e1.durationTo(t_s1).toNanoseconds();
+    const embed_ms: f64 = if (e_ns > 0) @as(f64, @floatFromInt(e_ns)) / 1_000_000.0 else 0.0;
+    const search_ms: f64 = if (s_ns > 0) @as(f64, @floatFromInt(s_ns)) / 1_000_000.0 else 0.0;
+
+    const SearchPayload = struct {
+        schema_version: []const u8 = kSchemaPhonSearch,
+        status: []const u8 = "ok",
+        mode: []const u8,
+        dims: usize,
+        dtype: []const u8,
+        rows: usize,
+        embed_ms: f64,
+        search_ms: f64,
+        hits: []const HitOut,
+    };
+    const payload = SearchPayload{
+        .mode = mode_label,
+        .dims = index.dims,
+        .dtype = if (opts.dtype == .i8) "i8" else "f16",
+        .rows = index.rows,
+        .embed_ms = embed_ms,
+        .search_ms = search_ms,
+        .hits = json_hits,
+    };
+    try stdout.print("{f}\n", .{std.json.fmt(payload, .{})});
+    return 0;
+}
+
+fn runPaniniCtx(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    args: []const []const u8,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+) !u8 {
+    const opts = parsePaniniCtxArgs(args) catch |err| switch (err) {
+        error.DisplayHelp => {
+            try stdout.writeAll(panini_usage);
+            return 0;
+        },
+        else => {
+            try stderr.print("Invalid arguments for panini ctx: {s}\n{s}", .{ @errorName(err), panini_usage });
+            return 2;
+        },
+    };
+
+    var model = z_infer.panini_ctx.PaniniCtxModel.init(allocator, io, opts.model_path) catch |err| {
+        const err_code: []const u8 = switch (err) {
+            error.SchemaHashMismatch => "schema_hash_mismatch",
+            error.SchemaVersionMismatch => "schema_version_mismatch",
+            error.UnsupportedArchitecture => "unsupported_architecture",
+            else => "model_load_failed",
+        };
+        try writePaniniErrorEnvelope(stdout, kSchemaCtxRank, err_code, @errorName(err));
+        return 1;
+    };
+    defer model.deinit();
+
+    const raw = std.Io.Dir.cwd().readFileAlloc(io, opts.candidates_json, allocator, .limited(16 * 1024 * 1024)) catch |err| {
+        try writePaniniErrorEnvelope(stdout, kSchemaCtxRank, @errorName(err), "failed to read --candidates-json file");
+        return 1;
+    };
+    defer allocator.free(raw);
+
+    const JsonCand = struct {
+        lemma: []const u8,
+        op_slots: [z_infer.panini_ctx.NUM_SLOTS]u8,
+    };
+    const JsonPos = struct {
+        pos: usize,
+        candidates: []const JsonCand,
+    };
+    const CandidatesJsonDoc = struct {
+        verse_words: []const []const u8,
+        positions: []const JsonPos,
+    };
+
+    var parsed = std.json.parseFromSlice(CandidatesJsonDoc, allocator, raw, .{ .ignore_unknown_fields = true }) catch |err| {
+        try writePaniniErrorEnvelope(stdout, kSchemaCtxRank, @errorName(err), "failed to parse --candidates-json");
+        return 1;
+    };
+    defer parsed.deinit();
+    const doc = parsed.value;
+
+    if (doc.verse_words.len == 0) {
+        try writePaniniErrorEnvelope(stdout, kSchemaCtxRank, "InvalidInput", "verse_words must not be empty");
+        return 1;
+    }
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    const queries = try aa.alloc(z_infer.panini_ctx.PositionQuery, doc.positions.len);
+    for (doc.positions, 0..) |jp, idx| {
+        if (jp.pos >= doc.verse_words.len) {
+            try writePaniniErrorEnvelope(stdout, kSchemaCtxRank, "InvalidInput", "position index out of range for verse_words");
+            return 1;
+        }
+        const cands = try aa.alloc(z_infer.panini_ctx.CandidateInput, jp.candidates.len);
+        for (jp.candidates, 0..) |jc, ci| {
+            cands[ci] = .{ .lemma = jc.lemma, .op_slots = jc.op_slots };
+        }
+        queries[idx] = .{
+            .pos = jp.pos,
+            .candidates = cands,
+        };
+    }
+
+    const rank_results = model.rankVerse(allocator, doc.verse_words, queries, .{
+        .ref_f32 = opts.ref_f32,
+        .use_gpu = opts.use_gpu,
+        .mask_pos = opts.mask_pos,
+    }) catch |err| {
+        try writePaniniErrorEnvelope(stdout, kSchemaCtxRank, @errorName(err), "ctx ranking failed");
+        return 1;
+    };
+    defer {
+        for (rank_results) |*r| r.deinit(allocator);
+        if (rank_results.len > 0) allocator.free(rank_results);
+    }
+
+    const RankedCandidateOut = struct {
+        lemma: []const u8,
+        op_slots: [z_infer.panini_ctx.NUM_SLOTS]u16,
+        logit: f32,
+        prob: f32,
+    };
+    const PositionOut = struct {
+        pos: usize,
+        word: []const u8,
+        best_idx: ?usize = null,
+        candidates: []const RankedCandidateOut,
+    };
+    const CtxRankPayload = struct {
+        schema_version: []const u8 = kSchemaCtxRank,
+        status: []const u8 = "ok",
+        mode: []const u8 = "candidates_json",
+        file_type: u32,
+        ref_f32: bool,
+        use_gpu: bool,
+        verse_words: []const []const u8,
+        positions: []const PositionOut,
+    };
+
+    const out_positions = try aa.alloc(PositionOut, doc.positions.len);
+    for (doc.positions, 0..) |jp, idx| {
+        const res = rank_results[idx];
+        const out_cands = try aa.alloc(RankedCandidateOut, jp.candidates.len);
+        for (jp.candidates, 0..) |jc, ci| {
+            var slots_u16: [z_infer.panini_ctx.NUM_SLOTS]u16 = undefined;
+            for (jc.op_slots, 0..) |v, s| slots_u16[s] = v;
+            out_cands[ci] = .{
+                .lemma = jc.lemma,
+                .op_slots = slots_u16,
+                .logit = res.logits[ci],
+                .prob = res.probs[ci],
+            };
+        }
+        out_positions[idx] = .{
+            .pos = jp.pos,
+            .word = doc.verse_words[jp.pos],
+            .best_idx = if (jp.candidates.len > 0) res.best_idx else null,
+            .candidates = out_cands,
+        };
+    }
+
+    const payload = CtxRankPayload{
+        .file_type = model.fileType(),
+        .ref_f32 = opts.ref_f32,
+        .use_gpu = opts.use_gpu,
+        .verse_words = doc.verse_words,
+        .positions = out_positions,
+    };
+    try stdout.print("{f}\n", .{std.json.fmt(payload, .{})});
+    return 0;
+}
+
+fn cmdPanini(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    args: []const []const u8,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+) !void {
+    if (args.len == 0) {
+        try stderr.print("Missing panini subcommand (expected morph, phon, or ctx)\n{s}", .{panini_usage});
+        try stderr.flush();
+        std.process.exit(2);
+    }
+    const subcmd = args[0];
+    if (std.mem.eql(u8, subcmd, "--help") or std.mem.eql(u8, subcmd, "-h")) {
+        try stdout.writeAll(panini_usage);
+        try stdout.flush();
+        return;
+    }
+
+    const rc: u8 = if (std.mem.eql(u8, subcmd, "morph"))
+        try runPaniniMorph(allocator, io, args[1..], stdout, stderr)
+    else if (std.mem.eql(u8, subcmd, "phon"))
+        try runPaniniPhon(allocator, io, args[1..], stdout, stderr)
+    else if (std.mem.eql(u8, subcmd, "ctx"))
+        try runPaniniCtx(allocator, io, args[1..], stdout, stderr)
+    else blk: {
+        try stderr.print("Unknown panini subcommand: {s}\n{s}", .{ subcmd, panini_usage });
+        break :blk 2;
+    };
+
+    try stdout.flush();
+    try stderr.flush();
+    if (rc != 0) std.process.exit(rc);
+}
+
+// ============================================================================
+// Unit Tests — Panini CLI Parsers & End-to-End Fail-Closed Contracts (W17-E)
+// ============================================================================
+
+test "W17-E Panini: parseIpaIdsCsv valid and fail-closed inputs" {
+    const allocator = std.testing.allocator;
+
+    const ok = try parseIpaIdsCsv(allocator, "0, 12, 61");
+    defer allocator.free(ok);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 12, 61 }, ok);
+
+    const single = try parseIpaIdsCsv(allocator, "5");
+    defer allocator.free(single);
+    try std.testing.expectEqualSlices(u8, &.{5}, single);
+
+    // Fail-closed: empty, OOB 62, negative, garbage, empty parts
+    try std.testing.expectError(error.InvalidCliValue, parseIpaIdsCsv(allocator, ""));
+    try std.testing.expectError(error.InvalidCliValue, parseIpaIdsCsv(allocator, "0,62"));
+    try std.testing.expectError(error.InvalidCliValue, parseIpaIdsCsv(allocator, "-1"));
+    try std.testing.expectError(error.InvalidCliValue, parseIpaIdsCsv(allocator, "1,-5,2"));
+    try std.testing.expectError(error.InvalidCliValue, parseIpaIdsCsv(allocator, "abc"));
+    try std.testing.expectError(error.InvalidCliValue, parseIpaIdsCsv(allocator, "1,,2"));
+    try std.testing.expectError(error.InvalidCliValue, parseIpaIdsCsv(allocator, "1,"));
+    try std.testing.expectError(error.InvalidCliValue, parseIpaIdsCsv(allocator, "+1"));
+}
+
+test "W17-E Panini: parseAlignedIpaJson valid ([], 1 pair, 2 pairs) and fail-closed inputs" {
+    const allocator = std.testing.allocator;
+
+    // Valid: 4 positions with [], 1 pair, 2 pairs, 1 pair
+    const valid_json = "[[], [[3, 1]], [[7, 2], [61, 13]], [[0, 0]]]";
+    const parsed = try parseAlignedIpaJson(allocator, valid_json, 4);
+    defer allocator.free(parsed);
+    try std.testing.expectEqual(@as(usize, 4), parsed.len);
+    try std.testing.expect(parsed[0][0] == null and parsed[0][1] == null);
+    try std.testing.expectEqual(@as(u8, 3), parsed[1][0].?.phoneme_id);
+    try std.testing.expectEqual(@as(u8, 1), parsed[1][0].?.coarse_id);
+    try std.testing.expect(parsed[1][1] == null);
+    try std.testing.expectEqual(@as(u8, 7), parsed[2][0].?.phoneme_id);
+    try std.testing.expectEqual(@as(u8, 2), parsed[2][0].?.coarse_id);
+    try std.testing.expectEqual(@as(u8, 61), parsed[2][1].?.phoneme_id);
+    try std.testing.expectEqual(@as(u8, 13), parsed[2][1].?.coarse_id);
+    try std.testing.expectEqual(@as(u8, 0), parsed[3][0].?.phoneme_id);
+    try std.testing.expectEqual(@as(u8, 0), parsed[3][0].?.coarse_id);
+
+    // Fail-closed: outer length != slp1_word.len
+    try std.testing.expectError(error.InvalidAlignedIpaJson, parseAlignedIpaJson(allocator, valid_json, 3));
+    try std.testing.expectError(error.InvalidAlignedIpaJson, parseAlignedIpaJson(allocator, valid_json, 5));
+
+    // Fail-closed: > 2 pairs per position
+    try std.testing.expectError(error.InvalidAlignedIpaJson, parseAlignedIpaJson(allocator, "[[[0,0],[1,1],[2,2]]]", 1));
+
+    // Fail-closed: pair length != 2
+    try std.testing.expectError(error.InvalidAlignedIpaJson, parseAlignedIpaJson(allocator, "[[[0]]]", 1));
+    try std.testing.expectError(error.InvalidAlignedIpaJson, parseAlignedIpaJson(allocator, "[[[0,1,2]]]", 1));
+
+    // Fail-closed: non-integer values (float 1.5, float 1.0, string "a", bool, null)
+    try std.testing.expectError(error.InvalidAlignedIpaJson, parseAlignedIpaJson(allocator, "[[[1.5, 0]]]", 1));
+    try std.testing.expectError(error.InvalidAlignedIpaJson, parseAlignedIpaJson(allocator, "[[[1.0, 0]]]", 1));
+    try std.testing.expectError(error.InvalidAlignedIpaJson, parseAlignedIpaJson(allocator, "[[[\"a\", 0]]]", 1));
+    try std.testing.expectError(error.InvalidAlignedIpaJson, parseAlignedIpaJson(allocator, "[[[0, true]]]", 1));
+    try std.testing.expectError(error.InvalidAlignedIpaJson, parseAlignedIpaJson(allocator, "[[[null, 0]]]", 1));
+
+    // Fail-closed: phoneme_id >= 62 or < 0, coarse_id >= 14 or < 0
+    try std.testing.expectError(error.InvalidAlignedIpaJson, parseAlignedIpaJson(allocator, "[[[62, 0]]]", 1));
+    try std.testing.expectError(error.InvalidAlignedIpaJson, parseAlignedIpaJson(allocator, "[[[-1, 0]]]", 1));
+    try std.testing.expectError(error.InvalidAlignedIpaJson, parseAlignedIpaJson(allocator, "[[[0, 14]]]", 1));
+    try std.testing.expectError(error.InvalidAlignedIpaJson, parseAlignedIpaJson(allocator, "[[[0, -1]]]", 1));
+
+    // Fail-closed: non-array root / malformed JSON
+    try std.testing.expectError(error.InvalidAlignedIpaJson, parseAlignedIpaJson(allocator, "{}", 0));
+    try std.testing.expectError(error.InvalidAlignedIpaJson, parseAlignedIpaJson(allocator, "not json", 1));
+}
+
+test "W17-E Panini: parsePaniniMorphArgs validation and defaults" {
+    // Valid SLP1 + aligned-ipa-json
+    const ok1 = try parsePaniniMorphArgs(&.{
+        "--model",            "m.gguf",
+        "--slp1",             "rAmeRa",
+        "--aligned-ipa-json", "al.json",
+        "--beam-size",        "4",
+        "--max-len",          "48",
+        "--gpu",
+        "--ref-f32",
+    });
+    try std.testing.expectEqualStrings("m.gguf", ok1.model_path);
+    try std.testing.expectEqualStrings("rAmeRa", ok1.slp1_word.?);
+    try std.testing.expectEqualStrings("al.json", ok1.aligned_ipa_json.?);
+    try std.testing.expectEqual(@as(usize, 4), ok1.beam_size);
+    try std.testing.expectEqual(@as(usize, 48), ok1.max_len);
+    try std.testing.expect(ok1.use_gpu);
+    try std.testing.expect(ok1.ref_f32);
+
+    // Valid IPA IDs
+    const ok2 = try parsePaniniMorphArgs(&.{ "--model=m.gguf", "--ipa-ids=0,1,2" });
+    try std.testing.expectEqualStrings("0,1,2", ok2.ipa_ids_csv.?);
+    try std.testing.expectEqual(@as(usize, 4), ok2.beam_size);
+    try std.testing.expectEqual(@as(usize, 48), ok2.max_len);
+    try std.testing.expect(!ok2.use_gpu);
+    try std.testing.expect(!ok2.ref_f32);
+
+    // --aligned-ipa-json without --slp1 -> error
+    try std.testing.expectError(
+        error.ConflictingCliArguments,
+        parsePaniniMorphArgs(&.{ "--model", "m.gguf", "--ipa-ids", "0,1", "--aligned-ipa-json", "al.json" }),
+    );
+    // Both --slp1 and --ipa-ids -> error
+    try std.testing.expectError(
+        error.ConflictingCliArguments,
+        parsePaniniMorphArgs(&.{ "--model", "m.gguf", "--slp1", "rAma", "--ipa-ids", "0,1" }),
+    );
+    // Neither --slp1 nor --ipa-ids -> error
+    try std.testing.expectError(error.ConflictingCliArguments, parsePaniniMorphArgs(&.{ "--model", "m.gguf" }));
+    // --beam-size 0 / 9 -> error
+    try std.testing.expectError(
+        error.InvalidCliValue,
+        parsePaniniMorphArgs(&.{ "--model", "m.gguf", "--slp1", "rAma", "--beam-size", "0" }),
+    );
+    try std.testing.expectError(
+        error.InvalidCliValue,
+        parsePaniniMorphArgs(&.{ "--model", "m.gguf", "--slp1", "rAma", "--beam-size", "9" }),
+    );
+    // --max-len 0 / 64 -> error
+    try std.testing.expectError(
+        error.InvalidCliValue,
+        parsePaniniMorphArgs(&.{ "--model", "m.gguf", "--slp1", "rAma", "--max-len", "0" }),
+    );
+    try std.testing.expectError(
+        error.InvalidCliValue,
+        parsePaniniMorphArgs(&.{ "--model", "m.gguf", "--slp1", "rAma", "--max-len", "64" }),
+    );
+}
+
+test "W17-E Panini: parsePaniniPhonArgs validation and defaults" {
+    // Defaults: dtype == .i8, top_k == 10, threads == 4
+    const ok1 = try parsePaniniPhonArgs(&.{ "--model", "p.gguf", "--ipa-ids", "0,1,2" });
+    try std.testing.expectEqual(z_infer.vector_index.NpyDtype.i8, ok1.dtype);
+    try std.testing.expectEqual(@as(usize, 10), ok1.top_k);
+    try std.testing.expectEqual(@as(usize, 4), ok1.threads);
+    try std.testing.expect(!ok1.allow_cross_modal);
+    try std.testing.expect(ok1.index_dir == null);
+
+    const ok2 = try parsePaniniPhonArgs(&.{
+        "--model",            "p.gguf",
+        "--slp1",             "rAma",
+        "--aligned-ipa-json", "al.json",
+        "--index-dir",        "idx",
+        "--dtype",            "f16",
+        "--allow-cross-modal",
+        "--top-k",            "5",
+        "--threads",          "2",
+        "--gpu",
+        "--ref-f32",
+    });
+    try std.testing.expectEqual(z_infer.vector_index.NpyDtype.f16, ok2.dtype);
+    try std.testing.expectEqual(@as(usize, 5), ok2.top_k);
+    try std.testing.expectEqual(@as(usize, 2), ok2.threads);
+    try std.testing.expect(ok2.allow_cross_modal);
+    try std.testing.expectEqualStrings("idx", ok2.index_dir.?);
+
+    // --aligned-ipa-json without --slp1 -> error
+    try std.testing.expectError(
+        error.ConflictingCliArguments,
+        parsePaniniPhonArgs(&.{ "--model", "p.gguf", "--ipa-ids", "0,1", "--aligned-ipa-json", "al.json" }),
+    );
+    // --top-k 0 / --threads 0 / invalid --dtype -> error
+    try std.testing.expectError(
+        error.InvalidCliValue,
+        parsePaniniPhonArgs(&.{ "--model", "p.gguf", "--ipa-ids", "0", "--top-k", "0" }),
+    );
+    try std.testing.expectError(
+        error.InvalidCliValue,
+        parsePaniniPhonArgs(&.{ "--model", "p.gguf", "--ipa-ids", "0", "--threads", "0" }),
+    );
+    try std.testing.expectError(
+        error.InvalidCliValue,
+        parsePaniniPhonArgs(&.{ "--model", "p.gguf", "--ipa-ids", "0", "--dtype", "fp32" }),
+    );
+}
+
+test "W17-E Panini: parsePaniniCtxArgs validation and defaults" {
+    const ok = try parsePaniniCtxArgs(&.{
+        "--model",           "c.gguf",
+        "--candidates-json", "cands.json",
+        "--mask-pos",        "2",
+        "--gpu",
+        "--ref-f32",
+    });
+    try std.testing.expectEqualStrings("c.gguf", ok.model_path);
+    try std.testing.expectEqualStrings("cands.json", ok.candidates_json);
+    try std.testing.expectEqual(@as(?usize, 2), ok.mask_pos);
+    try std.testing.expect(ok.use_gpu);
+    try std.testing.expect(ok.ref_f32);
+
+    try std.testing.expectError(error.MissingCliValue, parsePaniniCtxArgs(&.{ "--model", "c.gguf" }));
+    try std.testing.expectError(error.MissingCliValue, parsePaniniCtxArgs(&.{ "--candidates-json", "c.json" }));
+    try std.testing.expectError(
+        error.InvalidCliValue,
+        parsePaniniCtxArgs(&.{ "--model", "c.gguf", "--candidates-json", "c.json", "--mask-pos", "-1" }),
+    );
+    try std.testing.expectError(
+        error.UnknownCliArgument,
+        parsePaniniCtxArgs(&.{ "--model", "c.gguf", "--candidates-json", "c.json", "--bogus" }),
+    );
+}
+
+test "W17-E Panini: end-to-end synthetic CLI runners and fail-closed exit codes" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(tmp_root);
+
+    // 1. Nonexistent model -> JSON error envelope on stdout, exit 1
+    {
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        defer out.deinit();
+        var errw: std.Io.Writer.Allocating = .init(allocator);
+        defer errw.deinit();
+        const rc = try runPaniniMorph(allocator, io, &.{ "--model", "nonexistent_w17e.gguf", "--slp1", "rAma" }, &out.writer, &errw.writer);
+        try std.testing.expectEqual(@as(u8, 1), rc);
+        try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"schema_version\":\"panini-morph-infer/v1\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"status\":\"error\"") != null);
+    }
+
+    // 2. Synthetic panini phon embed + search + cross-modal exit 2 + missing f16 dtype exit 1
+    {
+        const phon_bytes = try z_infer.panini_phon.buildSyntheticPhonGguf(allocator, .{ .embed_dim = 128, .weight_dtype = .f32 });
+        defer allocator.free(phon_bytes);
+        try tmp.dir.writeFile(io, .{ .sub_path = "phon.gguf", .data = phon_bytes });
+        const phon_path = try std.fmt.allocPrint(allocator, "{s}/phon.gguf", .{tmp_root});
+        defer allocator.free(phon_path);
+
+        // Write mini meta.json with only ["i8"] and embed_mode "ipa"
+        const meta_json = try std.fmt.allocPrint(
+            allocator,
+            "{{\"schema_version\":\"panini-phon-index/v1\",\"dims\":128,\"dtype\":\"i8\",\"available_dtypes\":[\"i8\"],\"i8_scale\":0.4,\"rows\":2,\"model_schema_sha256\":\"{s}\",\"embed_mode\":\"ipa\"}}\n",
+            .{z_infer.panini_common.EXPECTED_SCHEMA_SHA256},
+        );
+        defer allocator.free(meta_json);
+        try tmp.dir.writeFile(io, .{ .sub_path = "meta.json", .data = meta_json });
+
+        // Embed mode (no --index-dir)
+        {
+            var out: std.Io.Writer.Allocating = .init(allocator);
+            defer out.deinit();
+            var errw: std.Io.Writer.Allocating = .init(allocator);
+            defer errw.deinit();
+            const rc = try runPaniniPhon(allocator, io, &.{ "--model", phon_path, "--ipa-ids", "0,1,2" }, &out.writer, &errw.writer);
+            try std.testing.expectEqual(@as(u8, 0), rc);
+            try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"schema_version\":\"panini-phon-embed/v1\"") != null);
+            try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"dims\":128") != null);
+        }
+
+        // Cross-modal rejected -> stderr + exit 2
+        {
+            var out: std.Io.Writer.Allocating = .init(allocator);
+            defer out.deinit();
+            var errw: std.Io.Writer.Allocating = .init(allocator);
+            defer errw.deinit();
+            const rc = try runPaniniPhon(allocator, io, &.{ "--model", phon_path, "--slp1", "rAma", "--index-dir", tmp_root }, &out.writer, &errw.writer);
+            try std.testing.expectEqual(@as(u8, 2), rc);
+            try std.testing.expect(errw.written().len > 0);
+            try std.testing.expectEqual(@as(usize, 0), out.written().len);
+        }
+
+        // Unsupported dtype f16 -> JSON error envelope on stdout + exit 1
+        {
+            var out: std.Io.Writer.Allocating = .init(allocator);
+            defer out.deinit();
+            var errw: std.Io.Writer.Allocating = .init(allocator);
+            defer errw.deinit();
+            const rc = try runPaniniPhon(allocator, io, &.{ "--model", phon_path, "--ipa-ids", "0,1", "--index-dir", tmp_root, "--dtype", "f16" }, &out.writer, &errw.writer);
+            try std.testing.expectEqual(@as(u8, 1), rc);
+            try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"unsupported_index_dtype\"") != null);
+        }
+    }
+
+    // 3. Synthetic panini ctx with --candidates-json -> exit 0, valid JSON with op_slots array
+    {
+        const ctx_bytes = try z_infer.panini_ctx.buildSyntheticCtxGguf(allocator, .{ .weight_dtype = .f32 });
+        defer allocator.free(ctx_bytes);
+        try tmp.dir.writeFile(io, .{ .sub_path = "ctx.gguf", .data = ctx_bytes });
+        const ctx_path = try std.fmt.allocPrint(allocator, "{s}/ctx.gguf", .{tmp_root});
+        defer allocator.free(ctx_path);
+
+        const cands_json =
+            \\{
+            \\  "verse_words": ["aham", "te", "vadAmi"],
+            \\  "positions": [
+            \\    {
+            \\      "pos": 1,
+            \\      "candidates": [
+            \\        {"lemma": "yuzmad", "op_slots": [13,0,6,1,0,0,0,0,0,0,0,0,0,0,2,0]},
+            \\        {"lemma": "tad",    "op_slots": [14,0,1,3,1,0,0,0,0,0,0,0,0,0,3,0]}
+            \\      ]
+            \\    }
+            \\  ]
+            \\}
+        ;
+        try tmp.dir.writeFile(io, .{ .sub_path = "cands.json", .data = cands_json });
+        const cands_path = try std.fmt.allocPrint(allocator, "{s}/cands.json", .{tmp_root});
+        defer allocator.free(cands_path);
+
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        defer out.deinit();
+        var errw: std.Io.Writer.Allocating = .init(allocator);
+        defer errw.deinit();
+        const rc = try runPaniniCtx(allocator, io, &.{ "--model", ctx_path, "--candidates-json", cands_path, "--ref-f32" }, &out.writer, &errw.writer);
+        try std.testing.expectEqual(@as(u8, 0), rc);
+        try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"schema_version\":\"panini-ctx-rank/v1\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"op_slots\":[13,0,6,1,0,0,0,0,0,0,0,0,0,0,2,0]") != null);
+    }
 }

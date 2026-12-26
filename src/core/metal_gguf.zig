@@ -103,6 +103,22 @@ const ArgmaxParams = extern struct {
     _pad2: u32 = 0,
 };
 
+const RaggedRopeParams = extern struct {
+    t_total: u32,
+    n_heads: u32,
+    head_dim: u32,
+    max_pos: u32,
+};
+
+const RaggedAttnParams = extern struct {
+    t_total: u32,
+    n_seqs: u32,
+    n_heads: u32,
+    head_dim: u32,
+    scale: f32,
+    _pad: u32 = 0,
+};
+
 pub const MAX_GPU_DEC_LAYERS: usize = 64;
 
 pub const CausalLmGpuConfig = struct {
@@ -346,6 +362,27 @@ pub const WhisperDecLayerDesc = struct {
     mlp_0_b: ?[]const f32,
     mlp_2: WeightDesc,
     mlp_2_b: ?[]const f32,
+};
+
+pub const PaniniEncGpuConfig = struct {
+    d_model: usize,
+    d_ff: usize,
+    n_heads: usize,
+    head_dim: usize,
+    max_pos: usize,
+    rms_eps: f32,
+};
+
+pub const PaniniLayerDesc = struct {
+    attn_norm: []const f32,
+    attn_q: WeightDesc,
+    attn_k: WeightDesc,
+    attn_v: WeightDesc,
+    attn_o: WeightDesc,
+    ffn_norm: []const f32,
+    ffn_gate: WeightDesc,
+    ffn_up: WeightDesc,
+    ffn_down: WeightDesc,
 };
 
 const GgufMatMulParams = extern struct {
@@ -1645,6 +1682,130 @@ const msl_source: [:0]const u8 =
     \\    }
     \\}
     \\
+    \\// =========================================================================
+    \\// Ragged-Batch Bidirectional RoPE + Attention Kernels (Panini Encoder)
+    \\// =========================================================================
+    \\struct RaggedRopeParams {
+    \\    uint t_total;
+    \\    uint n_heads;
+    \\    uint head_dim;
+    \\    uint max_pos;
+    \\};
+    \\
+    \\struct RaggedAttnParams {
+    \\    uint t_total;
+    \\    uint n_seqs;
+    \\    uint n_heads;
+    \\    uint head_dim;
+    \\    float scale;
+    \\    uint _pad;
+    \\};
+    \\
+    \\kernel void gguf_rope_ragged(
+    \\    device float*       q         [[buffer(0)]],
+    \\    device float*       k         [[buffer(1)]],
+    \\    device const float* cos_buf   [[buffer(2)]],
+    \\    device const float* sin_buf   [[buffer(3)]],
+    \\    device const uint*  token_pos [[buffer(4)]],
+    \\    constant RaggedRopeParams& p  [[buffer(5)]],
+    \\    uint2 tgid [[threadgroup_position_in_grid]],
+    \\    uint  lane [[thread_index_in_simdgroup]]
+    \\) {
+    \\    uint t = tgid.x;
+    \\    uint h = tgid.y;
+    \\    if (t >= p.t_total || h >= p.n_heads) return;
+    \\    uint pos = token_pos[t];
+    \\    if (pos >= p.max_pos) return;
+    \\    uint hd = p.head_dim;
+    \\    uint half_d = hd >> 1u;
+    \\    ulong off = (ulong(t) * ulong(p.n_heads) + ulong(h)) * ulong(hd);
+    \\    device float* qh = q + off;
+    \\    device float* kh = k + off;
+    \\    device const float* cos_r = cos_buf + ulong(pos) * ulong(half_d);
+    \\    device const float* sin_r = sin_buf + ulong(pos) * ulong(half_d);
+    \\    for (uint i = lane; i < half_d; i += 32u) {
+    \\        float c = cos_r[i];
+    \\        float s = sin_r[i];
+    \\        float q0 = qh[i];
+    \\        float q1 = qh[i + half_d];
+    \\        qh[i]          = q0 * c - q1 * s;
+    \\        qh[i + half_d] = q0 * s + q1 * c;
+    \\        float k0 = kh[i];
+    \\        float k1 = kh[i + half_d];
+    \\        kh[i]          = k0 * c - k1 * s;
+    \\        kh[i + half_d] = k0 * s + k1 * c;
+    \\    }
+    \\}
+    \\
+    \\kernel void gguf_bidir_attn_ragged(
+    \\    device const float* q            [[buffer(0)]],
+    \\    device const float* k            [[buffer(1)]],
+    \\    device const float* v            [[buffer(2)]],
+    \\    device float*       out          [[buffer(3)]],
+    \\    device const uint*  token_seq_id [[buffer(4)]],
+    \\    device const uint*  seq_offsets  [[buffer(5)]],
+    \\    device const uint*  seq_lens     [[buffer(6)]],
+    \\    constant RaggedAttnParams& p     [[buffer(7)]],
+    \\    uint2 tgid [[threadgroup_position_in_grid]],
+    \\    uint  lane [[thread_index_in_simdgroup]]
+    \\) {
+    \\    uint tq = tgid.x;
+    \\    uint h  = tgid.y;
+    \\    if (tq >= p.t_total || h >= p.n_heads) return;
+    \\
+    \\    uint b = token_seq_id[tq];
+    \\    if (b >= p.n_seqs) return;
+    \\    ulong start = ulong(seq_offsets[b]);
+    \\    ulong len   = ulong(seq_lens[b]);
+    \\    ulong end   = start + len;
+    \\    if (len == 0ul || end > ulong(p.t_total)) return;
+    \\
+    \\    uint hd = p.head_dim;
+    \\    ulong d_model = ulong(p.n_heads) * ulong(hd);
+    \\    ulong h_off = ulong(h) * ulong(hd);
+    \\    device const float* q_row = q + ulong(tq) * d_model + h_off;
+    \\
+    \\    float q_reg[8];
+    \\    float o_reg[8];
+    \\    uint n_chunks = (hd + 31u) >> 5u;
+    \\    for (uint c = 0u; c < n_chunks; ++c) {
+    \\        uint idx = lane + (c << 5u);
+    \\        q_reg[c] = (idx < hd) ? q_row[idx] : 0.0f;
+    \\        o_reg[c] = 0.0f;
+    \\    }
+    \\
+    \\    float m = -INFINITY;
+    \\    float l = 0.0f;
+    \\    for (ulong tk = start; tk < end; ++tk) {
+    \\        ulong tk_off = tk * d_model + h_off;
+    \\        device const float* k_row = k + tk_off;
+    \\        device const float* v_row = v + tk_off;
+    \\        float dot_val = 0.0f;
+    \\        for (uint c = 0u; c < n_chunks; ++c) {
+    \\            uint idx = lane + (c << 5u);
+    \\            if (idx < hd) dot_val = fma(q_reg[c], k_row[idx], dot_val);
+    \\        }
+    \\        float s = simd_sum(dot_val) * p.scale;
+    \\        float m_new = max(m, s);
+    \\        float alpha = (tk == start) ? 0.0f : exp(m - m_new);
+    \\        float prob  = exp(s - m_new);
+    \\        l = fma(l, alpha, prob);
+    \\        m = m_new;
+    \\        for (uint c = 0u; c < n_chunks; ++c) {
+    \\            uint idx = lane + (c << 5u);
+    \\            float vv = (idx < hd) ? v_row[idx] : 0.0f;
+    \\            o_reg[c] = fma(prob, vv, o_reg[c] * alpha);
+    \\        }
+    \\    }
+    \\
+    \\    float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    \\    device float* o_row = out + ulong(tq) * d_model + h_off;
+    \\    for (uint c = 0u; c < n_chunks; ++c) {
+    \\        uint idx = lane + (c << 5u);
+    \\        if (idx < hd) o_row[idx] = o_reg[c] * inv_l;
+    \\    }
+    \\}
+    \\
 ;
 
 const SpinLock = struct {
@@ -1836,6 +1997,8 @@ const MetalGgufMacos = struct {
     pipeline_qknorm_rope_kv: *anyopaque,
     pipeline_gqa_decode_attn: *anyopaque,
     pipeline_argmax: *anyopaque,
+    pipeline_rope_ragged: *anyopaque,
+    pipeline_bidir_attn_ragged: *anyopaque,
 
     lock: SpinLock = .{},
 
@@ -1952,6 +2115,12 @@ const MetalGgufMacos = struct {
         const pipeline_argmax = makePipeline(&objc, device, library, "gguf_argmax_reduce") orelse return null;
         errdefer objc.release(pipeline_argmax);
 
+        const pipeline_rope_ragged = makePipeline(&objc, device, library, "gguf_rope_ragged") orelse return null;
+        errdefer objc.release(pipeline_rope_ragged);
+
+        const pipeline_bidir_attn_ragged = makePipeline(&objc, device, library, "gguf_bidir_attn_ragged") orelse return null;
+        errdefer objc.release(pipeline_bidir_attn_ragged);
+
         return .{
             .objc = objc,
             .device = device,
@@ -1977,6 +2146,8 @@ const MetalGgufMacos = struct {
             .pipeline_qknorm_rope_kv = pipeline_qknorm_rope_kv,
             .pipeline_gqa_decode_attn = pipeline_gqa_decode_attn,
             .pipeline_argmax = pipeline_argmax,
+            .pipeline_rope_ragged = pipeline_rope_ragged,
+            .pipeline_bidir_attn_ragged = pipeline_bidir_attn_ragged,
         };
     }
 
@@ -2104,9 +2275,26 @@ const MetalGgufMacos = struct {
         }
     }
 
+    fn isCoveredByRegions(self: *const MetalGgufMacos, addr: usize, end: usize) bool {
+        var cur = addr;
+        while (cur < end) {
+            var advanced = false;
+            for (&self.regions) |*r| {
+                if (r.buf != null and cur >= r.base_addr and cur < r.end_addr) {
+                    cur = r.end_addr;
+                    advanced = true;
+                    break;
+                }
+            }
+            if (!advanced) return false;
+        }
+        return true;
+    }
+
     fn acquireWeightBuffer(self: *MetalGgufMacos, ptr: *const anyopaque, byte_len: usize) ?WeightBuf {
+        if (byte_len == 0) return null;
         const addr = @intFromPtr(ptr);
-        const end = addr + byte_len;
+        const end = std.math.add(usize, addr, byte_len) catch return null;
 
         // Fast O(1) path: check whole-file registered mmap regions first (0 IOKit traps!)
         for (&self.regions) |*r| {
@@ -2117,33 +2305,41 @@ const MetalGgufMacos = struct {
             }
         }
 
-        const aligned_addr = addr & ~(@as(usize, PAGE_SIZE - 1));
-        const offset = addr - aligned_addr;
-        const aligned_len = std.mem.alignForward(usize, offset + byte_len, PAGE_SIZE);
+        // Only cache page-aligned NoCopy buffers in `weight_cache` when the range is backed by
+        // registered mmap regions (e.g. a tensor straddling two 512 MB chunks of a large GGUF),
+        // because `unregisterRegion` is guaranteed to evict them before `munmap`.
+        // Unregistered heap/test buffers must NEVER enter `weight_cache`: freeing & re-mmapping
+        // at the same virtual address would hit a stale MTLBuffer pinned to old physical pages.
+        if (self.isCoveredByRegions(addr, end)) {
+            const aligned_addr = addr & ~(@as(usize, PAGE_SIZE - 1));
+            const offset = addr - aligned_addr;
+            const aligned_len = std.mem.alignForward(usize, offset + byte_len, PAGE_SIZE);
 
-        for (self.weight_cache[0..self.weight_cache_used]) |*entry| {
-            if (entry.buf) |b| {
-                if (entry.aligned_addr == aligned_addr and entry.aligned_len == aligned_len) {
-                    return .{ .buf = b, .offset = offset, .owned_temp = false };
+            for (self.weight_cache[0..self.weight_cache_used]) |*entry| {
+                if (entry.buf) |b| {
+                    if (entry.aligned_addr == aligned_addr and entry.aligned_len == aligned_len) {
+                        return .{ .buf = b, .offset = offset, .owned_temp = false };
+                    }
                 }
+            }
+
+            const aligned_ptr: *anyopaque = @ptrFromInt(aligned_addr);
+            if (self.createSharedBufferNoCopy(aligned_ptr, aligned_len)) |b| {
+                const slot = &self.weight_cache[self.weight_cache_next];
+                if (slot.buf) |old| self.objc.release(old);
+                slot.* = .{
+                    .aligned_addr = aligned_addr,
+                    .aligned_len = aligned_len,
+                    .buf = b,
+                };
+                self.weight_cache_next = (self.weight_cache_next + 1) % WEIGHT_CACHE_SIZE;
+                if (self.weight_cache_used < WEIGHT_CACHE_SIZE) self.weight_cache_used += 1;
+                return .{ .buf = b, .offset = offset, .owned_temp = false };
             }
         }
 
-        const aligned_ptr: *anyopaque = @ptrFromInt(aligned_addr);
-        if (self.createSharedBufferNoCopy(aligned_ptr, aligned_len)) |b| {
-            const slot = &self.weight_cache[self.weight_cache_next];
-            if (slot.buf) |old| self.objc.release(old);
-            slot.* = .{
-                .aligned_addr = aligned_addr,
-                .aligned_len = aligned_len,
-                .buf = b,
-            };
-            self.weight_cache_next = (self.weight_cache_next + 1) % WEIGHT_CACHE_SIZE;
-            if (self.weight_cache_used < WEIGHT_CACHE_SIZE) self.weight_cache_used += 1;
-            return .{ .buf = b, .offset = offset, .owned_temp = false };
-        }
-
-        // Fallback: copy weights into a temporary shared buffer if NoCopy is rejected
+        // Fallback for unregistered memory (or if NoCopy is rejected): temporary shared buffer
+        // released immediately after waitUntilCompleted.
         const tmp = self.createSharedBufferWithBytes(ptr, byte_len) orelse return null;
         return .{ .buf = tmp, .offset = 0, .owned_temp = true };
     }
@@ -2386,6 +2582,14 @@ const MetalGgufMacos = struct {
         fn pushOpt(self: *ParamPacker, opt: ?[]const f32) usize {
             if (opt) |s| return self.push(s);
             return 0;
+        }
+
+        fn pushU32(self: *ParamPacker, slice: []const u32) usize {
+            const off = self.cursor;
+            const bytes = slice.len * @sizeOf(u32);
+            @memcpy(self.dst[off .. off + bytes], std.mem.sliceAsBytes(slice));
+            self.cursor = align256(off + bytes);
+            return off;
         }
     };
 
@@ -4898,6 +5102,285 @@ const MetalGgufMacos = struct {
         }
         return true;
     }
+
+    /// Run a 1-pass ragged-batch bidirectional Transformer encoder (RMSNorm + NeoX RoPE + SwiGLU)
+    /// for Panini Sanskrit models on Metal GPU with 0 inter-layer CPU copies and a single `waitUntilCompleted`.
+    /// Performs complete fail-closed host validation before acquiring `self.lock`.
+    pub fn runPaniniEncoderRagged(
+        self: *MetalGgufMacos,
+        x_in: []const f32,
+        x_out: []f32,
+        t_total: usize,
+        seq_offsets: []const u32,
+        seq_lens: []const u32,
+        token_seq_id: []const u32,
+        token_pos: []const u32,
+        cfg: PaniniEncGpuConfig,
+        layers: []const PaniniLayerDesc,
+        final_norm: []const f32,
+        rope_cos: []const f32,
+        rope_sin: []const f32,
+    ) bool {
+        // --- Fail-closed host validation (before lock / GPU dispatch) ---
+        if (t_total == 0 or layers.len == 0) return false;
+        if (seq_offsets.len == 0 or seq_offsets.len != seq_lens.len) return false;
+        if (token_seq_id.len != t_total or token_pos.len != t_total) return false;
+
+        if (!std.math.isFinite(cfg.rms_eps) or cfg.rms_eps <= 0.0) return false;
+        if (cfg.d_model == 0 or cfg.d_ff == 0 or cfg.n_heads == 0 or cfg.max_pos == 0) return false;
+        if (cfg.head_dim == 0 or cfg.head_dim > 256 or (cfg.head_dim & 1) != 0) return false;
+        const hd_prod = std.math.mul(usize, cfg.n_heads, cfg.head_dim) catch return false;
+        if (hd_prod != cfg.d_model) return false;
+        if (cfg.d_model % 4 != 0 or cfg.d_ff % 4 != 0) return false;
+
+        const t_total_u32 = std.math.cast(u32, t_total) orelse return false;
+        const n_seqs_u32 = std.math.cast(u32, seq_offsets.len) orelse return false;
+        const d_model_u32 = std.math.cast(u32, cfg.d_model) orelse return false;
+        _ = std.math.cast(u32, cfg.d_ff) orelse return false;
+        const n_heads_u32 = std.math.cast(u32, cfg.n_heads) orelse return false;
+        const head_dim_u32 = std.math.cast(u32, cfg.head_dim) orelse return false;
+        const max_pos_u32 = std.math.cast(u32, cfg.max_pos) orelse return false;
+
+        const td = std.math.mul(usize, t_total, cfg.d_model) catch return false;
+        const tff = std.math.mul(usize, t_total, cfg.d_ff) catch return false;
+        const td_u32 = std.math.cast(u32, td) orelse return false;
+        const tff_u32 = std.math.cast(u32, tff) orelse return false;
+
+        if (x_in.len < td or x_out.len < td) return false;
+        if (final_norm.len != cfg.d_model) return false;
+
+        const rope_elems = std.math.mul(usize, cfg.max_pos, cfg.head_dim / 2) catch return false;
+        if (rope_cos.len < rope_elems or rope_sin.len < rope_elems) return false;
+
+        for (layers) |l| {
+            if (l.attn_norm.len != cfg.d_model or l.ffn_norm.len != cfg.d_model) return false;
+            if (l.attn_q.out_dim != cfg.d_model or l.attn_q.in_dim != cfg.d_model) return false;
+            if (l.attn_k.out_dim != cfg.d_model or l.attn_k.in_dim != cfg.d_model) return false;
+            if (l.attn_v.out_dim != cfg.d_model or l.attn_v.in_dim != cfg.d_model) return false;
+            if (l.attn_o.out_dim != cfg.d_model or l.attn_o.in_dim != cfg.d_model) return false;
+            if (l.ffn_gate.out_dim != cfg.d_ff or l.ffn_gate.in_dim != cfg.d_model) return false;
+            if (l.ffn_up.out_dim != cfg.d_ff or l.ffn_up.in_dim != cfg.d_model) return false;
+            if (l.ffn_down.out_dim != cfg.d_model or l.ffn_down.in_dim != cfg.d_ff) return false;
+            const weights = [_]WeightDesc{
+                l.attn_q, l.attn_k, l.attn_v, l.attn_o,
+                l.ffn_gate, l.ffn_up, l.ffn_down,
+            };
+            for (weights) |w| {
+                if ((w.kind == .q8_0 or w.kind == .q5_0) and (w.in_dim % 32 != 0)) return false;
+            }
+        }
+
+        // Dense non-overlapping ragged packing invariant (checked in usize without u32 wraparound)
+        var running: usize = 0;
+        for (seq_offsets, seq_lens) |off, len| {
+            if (len == 0) return false;
+            if (@as(usize, off) != running) return false;
+            running = std.math.add(usize, running, @as(usize, len)) catch return false;
+        }
+        if (running != t_total) return false;
+
+        for (0..t_total) |t| {
+            const b: usize = @as(usize, token_seq_id[t]);
+            if (b >= seq_offsets.len) return false;
+            const start: usize = @as(usize, seq_offsets[b]);
+            const end: usize = start + @as(usize, seq_lens[b]);
+            if (t < start or t >= end) return false;
+            if (@as(usize, token_pos[t]) >= cfg.max_pos) return false;
+        }
+
+        const x_bytes = std.math.mul(usize, td, @sizeOf(f32)) catch return false;
+        const tff_raw_bytes = std.math.mul(usize, tff, @sizeOf(f32)) catch return false;
+        const td_bytes = ParamPacker.align256(x_bytes);
+        const tff_bytes = ParamPacker.align256(tff_raw_bytes);
+
+        const off_x: usize = 0;
+        const off_norm: usize = std.math.add(usize, off_x, td_bytes) catch return false;
+        const off_q: usize = std.math.add(usize, off_norm, td_bytes) catch return false;
+        const off_k: usize = std.math.add(usize, off_q, td_bytes) catch return false;
+        const off_v: usize = std.math.add(usize, off_k, td_bytes) catch return false;
+        const off_attn_out: usize = std.math.add(usize, off_v, td_bytes) catch return false;
+        const off_proj: usize = std.math.add(usize, off_attn_out, td_bytes) catch return false;
+        const off_ffn_gate: usize = std.math.add(usize, off_proj, td_bytes) catch return false;
+        const off_ffn_up: usize = std.math.add(usize, off_ffn_gate, tff_bytes) catch return false;
+        const ws_total: usize = std.math.add(usize, off_ffn_up, tff_bytes) catch return false;
+
+        const rope_bytes = std.math.mul(usize, rope_elems, @sizeOf(f32)) catch return false;
+        var p_size: usize = 256; // slot 0 = dummy zero padding for null optional biases
+        p_size = std.math.add(usize, p_size, ParamPacker.align256(final_norm.len * @sizeOf(f32))) catch return false;
+        p_size = std.math.add(usize, p_size, ParamPacker.align256(rope_bytes)) catch return false;
+        p_size = std.math.add(usize, p_size, ParamPacker.align256(rope_bytes)) catch return false;
+        p_size = std.math.add(usize, p_size, ParamPacker.align256(seq_offsets.len * @sizeOf(u32))) catch return false;
+        p_size = std.math.add(usize, p_size, ParamPacker.align256(seq_lens.len * @sizeOf(u32))) catch return false;
+        p_size = std.math.add(usize, p_size, ParamPacker.align256(token_seq_id.len * @sizeOf(u32))) catch return false;
+        p_size = std.math.add(usize, p_size, ParamPacker.align256(token_pos.len * @sizeOf(u32))) catch return false;
+        for (layers) |l| {
+            p_size = std.math.add(usize, p_size, ParamPacker.align256(l.attn_norm.len * @sizeOf(f32))) catch return false;
+            p_size = std.math.add(usize, p_size, ParamPacker.align256(l.ffn_norm.len * @sizeOf(f32))) catch return false;
+        }
+
+        // --- Acquire lock and execute 1-pass CommandBuffer ---
+        self.lock.lock();
+        defer self.lock.unlock();
+
+        const pool = self.objc.autoreleasePoolPush();
+        defer self.objc.autoreleasePoolPop(pool);
+
+        const ws_buf = self.ensureScratch(&self.workspace_buf, &self.workspace_cap, ws_total) orelse return false;
+        const ws_raw = self.bufferContents(ws_buf) orelse return false;
+
+        const params_buf = self.ensureScratch(&self.params_buf, &self.params_cap, p_size) orelse return false;
+        const p_raw = self.bufferContents(params_buf) orelse return false;
+        const p_bytes: [*]u8 = @ptrCast(p_raw);
+        @memset(p_bytes[0..256], 0);
+        var packer = ParamPacker{ .dst = p_bytes, .cursor = 256 };
+
+        const o_final_norm = packer.push(final_norm);
+        const o_rope_cos = packer.push(rope_cos[0..rope_elems]);
+        const o_rope_sin = packer.push(rope_sin[0..rope_elems]);
+        const o_seq_offsets = packer.pushU32(seq_offsets);
+        const o_seq_lens = packer.pushU32(seq_lens);
+        const o_token_seq_id = packer.pushU32(token_seq_id);
+        const o_token_pos = packer.pushU32(token_pos);
+
+        @memcpy(@as([*]u8, @ptrCast(ws_raw))[off_x .. off_x + x_bytes], std.mem.sliceAsBytes(x_in[0..td]));
+
+        var temp_bufs_arr: [512]?*anyopaque = @splat(null);
+        var temp_bufs: []?*anyopaque = &temp_bufs_arr;
+        var temp_count: usize = 0;
+        defer {
+            for (temp_bufs[0..temp_count]) |tb| {
+                if (tb) |b| self.objc.release(b);
+            }
+        }
+
+        const cmd_buf = self.objc.msgSendId(self.command_queue, self.objc.sel_commandBuffer) orelse return false;
+        const enc = self.objc.msgSendId(cmd_buf, self.objc.sel_computeCommandEncoder) orelse return false;
+
+        const rms_p = RmsNormParams{
+            .t_len = t_total_u32,
+            .d_model = d_model_u32,
+            .eps = cfg.rms_eps,
+        };
+        const rope_p = RaggedRopeParams{
+            .t_total = t_total_u32,
+            .n_heads = n_heads_u32,
+            .head_dim = head_dim_u32,
+            .max_pos = max_pos_u32,
+        };
+        const attn_p = RaggedAttnParams{
+            .t_total = t_total_u32,
+            .n_seqs = n_seqs_u32,
+            .n_heads = n_heads_u32,
+            .head_dim = head_dim_u32,
+            .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(cfg.head_dim))),
+        };
+        const swiglu_p = ElemScaleParams{ .n = tff_u32, .scale = 1.0 };
+        const axpy_one_p = ElemScaleParams{ .n = td_u32, .scale = 1.0 };
+
+        const td_tg = (td + 255) / 256;
+        const tff_tg = (tff + 255) / 256;
+
+        for (layers) |l| {
+            const o_attn_norm = packer.push(l.attn_norm);
+            const o_ffn_norm = packer.push(l.ffn_norm);
+
+            // 1. Pre-Attention RMSNorm
+            self.objc.msgSendVoidId(enc, self.objc.sel_setComputePipelineState, self.pipeline_rmsnorm);
+            self.setBuf(enc, ws_buf, off_x, 0);
+            self.setBuf(enc, ws_buf, off_norm, 1);
+            self.setBuf(enc, params_buf, o_attn_norm, 2);
+            self.setBytes(enc, &rms_p, @sizeOf(RmsNormParams), 3);
+            self.dispatchTG(enc, .{ .width = t_total, .height = 1, .depth = 1 }, .{ .width = 32, .height = 1, .depth = 1 });
+
+            // 2. Q / K / V projections (no bias)
+            if (!self.encodeWeightMatMul(enc, l.attn_q, ws_buf, off_norm, off_q, params_buf, 0, false, t_total, &temp_bufs, &temp_count) or
+                !self.encodeWeightMatMul(enc, l.attn_k, ws_buf, off_norm, off_k, params_buf, 0, false, t_total, &temp_bufs, &temp_count) or
+                !self.encodeWeightMatMul(enc, l.attn_v, ws_buf, off_norm, off_v, params_buf, 0, false, t_total, &temp_bufs, &temp_count))
+            {
+                self.objc.msgSendVoid(enc, self.objc.sel_endEncoding);
+                return false;
+            }
+
+            // 3. Ragged NeoX RoPE in-place on Q and K
+            self.objc.msgSendVoidId(enc, self.objc.sel_setComputePipelineState, self.pipeline_rope_ragged);
+            self.setBuf(enc, ws_buf, off_q, 0);
+            self.setBuf(enc, ws_buf, off_k, 1);
+            self.setBuf(enc, params_buf, o_rope_cos, 2);
+            self.setBuf(enc, params_buf, o_rope_sin, 3);
+            self.setBuf(enc, params_buf, o_token_pos, 4);
+            self.setBytes(enc, &rope_p, @sizeOf(RaggedRopeParams), 5);
+            self.dispatchTG(enc, .{ .width = t_total, .height = cfg.n_heads, .depth = 1 }, .{ .width = 32, .height = 1, .depth = 1 });
+
+            // 4. Ragged Bidirectional Multi-Head Self-Attention
+            self.objc.msgSendVoidId(enc, self.objc.sel_setComputePipelineState, self.pipeline_bidir_attn_ragged);
+            self.setBuf(enc, ws_buf, off_q, 0);
+            self.setBuf(enc, ws_buf, off_k, 1);
+            self.setBuf(enc, ws_buf, off_v, 2);
+            self.setBuf(enc, ws_buf, off_attn_out, 3);
+            self.setBuf(enc, params_buf, o_token_seq_id, 4);
+            self.setBuf(enc, params_buf, o_seq_offsets, 5);
+            self.setBuf(enc, params_buf, o_seq_lens, 6);
+            self.setBytes(enc, &attn_p, @sizeOf(RaggedAttnParams), 7);
+            self.dispatchTG(enc, .{ .width = t_total, .height = cfg.n_heads, .depth = 1 }, .{ .width = 32, .height = 1, .depth = 1 });
+
+            // 5. Output projection + residual (+1)
+            if (!self.encodeWeightMatMul(enc, l.attn_o, ws_buf, off_attn_out, off_proj, params_buf, 0, false, t_total, &temp_bufs, &temp_count)) {
+                self.objc.msgSendVoid(enc, self.objc.sel_endEncoding);
+                return false;
+            }
+            self.objc.msgSendVoidId(enc, self.objc.sel_setComputePipelineState, self.pipeline_axpy);
+            self.setBuf(enc, ws_buf, off_x, 0);
+            self.setBuf(enc, ws_buf, off_proj, 1);
+            self.setBytes(enc, &axpy_one_p, @sizeOf(ElemScaleParams), 2);
+            self.dispatchTG(enc, .{ .width = td_tg, .height = 1, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+
+            // 6. Pre-FFN RMSNorm
+            self.objc.msgSendVoidId(enc, self.objc.sel_setComputePipelineState, self.pipeline_rmsnorm);
+            self.setBuf(enc, ws_buf, off_x, 0);
+            self.setBuf(enc, ws_buf, off_norm, 1);
+            self.setBuf(enc, params_buf, o_ffn_norm, 2);
+            self.setBytes(enc, &rms_p, @sizeOf(RmsNormParams), 3);
+            self.dispatchTG(enc, .{ .width = t_total, .height = 1, .depth = 1 }, .{ .width = 32, .height = 1, .depth = 1 });
+
+            // 7. SwiGLU FFN: gate, up -> swiglu_inplace -> down + residual (+1)
+            if (!self.encodeWeightMatMul(enc, l.ffn_gate, ws_buf, off_norm, off_ffn_gate, params_buf, 0, false, t_total, &temp_bufs, &temp_count) or
+                !self.encodeWeightMatMul(enc, l.ffn_up, ws_buf, off_norm, off_ffn_up, params_buf, 0, false, t_total, &temp_bufs, &temp_count))
+            {
+                self.objc.msgSendVoid(enc, self.objc.sel_endEncoding);
+                return false;
+            }
+            self.objc.msgSendVoidId(enc, self.objc.sel_setComputePipelineState, self.pipeline_swiglu);
+            self.setBuf(enc, ws_buf, off_ffn_gate, 0);
+            self.setBuf(enc, ws_buf, off_ffn_up, 1);
+            self.setBytes(enc, &swiglu_p, @sizeOf(ElemScaleParams), 2);
+            self.dispatchTG(enc, .{ .width = tff_tg, .height = 1, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+
+            if (!self.encodeWeightMatMul(enc, l.ffn_down, ws_buf, off_ffn_gate, off_proj, params_buf, 0, false, t_total, &temp_bufs, &temp_count)) {
+                self.objc.msgSendVoid(enc, self.objc.sel_endEncoding);
+                return false;
+            }
+            self.objc.msgSendVoidId(enc, self.objc.sel_setComputePipelineState, self.pipeline_axpy);
+            self.setBuf(enc, ws_buf, off_x, 0);
+            self.setBuf(enc, ws_buf, off_proj, 1);
+            self.setBytes(enc, &axpy_one_p, @sizeOf(ElemScaleParams), 2);
+            self.dispatchTG(enc, .{ .width = td_tg, .height = 1, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+        }
+
+        // Final RMSNorm -> writes into off_norm
+        self.objc.msgSendVoidId(enc, self.objc.sel_setComputePipelineState, self.pipeline_rmsnorm);
+        self.setBuf(enc, ws_buf, off_x, 0);
+        self.setBuf(enc, ws_buf, off_norm, 1);
+        self.setBuf(enc, params_buf, o_final_norm, 2);
+        self.setBytes(enc, &rms_p, @sizeOf(RmsNormParams), 3);
+        self.dispatchTG(enc, .{ .width = t_total, .height = 1, .depth = 1 }, .{ .width = 32, .height = 1, .depth = 1 });
+
+        self.objc.msgSendVoid(enc, self.objc.sel_endEncoding);
+        self.objc.msgSendVoid(cmd_buf, self.objc.sel_commit);
+        self.objc.msgSendVoid(cmd_buf, self.objc.sel_waitUntilCompleted);
+
+        @memcpy(std.mem.sliceAsBytes(x_out[0..td]), @as([*]const u8, @ptrCast(ws_raw))[off_norm .. off_norm + x_bytes]);
+        return true;
+    }
 };
 
 const MetalGgufStub = struct {
@@ -4989,6 +5472,24 @@ const MetalGgufStub = struct {
     }
 
     pub fn runWhisperDecodeStep(_: *MetalGgufStub, _: *const WhisperDecodeCtxImpl, _: usize, _: []const f32, _: usize, _: ?[]f32) bool {
+        return false;
+    }
+
+    pub fn runPaniniEncoderRagged(
+        _: *MetalGgufStub,
+        _: []const f32,
+        _: []f32,
+        _: usize,
+        _: []const u32,
+        _: []const u32,
+        _: []const u32,
+        _: []const u32,
+        _: PaniniEncGpuConfig,
+        _: []const PaniniLayerDesc,
+        _: []const f32,
+        _: []const f32,
+        _: []const f32,
+    ) bool {
         return false;
     }
 };
@@ -5423,5 +5924,773 @@ test "metal_gguf: gguf_argmax_reduce GPU vs CPU parity (edge sizes, negative val
         const gpu_idx = gpu.argmaxF32(logits) orelse return error.MetalArgmaxFailed;
         try std.testing.expectEqual(cpu_best_idx, gpu_idx);
         try std.testing.expectEqual(@as(u32, @intCast(expected)), gpu_idx);
+    }
+}
+
+// ============================================================================
+// Unit Tests: Panini Ragged-Batch Bidirectional Encoder (W17-B)
+// ============================================================================
+
+const PaniniTestWeight = struct {
+    kind: WeightKind,
+    q8_buf: ?[]gguf.BlockQ8_0 = null,
+    f16_buf: ?[]f16 = null,
+    out_dim: usize,
+    in_dim: usize,
+
+    fn init(allocator: std.mem.Allocator, kind: WeightKind, out_dim: usize, in_dim: usize, seed: u64) !PaniniTestWeight {
+        // Keep weights well-scaled (~1/sqrt(in_dim)) to mirror real transformer weights and avoid overflow
+        const scale_base: f32 = 0.6 / @sqrt(@as(f32, @floatFromInt(in_dim)));
+        switch (kind) {
+            .q8_0 => {
+                const n_blocks = in_dim / 32;
+                const buf = try allocator.alloc(gguf.BlockQ8_0, out_dim * n_blocks);
+                for (0..out_dim) |r| {
+                    for (0..n_blocks) |b| {
+                        const h = (r * 31 +% b * 17 +% @as(usize, @truncate(seed)) * 13) % 11;
+                        var blk = gguf.BlockQ8_0{
+                            .d = @floatCast((scale_base / 64.0) * (0.2 + 0.08 * @as(f32, @floatFromInt(h)))),
+                            .qs = undefined,
+                        };
+                        for (0..32) |k| {
+                            const mix = (r * 19 +% b * 29 +% k * 7 +% @as(usize, @truncate(seed)) * 37) % 127;
+                            blk.qs[k] = @intCast(@as(i32, @intCast(mix)) - 63);
+                        }
+                        buf[r * n_blocks + b] = blk;
+                    }
+                }
+                return .{ .kind = .q8_0, .q8_buf = buf, .out_dim = out_dim, .in_dim = in_dim };
+            },
+            .f16 => {
+                const buf = try allocator.alloc(f16, out_dim * in_dim);
+                for (0..out_dim) |r| {
+                    for (0..in_dim) |c| {
+                        const mix = (r * 23 +% c * 11 +% @as(usize, @truncate(seed)) * 41) % 101;
+                        const val = (@as(f32, @floatFromInt(@as(i32, @intCast(mix)) - 50)) / 50.0) * scale_base;
+                        buf[r * in_dim + c] = @floatCast(val);
+                    }
+                }
+                return .{ .kind = .f16, .f16_buf = buf, .out_dim = out_dim, .in_dim = in_dim };
+            },
+            .q5_0 => unreachable,
+        }
+    }
+
+    fn deinit(self: *PaniniTestWeight, allocator: std.mem.Allocator) void {
+        if (self.q8_buf) |b| allocator.free(b);
+        if (self.f16_buf) |b| allocator.free(b);
+    }
+
+    fn desc(self: *const PaniniTestWeight) WeightDesc {
+        return switch (self.kind) {
+            .q8_0 => .{
+                .kind = .q8_0,
+                .ptr = @ptrCast(self.q8_buf.?.ptr),
+                .out_dim = self.out_dim,
+                .in_dim = self.in_dim,
+            },
+            .f16 => .{
+                .kind = .f16,
+                .ptr = @ptrCast(self.f16_buf.?.ptr),
+                .out_dim = self.out_dim,
+                .in_dim = self.in_dim,
+            },
+            .q5_0 => unreachable,
+        };
+    }
+
+    fn matMulCpu(self: *const PaniniTestWeight, y: []f32, x: []const f32, n_tokens: usize) void {
+        switch (self.kind) {
+            .q8_0 => kernels.matMulQ8_0F32Range(
+                self.q8_buf.?.ptr,
+                x.ptr,
+                y.ptr,
+                n_tokens,
+                self.in_dim / 32,
+                self.out_dim,
+                0,
+                self.out_dim,
+            ),
+            .f16 => kernels.matMulF16F32Range(
+                y,
+                self.out_dim,
+                self.f16_buf.?.ptr,
+                x,
+                n_tokens,
+                self.in_dim,
+                0,
+                self.out_dim,
+            ),
+            .q5_0 => unreachable,
+        }
+    }
+};
+
+const PaniniTestLayer = struct {
+    attn_norm: []f32,
+    attn_q: PaniniTestWeight,
+    attn_k: PaniniTestWeight,
+    attn_v: PaniniTestWeight,
+    attn_o: PaniniTestWeight,
+    ffn_norm: []f32,
+    ffn_gate: PaniniTestWeight,
+    ffn_up: PaniniTestWeight,
+    ffn_down: PaniniTestWeight,
+
+    fn init(allocator: std.mem.Allocator, kind: WeightKind, d_model: usize, d_ff: usize, layer_idx: usize) !PaniniTestLayer {
+        const s0: u64 = @intCast(layer_idx * 100 + 1);
+        const attn_norm = try allocator.alloc(f32, d_model);
+        errdefer allocator.free(attn_norm);
+        const ffn_norm = try allocator.alloc(f32, d_model);
+        errdefer allocator.free(ffn_norm);
+        for (0..d_model) |i| {
+            attn_norm[i] = 0.8 + 0.04 * @as(f32, @floatFromInt((i + layer_idx * 3) % 11));
+            ffn_norm[i] = 0.85 + 0.03 * @as(f32, @floatFromInt((i * 5 + layer_idx * 7) % 13));
+        }
+
+        var attn_q = try PaniniTestWeight.init(allocator, kind, d_model, d_model, s0 + 1);
+        errdefer attn_q.deinit(allocator);
+        var attn_k = try PaniniTestWeight.init(allocator, kind, d_model, d_model, s0 + 2);
+        errdefer attn_k.deinit(allocator);
+        var attn_v = try PaniniTestWeight.init(allocator, kind, d_model, d_model, s0 + 3);
+        errdefer attn_v.deinit(allocator);
+        var attn_o = try PaniniTestWeight.init(allocator, kind, d_model, d_model, s0 + 4);
+        errdefer attn_o.deinit(allocator);
+        var ffn_gate = try PaniniTestWeight.init(allocator, kind, d_ff, d_model, s0 + 5);
+        errdefer ffn_gate.deinit(allocator);
+        var ffn_up = try PaniniTestWeight.init(allocator, kind, d_ff, d_model, s0 + 6);
+        errdefer ffn_up.deinit(allocator);
+        var ffn_down = try PaniniTestWeight.init(allocator, kind, d_model, d_ff, s0 + 7);
+        errdefer ffn_down.deinit(allocator);
+
+        return .{
+            .attn_norm = attn_norm,
+            .attn_q = attn_q,
+            .attn_k = attn_k,
+            .attn_v = attn_v,
+            .attn_o = attn_o,
+            .ffn_norm = ffn_norm,
+            .ffn_gate = ffn_gate,
+            .ffn_up = ffn_up,
+            .ffn_down = ffn_down,
+        };
+    }
+
+    fn deinit(self: *PaniniTestLayer, allocator: std.mem.Allocator) void {
+        allocator.free(self.attn_norm);
+        self.attn_q.deinit(allocator);
+        self.attn_k.deinit(allocator);
+        self.attn_v.deinit(allocator);
+        self.attn_o.deinit(allocator);
+        allocator.free(self.ffn_norm);
+        self.ffn_gate.deinit(allocator);
+        self.ffn_up.deinit(allocator);
+        self.ffn_down.deinit(allocator);
+    }
+
+    fn desc(self: *const PaniniTestLayer) PaniniLayerDesc {
+        return .{
+            .attn_norm = self.attn_norm,
+            .attn_q = self.attn_q.desc(),
+            .attn_k = self.attn_k.desc(),
+            .attn_v = self.attn_v.desc(),
+            .attn_o = self.attn_o.desc(),
+            .ffn_norm = self.ffn_norm,
+            .ffn_gate = self.ffn_gate.desc(),
+            .ffn_up = self.ffn_up.desc(),
+            .ffn_down = self.ffn_down.desc(),
+        };
+    }
+};
+
+fn cpuPaniniRmsNormRows(src: []const f32, dst: []f32, weight: []const f32, t_len: usize, d_model: usize, eps: f32) void {
+    for (0..t_len) |t| {
+        const s = src[t * d_model ..][0..d_model];
+        const d = dst[t * d_model ..][0..d_model];
+        var ss: f32 = 0.0;
+        for (s) |v| ss += v * v;
+        const sc: f32 = 1.0 / @sqrt(ss / @as(f32, @floatFromInt(d_model)) + eps);
+        for (0..d_model) |i| d[i] = s[i] * sc * weight[i];
+    }
+}
+
+fn cpuPaniniEncoderRaggedRef(
+    allocator: std.mem.Allocator,
+    x_in: []const f32,
+    x_out: []f32,
+    t_total: usize,
+    seq_offsets: []const u32,
+    seq_lens: []const u32,
+    token_pos: []const u32,
+    cfg: PaniniEncGpuConfig,
+    layers: []const PaniniTestLayer,
+    final_norm: []const f32,
+    rope_cos: []const f32,
+    rope_sin: []const f32,
+) !void {
+    const td = t_total * cfg.d_model;
+    const tff = t_total * cfg.d_ff;
+    const half_d = cfg.head_dim / 2;
+
+    const x = try allocator.alloc(f32, td);
+    defer allocator.free(x);
+    @memcpy(x, x_in[0..td]);
+
+    const norm = try allocator.alloc(f32, td);
+    defer allocator.free(norm);
+    const q = try allocator.alloc(f32, td);
+    defer allocator.free(q);
+    const k = try allocator.alloc(f32, td);
+    defer allocator.free(k);
+    const v = try allocator.alloc(f32, td);
+    defer allocator.free(v);
+    const attn_out = try allocator.alloc(f32, td);
+    defer allocator.free(attn_out);
+    const proj = try allocator.alloc(f32, td);
+    defer allocator.free(proj);
+    const ffn_gate = try allocator.alloc(f32, tff);
+    defer allocator.free(ffn_gate);
+    const ffn_up = try allocator.alloc(f32, tff);
+    defer allocator.free(ffn_up);
+
+    var max_seq_len: usize = 0;
+    for (seq_lens) |sl| max_seq_len = @max(max_seq_len, @as(usize, sl));
+    const scores = try allocator.alloc(f32, max_seq_len);
+    defer allocator.free(scores);
+
+    const attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(cfg.head_dim)));
+
+    for (layers) |*l| {
+        cpuPaniniRmsNormRows(x, norm, l.attn_norm, t_total, cfg.d_model, cfg.rms_eps);
+        l.attn_q.matMulCpu(q, norm, t_total);
+        l.attn_k.matMulCpu(k, norm, t_total);
+        l.attn_v.matMulCpu(v, norm, t_total);
+
+        // NeoX RoPE per token_pos[t]
+        for (0..t_total) |t| {
+            const pos = @as(usize, token_pos[t]);
+            const cos_r = rope_cos[pos * half_d ..][0..half_d];
+            const sin_r = rope_sin[pos * half_d ..][0..half_d];
+            for (0..cfg.n_heads) |h| {
+                const off = t * cfg.d_model + h * cfg.head_dim;
+                for (0..half_d) |i| {
+                    const c = cos_r[i];
+                    const s = sin_r[i];
+                    const q0 = q[off + i];
+                    const q1 = q[off + i + half_d];
+                    q[off + i] = q0 * c - q1 * s;
+                    q[off + i + half_d] = q0 * s + q1 * c;
+                    const k0 = k[off + i];
+                    const k1 = k[off + i + half_d];
+                    k[off + i] = k0 * c - k1 * s;
+                    k[off + i + half_d] = k0 * s + k1 * c;
+                }
+            }
+        }
+
+        // Bidirectional self-attention strictly within each sequence [start, start + len)
+        for (seq_offsets, seq_lens) |off_u, len_u| {
+            const start: usize = @as(usize, off_u);
+            const len: usize = @as(usize, len_u);
+            for (0..len) |qi| {
+                const tq = start + qi;
+                for (0..cfg.n_heads) |h| {
+                    const q_row = q[tq * cfg.d_model + h * cfg.head_dim ..][0..cfg.head_dim];
+                    var max_s: f32 = -std.math.inf(f32);
+                    for (0..len) |ki| {
+                        const tk = start + ki;
+                        const k_row = k[tk * cfg.d_model + h * cfg.head_dim ..][0..cfg.head_dim];
+                        var dot_val: f32 = 0.0;
+                        for (0..cfg.head_dim) |d| dot_val += q_row[d] * k_row[d];
+                        const sc = dot_val * attn_scale;
+                        scores[ki] = sc;
+                        if (sc > max_s) max_s = sc;
+                    }
+                    var sum_exp: f32 = 0.0;
+                    for (0..len) |ki| {
+                        const p = @exp(scores[ki] - max_s);
+                        scores[ki] = p;
+                        sum_exp += p;
+                    }
+                    const inv_sum = 1.0 / sum_exp;
+                    const o_row = attn_out[tq * cfg.d_model + h * cfg.head_dim ..][0..cfg.head_dim];
+                    @memset(o_row, 0.0);
+                    for (0..len) |ki| {
+                        const w_prob = scores[ki] * inv_sum;
+                        const tk = start + ki;
+                        const v_row = v[tk * cfg.d_model + h * cfg.head_dim ..][0..cfg.head_dim];
+                        for (0..cfg.head_dim) |d| o_row[d] += w_prob * v_row[d];
+                    }
+                }
+            }
+        }
+
+        l.attn_o.matMulCpu(proj, attn_out, t_total);
+        for (0..td) |i| x[i] += proj[i];
+
+        cpuPaniniRmsNormRows(x, norm, l.ffn_norm, t_total, cfg.d_model, cfg.rms_eps);
+        l.ffn_gate.matMulCpu(ffn_gate, norm, t_total);
+        l.ffn_up.matMulCpu(ffn_up, norm, t_total);
+        for (0..tff) |i| {
+            const g = ffn_gate[i];
+            ffn_gate[i] = (g / (1.0 + @exp(-g))) * ffn_up[i];
+        }
+        l.ffn_down.matMulCpu(proj, ffn_gate, t_total);
+        for (0..td) |i| x[i] += proj[i];
+    }
+
+    cpuPaniniRmsNormRows(x, x_out[0..td], final_norm, t_total, cfg.d_model, cfg.rms_eps);
+}
+
+fn buildPaniniRopeTables(allocator: std.mem.Allocator, max_pos: usize, head_dim: usize) !struct { cos: []f32, sin: []f32 } {
+    const half_d = head_dim / 2;
+    const cos_buf = try allocator.alloc(f32, max_pos * half_d);
+    errdefer allocator.free(cos_buf);
+    const sin_buf = try allocator.alloc(f32, max_pos * half_d);
+    errdefer allocator.free(sin_buf);
+    for (0..max_pos) |pos| {
+        for (0..half_d) |i| {
+            const exp_val = -2.0 * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(head_dim));
+            const inv_freq = std.math.pow(f64, 10000.0, exp_val);
+            const angle = @as(f64, @floatFromInt(pos)) * inv_freq;
+            cos_buf[pos * half_d + i] = @floatCast(@cos(angle));
+            sin_buf[pos * half_d + i] = @floatCast(@sin(angle));
+        }
+    }
+    return .{ .cos = cos_buf, .sin = sin_buf };
+}
+
+test "metal_gguf: Panini ragged-batch encoder GPU vs CPU parity (4 geometries x Q8_0/F16 + matvec)" {
+    if (builtin.os.tag != .macos or isCpuForcedByEnv()) return;
+    const gpu = global() orelse return error.MetalInitFailed;
+    const allocator = std.testing.allocator;
+
+    const Geom = struct {
+        d_model: usize,
+        n_heads: usize,
+        head_dim: usize,
+        d_ff: usize,
+    };
+    const geoms = [_]Geom{
+        .{ .d_model = 64, .n_heads = 4, .head_dim = 16, .d_ff = 128 },
+        .{ .d_model = 256, .n_heads = 8, .head_dim = 32, .d_ff = 768 },
+        .{ .d_model = 192, .n_heads = 4, .head_dim = 48, .d_ff = 512 },
+        .{ .d_model = 96, .n_heads = 4, .head_dim = 24, .d_ff = 224 },
+    };
+
+    const BatchSpec = struct {
+        offsets: []const u32,
+        lens: []const u32,
+        t_total: usize,
+    };
+    const batches = [_]BatchSpec{
+        // Primary B=3 ragged batch (t_total = 23 >= 8 -> exercises simdgroup_matrix GEMM)
+        .{ .offsets = &[_]u32{ 0, 5, 16 }, .lens = &[_]u32{ 5, 11, 7 }, .t_total = 23 },
+        // Small B=2 ragged batch (t_total = 5 < 8 -> exercises multi-row MatVec path)
+        .{ .offsets = &[_]u32{ 0, 2 }, .lens = &[_]u32{ 2, 3 }, .t_total = 5 },
+    };
+
+    const max_pos: usize = 32;
+    const n_layers: usize = 2;
+
+    for (geoms) |g| {
+        const rope = try buildPaniniRopeTables(allocator, max_pos, g.head_dim);
+        defer allocator.free(rope.cos);
+        defer allocator.free(rope.sin);
+
+        const final_norm = try allocator.alloc(f32, g.d_model);
+        defer allocator.free(final_norm);
+        for (final_norm, 0..) |*v, i| v.* = 0.9 + 0.02 * @as(f32, @floatFromInt(i % 10));
+
+        const cfg = PaniniEncGpuConfig{
+            .d_model = g.d_model,
+            .d_ff = g.d_ff,
+            .n_heads = g.n_heads,
+            .head_dim = g.head_dim,
+            .max_pos = max_pos,
+            .rms_eps = 1e-6,
+        };
+
+        for ([_]WeightKind{ .q8_0, .f16 }) |kind| {
+            var test_layers: [n_layers]PaniniTestLayer = undefined;
+            var init_count: usize = 0;
+            defer for (0..init_count) |li| test_layers[li].deinit(allocator);
+            for (0..n_layers) |li| {
+                test_layers[li] = try PaniniTestLayer.init(allocator, kind, g.d_model, g.d_ff, li);
+                init_count += 1;
+            }
+            var layer_descs: [n_layers]PaniniLayerDesc = undefined;
+            for (0..n_layers) |li| layer_descs[li] = test_layers[li].desc();
+
+            for (batches) |bs| {
+                const td = bs.t_total * g.d_model;
+                const token_seq_id = try allocator.alloc(u32, bs.t_total);
+                defer allocator.free(token_seq_id);
+                const token_pos = try allocator.alloc(u32, bs.t_total);
+                defer allocator.free(token_pos);
+
+                for (bs.offsets, bs.lens, 0..) |off_u, len_u, b| {
+                    const start: usize = @as(usize, off_u);
+                    const len: usize = @as(usize, len_u);
+                    for (0..len) |p| {
+                        token_seq_id[start + p] = @intCast(b);
+                        token_pos[start + p] = @intCast(p);
+                    }
+                }
+
+                const x_in = try allocator.alloc(f32, td);
+                defer allocator.free(x_in);
+                for (x_in, 0..) |*xv, i| {
+                    xv.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 17 + 9) % 97)) - 48)) * 0.04;
+                }
+
+                const out_cpu = try allocator.alloc(f32, td);
+                defer allocator.free(out_cpu);
+                const out_gpu = try allocator.alloc(f32, td);
+                defer allocator.free(out_gpu);
+
+                try cpuPaniniEncoderRaggedRef(
+                    allocator,
+                    x_in,
+                    out_cpu,
+                    bs.t_total,
+                    bs.offsets,
+                    bs.lens,
+                    token_pos,
+                    cfg,
+                    &test_layers,
+                    final_norm,
+                    rope.cos,
+                    rope.sin,
+                );
+
+                try std.testing.expect(gpu.runPaniniEncoderRagged(
+                    x_in,
+                    out_gpu,
+                    bs.t_total,
+                    bs.offsets,
+                    bs.lens,
+                    token_seq_id,
+                    token_pos,
+                    cfg,
+                    &layer_descs,
+                    final_norm,
+                    rope.cos,
+                    rope.sin,
+                ));
+
+                var max_abs_diff: f32 = 0.0;
+                for (out_cpu, out_gpu) |c, gv| {
+                    try std.testing.expect(std.math.isFinite(gv));
+                    const err = @abs(c - gv);
+                    if (err > max_abs_diff) max_abs_diff = err;
+                }
+                try std.testing.expect(max_abs_diff < 1e-3);
+            }
+        }
+    }
+}
+
+test "metal_gguf: Panini ragged-batch encoder 0 cross-sequence leakage (bitwise isolation)" {
+    if (builtin.os.tag != .macos or isCpuForcedByEnv()) return;
+    const gpu = global() orelse return error.MetalInitFailed;
+    const allocator = std.testing.allocator;
+
+    const seq_offsets = [_]u32{ 0, 5, 16 };
+    const seq_lens = [_]u32{ 5, 11, 7 };
+    const t_total: usize = 23;
+    const max_pos: usize = 32;
+    const n_layers: usize = 2;
+
+    var token_seq_id: [t_total]u32 = undefined;
+    var token_pos: [t_total]u32 = undefined;
+    for (seq_offsets, seq_lens, 0..) |off_u, len_u, b| {
+        const start: usize = @as(usize, off_u);
+        const len: usize = @as(usize, len_u);
+        for (0..len) |p| {
+            token_seq_id[start + p] = @intCast(b);
+            token_pos[start + p] = @intCast(p);
+        }
+    }
+
+    const Geom = struct { d_model: usize, n_heads: usize, head_dim: usize, d_ff: usize };
+    const geoms = [_]Geom{
+        .{ .d_model = 192, .n_heads = 4, .head_dim = 48, .d_ff = 512 },
+        .{ .d_model = 96, .n_heads = 4, .head_dim = 24, .d_ff = 224 },
+    };
+
+    for (geoms) |g| {
+        const rope = try buildPaniniRopeTables(allocator, max_pos, g.head_dim);
+        defer allocator.free(rope.cos);
+        defer allocator.free(rope.sin);
+
+        const final_norm = try allocator.alloc(f32, g.d_model);
+        defer allocator.free(final_norm);
+        for (final_norm, 0..) |*v, i| v.* = 1.0 + 0.01 * @as(f32, @floatFromInt(i % 7));
+
+        const cfg = PaniniEncGpuConfig{
+            .d_model = g.d_model,
+            .d_ff = g.d_ff,
+            .n_heads = g.n_heads,
+            .head_dim = g.head_dim,
+            .max_pos = max_pos,
+            .rms_eps = 1e-6,
+        };
+
+        for ([_]WeightKind{ .q8_0, .f16 }) |kind| {
+            var test_layers: [n_layers]PaniniTestLayer = undefined;
+            var init_count: usize = 0;
+            defer for (0..init_count) |li| test_layers[li].deinit(allocator);
+            for (0..n_layers) |li| {
+                test_layers[li] = try PaniniTestLayer.init(allocator, kind, g.d_model, g.d_ff, li + 10);
+                init_count += 1;
+            }
+            var layer_descs: [n_layers]PaniniLayerDesc = undefined;
+            for (0..n_layers) |li| layer_descs[li] = test_layers[li].desc();
+
+            const td = t_total * g.d_model;
+            const x_a = try allocator.alloc(f32, td);
+            defer allocator.free(x_a);
+            const x_b = try allocator.alloc(f32, td);
+            defer allocator.free(x_b);
+            for (x_a, 0..) |*xv, i| {
+                xv.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 29 + 3) % 89)) - 44)) * 0.035;
+            }
+            @memcpy(x_b, x_a);
+            // Heavily perturb sequence b=1 (tokens 5..16) only
+            for (5 * g.d_model .. 16 * g.d_model) |i| {
+                x_b[i] = -7.5 * x_b[i] + 3.25;
+            }
+
+            const out_a = try allocator.alloc(f32, td);
+            defer allocator.free(out_a);
+            const out_b = try allocator.alloc(f32, td);
+            defer allocator.free(out_b);
+
+            try std.testing.expect(gpu.runPaniniEncoderRagged(
+                x_a,
+                out_a,
+                t_total,
+                &seq_offsets,
+                &seq_lens,
+                &token_seq_id,
+                &token_pos,
+                cfg,
+                &layer_descs,
+                final_norm,
+                rope.cos,
+                rope.sin,
+            ));
+            try std.testing.expect(gpu.runPaniniEncoderRagged(
+                x_b,
+                out_b,
+                t_total,
+                &seq_offsets,
+                &seq_lens,
+                &token_seq_id,
+                &token_pos,
+                cfg,
+                &layer_descs,
+                final_norm,
+                rope.cos,
+                rope.sin,
+            ));
+
+            // Every output element must be finite (prevents vacuous NaN == NaN pass)
+            for (out_a) |v| try std.testing.expect(std.math.isFinite(v));
+            for (out_b) |v| try std.testing.expect(std.math.isFinite(v));
+
+            // Sequence b=0 (tokens 0..5) and b=2 (tokens 16..23) must be bitwise identical
+            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(out_a[0 .. 5 * g.d_model]), std.mem.sliceAsBytes(out_b[0 .. 5 * g.d_model]));
+            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(out_a[16 * g.d_model .. 23 * g.d_model]), std.mem.sliceAsBytes(out_b[16 * g.d_model .. 23 * g.d_model]));
+
+            // Sequence b=1 must have changed meaningfully (non-vacuous check)
+            var b1_max_diff: f32 = 0.0;
+            for (5 * g.d_model .. 16 * g.d_model) |i| {
+                const d = @abs(out_a[i] - out_b[i]);
+                if (d > b1_max_diff) b1_max_diff = d;
+            }
+            try std.testing.expect(b1_max_diff > 0.1);
+        }
+    }
+}
+
+test "metal_gguf: Panini ragged-batch encoder fail-closed host validation" {
+    if (builtin.os.tag != .macos or isCpuForcedByEnv()) return;
+    const gpu = global() orelse return error.MetalInitFailed;
+    const allocator = std.testing.allocator;
+
+    const d_model: usize = 64;
+    const d_ff: usize = 128;
+    const n_heads: usize = 4;
+    const head_dim: usize = 16;
+    const max_pos: usize = 16;
+    const t_total: usize = 8;
+
+    const cfg = PaniniEncGpuConfig{
+        .d_model = d_model,
+        .d_ff = d_ff,
+        .n_heads = n_heads,
+        .head_dim = head_dim,
+        .max_pos = max_pos,
+        .rms_eps = 1e-6,
+    };
+
+    var layer = try PaniniTestLayer.init(allocator, .q8_0, d_model, d_ff, 0);
+    defer layer.deinit(allocator);
+    const layers = [_]PaniniLayerDesc{layer.desc()};
+
+    const final_norm = try allocator.alloc(f32, d_model);
+    defer allocator.free(final_norm);
+    @memset(final_norm, 1.0);
+
+    const rope = try buildPaniniRopeTables(allocator, max_pos, head_dim);
+    defer allocator.free(rope.cos);
+    defer allocator.free(rope.sin);
+
+    const x_in = try allocator.alloc(f32, t_total * d_model);
+    defer allocator.free(x_in);
+    @memset(x_in, 0.25);
+
+    const x_out = try allocator.alloc(f32, t_total * d_model);
+    defer allocator.free(x_out);
+    const sentinel: f32 = -123.5;
+    @memset(x_out, sentinel);
+
+    const ok_offsets = [_]u32{ 0, 3 };
+    const ok_lens = [_]u32{ 3, 5 };
+    const ok_seq_id = [_]u32{ 0, 0, 0, 1, 1, 1, 1, 1 };
+    const ok_pos = [_]u32{ 0, 1, 2, 0, 1, 2, 3, 4 };
+
+    // 1. seq_offsets u32 overflow cases (0xFFFF_FFFF + 1 and wraparound sum)
+    try std.testing.expect(!gpu.runPaniniEncoderRagged(x_in, x_out, 1, &[_]u32{0xFFFF_FFFF}, &[_]u32{1}, &[_]u32{0}, &[_]u32{0}, cfg, &layers, final_norm, rope.cos, rope.sin));
+    try std.testing.expect(!gpu.runPaniniEncoderRagged(x_in, x_out, 1, &[_]u32{ 0, 0xFFFF_FFFF }, &[_]u32{ 0xFFFF_FFFF, 2 }, &[_]u32{0}, &[_]u32{0}, cfg, &layers, final_norm, rope.cos, rope.sin));
+    try std.testing.expect(!gpu.runPaniniEncoderRagged(x_in, x_out, 4, &[_]u32{ 0, 5 }, &[_]u32{ 5, 0xFFFF_FFFF }, &[_]u32{ 0, 0, 0, 0 }, &[_]u32{ 0, 1, 2, 3 }, cfg, &layers, final_norm, rope.cos, rope.sin));
+
+    // 2. seq_lens[b] == 0
+    try std.testing.expect(!gpu.runPaniniEncoderRagged(x_in, x_out, t_total, &[_]u32{ 0, 3, 3 }, &[_]u32{ 3, 0, 5 }, &ok_seq_id, &ok_pos, cfg, &layers, final_norm, rope.cos, rope.sin));
+
+    // 3. Gap and overlap in seq_offsets
+    try std.testing.expect(!gpu.runPaniniEncoderRagged(x_in, x_out, t_total, &[_]u32{ 0, 4 }, &[_]u32{ 3, 4 }, &ok_seq_id, &ok_pos, cfg, &layers, final_norm, rope.cos, rope.sin));
+    try std.testing.expect(!gpu.runPaniniEncoderRagged(x_in, x_out, t_total, &[_]u32{ 0, 2 }, &[_]u32{ 3, 5 }, &ok_seq_id, &ok_pos, cfg, &layers, final_norm, rope.cos, rope.sin));
+
+    // 4. Sum of seq_lens != t_total
+    try std.testing.expect(!gpu.runPaniniEncoderRagged(x_in, x_out, t_total, &[_]u32{ 0, 3 }, &[_]u32{ 3, 4 }, &ok_seq_id, &ok_pos, cfg, &layers, final_norm, rope.cos, rope.sin));
+
+    // 5. OOB token_pos >= max_pos
+    var bad_pos = ok_pos;
+    bad_pos[7] = @intCast(max_pos);
+    try std.testing.expect(!gpu.runPaniniEncoderRagged(x_in, x_out, t_total, &ok_offsets, &ok_lens, &ok_seq_id, &bad_pos, cfg, &layers, final_norm, rope.cos, rope.sin));
+
+    // 6. OOB token_seq_id >= n_seqs and cross-sequence mismatch
+    var bad_seq_oob = ok_seq_id;
+    bad_seq_oob[4] = 2;
+    try std.testing.expect(!gpu.runPaniniEncoderRagged(x_in, x_out, t_total, &ok_offsets, &ok_lens, &bad_seq_oob, &ok_pos, cfg, &layers, final_norm, rope.cos, rope.sin));
+    var bad_seq_mis = ok_seq_id;
+    bad_seq_mis[3] = 0; // token 3 belongs to seq 1, not seq 0
+    try std.testing.expect(!gpu.runPaniniEncoderRagged(x_in, x_out, t_total, &ok_offsets, &ok_lens, &bad_seq_mis, &ok_pos, cfg, &layers, final_norm, rope.cos, rope.sin));
+
+    // 7. Invalid rms_eps (<= 0, NaN, Inf)
+    var bad_cfg = cfg;
+    bad_cfg.rms_eps = 0.0;
+    try std.testing.expect(!gpu.runPaniniEncoderRagged(x_in, x_out, t_total, &ok_offsets, &ok_lens, &ok_seq_id, &ok_pos, bad_cfg, &layers, final_norm, rope.cos, rope.sin));
+    bad_cfg.rms_eps = -1e-6;
+    try std.testing.expect(!gpu.runPaniniEncoderRagged(x_in, x_out, t_total, &ok_offsets, &ok_lens, &ok_seq_id, &ok_pos, bad_cfg, &layers, final_norm, rope.cos, rope.sin));
+    bad_cfg.rms_eps = std.math.nan(f32);
+    try std.testing.expect(!gpu.runPaniniEncoderRagged(x_in, x_out, t_total, &ok_offsets, &ok_lens, &ok_seq_id, &ok_pos, bad_cfg, &layers, final_norm, rope.cos, rope.sin));
+    bad_cfg.rms_eps = std.math.inf(f32);
+    try std.testing.expect(!gpu.runPaniniEncoderRagged(x_in, x_out, t_total, &ok_offsets, &ok_lens, &ok_seq_id, &ok_pos, bad_cfg, &layers, final_norm, rope.cos, rope.sin));
+
+    // 8. Empty inputs & mismatched dimensions / buffers
+    try std.testing.expect(!gpu.runPaniniEncoderRagged(x_in, x_out, 0, &ok_offsets, &ok_lens, &[_]u32{}, &[_]u32{}, cfg, &layers, final_norm, rope.cos, rope.sin));
+    try std.testing.expect(!gpu.runPaniniEncoderRagged(x_in, x_out, t_total, &ok_offsets, &ok_lens, &ok_seq_id, &ok_pos, cfg, &[_]PaniniLayerDesc{}, final_norm, rope.cos, rope.sin));
+    try std.testing.expect(!gpu.runPaniniEncoderRagged(x_in[0 .. t_total * d_model - 1], x_out, t_total, &ok_offsets, &ok_lens, &ok_seq_id, &ok_pos, cfg, &layers, final_norm, rope.cos, rope.sin));
+    try std.testing.expect(!gpu.runPaniniEncoderRagged(x_in, x_out[0 .. t_total * d_model - 1], t_total, &ok_offsets, &ok_lens, &ok_seq_id, &ok_pos, cfg, &layers, final_norm, rope.cos, rope.sin));
+    try std.testing.expect(!gpu.runPaniniEncoderRagged(x_in, x_out, t_total, &ok_offsets, &ok_lens, &ok_seq_id, &ok_pos, cfg, &layers, final_norm[0 .. d_model - 1], rope.cos, rope.sin));
+    try std.testing.expect(!gpu.runPaniniEncoderRagged(x_in, x_out, t_total, &ok_offsets, &ok_lens, &ok_seq_id, &ok_pos, cfg, &layers, final_norm, rope.cos[0 .. rope.cos.len - 1], rope.sin));
+
+    // 9. Geometry & layer weight contract violations
+    var bad_geom = cfg;
+    bad_geom.head_dim = 0;
+    try std.testing.expect(!gpu.runPaniniEncoderRagged(x_in, x_out, t_total, &ok_offsets, &ok_lens, &ok_seq_id, &ok_pos, bad_geom, &layers, final_norm, rope.cos, rope.sin));
+    bad_geom = cfg;
+    bad_geom.head_dim = 258;
+    try std.testing.expect(!gpu.runPaniniEncoderRagged(x_in, x_out, t_total, &ok_offsets, &ok_lens, &ok_seq_id, &ok_pos, bad_geom, &layers, final_norm, rope.cos, rope.sin));
+    bad_geom = cfg;
+    bad_geom.n_heads = 2; // n_heads * head_dim = 32 != 64
+    try std.testing.expect(!gpu.runPaniniEncoderRagged(x_in, x_out, t_total, &ok_offsets, &ok_lens, &ok_seq_id, &ok_pos, bad_geom, &layers, final_norm, rope.cos, rope.sin));
+
+    var bad_layer = layers[0];
+    bad_layer.attn_q.out_dim = d_model - 4;
+    try std.testing.expect(!gpu.runPaniniEncoderRagged(x_in, x_out, t_total, &ok_offsets, &ok_lens, &ok_seq_id, &ok_pos, cfg, &[_]PaniniLayerDesc{bad_layer}, final_norm, rope.cos, rope.sin));
+
+    var bad_layer_norm = layers[0];
+    bad_layer_norm.ffn_norm = layers[0].ffn_norm[0 .. d_model - 1];
+    try std.testing.expect(!gpu.runPaniniEncoderRagged(x_in, x_out, t_total, &ok_offsets, &ok_lens, &ok_seq_id, &ok_pos, cfg, &[_]PaniniLayerDesc{bad_layer_norm}, final_norm, rope.cos, rope.sin));
+
+    // Confirm x_out was never mutated by any rejected call
+    for (x_out) |v| try std.testing.expectEqual(sentinel, v);
+}
+
+test "metal_gguf: unregistered heap weight reuse does not hit stale weight_cache" {
+    if (builtin.os.tag != .macos or isCpuForcedByEnv()) return;
+    const gpu = global() orelse return error.MetalInitFailed;
+    const allocator = std.testing.allocator;
+
+    const out_dim: usize = 512;
+    const in_dim: usize = 192;
+    const n_blocks = in_dim / 32;
+    const n_tokens: usize = 16;
+
+    const x = try allocator.alloc(f32, n_tokens * in_dim);
+    defer allocator.free(x);
+    for (x, 0..) |*xv, i| {
+        xv.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 17 + 5) % 89)) - 44)) * 0.03;
+    }
+
+    const y_cpu = try allocator.alloc(f32, n_tokens * out_dim);
+    defer allocator.free(y_cpu);
+    const y_gpu = try allocator.alloc(f32, n_tokens * out_dim);
+    defer allocator.free(y_gpu);
+
+    // Repeatedly alloc (>= 16KB mmap pages), run GPU matmul, and free (DebugAllocator poisons with 0xAA + munmaps).
+    // macOS mmap frequently reuses the same VA across iterations; stale weight_cache entries would read 0xAA poison.
+    for (0..6) |iter| {
+        const w = try allocator.alloc(gguf.BlockQ8_0, out_dim * n_blocks);
+        defer allocator.free(w);
+
+        for (0..out_dim) |r| {
+            for (0..n_blocks) |b| {
+                var blk: gguf.BlockQ8_0 = .{
+                    .d = @floatCast(0.002 * @as(f32, @floatFromInt(((r + b + iter * 5) % 7) + 1))),
+                    .qs = undefined,
+                };
+                for (0..32) |k| {
+                    const v: i32 = @as(i32, @intCast((r * 13 + b * 29 + k * 7 + iter * 41) % 127)) - 63;
+                    blk.qs[k] = @intCast(v);
+                }
+                w[r * n_blocks + b] = blk;
+            }
+        }
+
+        kernels.matMulQ8_0F32Range(w.ptr, x.ptr, y_cpu.ptr, n_tokens, n_blocks, out_dim, 0, out_dim);
+        try std.testing.expect(gpu.matMulQ8_0(y_gpu, w.ptr, x, out_dim, in_dim, n_tokens, null));
+
+        var sum_sq_err: f64 = 0.0;
+        var dot_cg: f64 = 0.0;
+        var norm_c: f64 = 0.0;
+        var norm_g: f64 = 0.0;
+        for (y_cpu, y_gpu) |c, gv| {
+            try std.testing.expect(std.math.isFinite(gv));
+            const diff = @as(f64, c) - @as(f64, gv);
+            sum_sq_err += diff * diff;
+            dot_cg += @as(f64, c) * @as(f64, gv);
+            norm_c += @as(f64, c) * @as(f64, c);
+            norm_g += @as(f64, gv) * @as(f64, gv);
+        }
+        const nrmse = @sqrt(sum_sq_err / (norm_c + 1e-12));
+        const cos_sim = dot_cg / (@sqrt(norm_c * norm_g) + 1e-12);
+        try std.testing.expect(nrmse < 2e-3);
+        try std.testing.expect(cos_sim >= 0.99999);
     }
 }

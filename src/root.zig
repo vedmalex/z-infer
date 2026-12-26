@@ -59,6 +59,10 @@ pub const models = struct {
     pub const mimi = @import("models/mimi.zig");
     pub const pocket_tts = @import("models/pocket_tts.zig");
     pub const openvoice_v2 = @import("models/openvoice_v2.zig");
+    pub const panini_common = @import("models/panini_common.zig");
+    pub const panini_morph = @import("models/panini_morph.zig");
+    pub const panini_phon = @import("models/panini_phon.zig");
+    pub const panini_ctx = @import("models/panini_ctx.zig");
 };
 
 // Convenience top-level re-exports
@@ -112,6 +116,10 @@ pub const f5_tts = models.f5_tts;
 pub const mimi = models.mimi;
 pub const pocket_tts = models.pocket_tts;
 pub const openvoice_v2 = models.openvoice_v2;
+pub const panini_common = models.panini_common;
+pub const panini_morph = models.panini_morph;
+pub const panini_phon = models.panini_phon;
+pub const panini_ctx = models.panini_ctx;
 
 test {
     std.testing.refAllDecls(core.gguf);
@@ -161,4 +169,8 @@ test {
     std.testing.refAllDecls(models.mimi);
     std.testing.refAllDecls(models.pocket_tts);
     std.testing.refAllDecls(models.openvoice_v2);
+    std.testing.refAllDecls(models.panini_common);
+    std.testing.refAllDecls(models.panini_morph);
+    std.testing.refAllDecls(models.panini_phon);
+    std.testing.refAllDecls(models.panini_ctx);
 }
