@@ -94,15 +94,66 @@ pub fn build(b: *std.Build) void {
     });
     const run_aosc_dst = b.addRunArtifact(aosc_dst_exe);
 
+    // Jobs DST module & smoke test
+    const jobs_dst_mod = b.createModule(.{
+        .root_source_file = b.path("src/dst/jobs_sim.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "z_infer", .module = z_infer_mod },
+        },
+    });
+    const jobs_dst_tests = b.addTest(.{
+        .root_module = jobs_dst_mod,
+        .filters = if (test_filter) |f| &.{f} else &.{},
+    });
+    const run_jobs_dst_tests = b.addRunArtifact(jobs_dst_tests);
+
+    const jobs_dst_exe = b.addExecutable(.{
+        .name = "z-infer-jobs-dst",
+        .root_module = jobs_dst_mod,
+    });
+    const run_jobs_dst = b.addRunArtifact(jobs_dst_exe);
+
+    // TTS MLP Reuse DST module & test (Wave 11 Rule 8)
+    const mlp_reuse_mod = b.createModule(.{
+        .root_source_file = b.path("src/models/higgs_tts_mlp_reuse.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const tts_mlp_reuse_dst_mod = b.createModule(.{
+        .root_source_file = b.path("src/dst/tts_mlp_reuse_sim.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "higgs_tts_mlp_reuse", .module = mlp_reuse_mod },
+        },
+    });
+    const tts_mlp_reuse_dst_tests = b.addTest(.{
+        .root_module = tts_mlp_reuse_dst_mod,
+        .filters = if (test_filter) |f| &.{f} else &.{},
+    });
+    const run_tts_mlp_reuse_dst_tests = b.addRunArtifact(tts_mlp_reuse_dst_tests);
+
+    const tts_mlp_reuse_dst_exe = b.addExecutable(.{
+        .name = "z-infer-tts-mlp-reuse-dst",
+        .root_module = tts_mlp_reuse_dst_mod,
+    });
+    const run_tts_mlp_reuse_dst = b.addRunArtifact(tts_mlp_reuse_dst_exe);
+
     const dst_step = b.step("dst", "Run multi-seed DST simulation suite");
     dst_step.dependOn(&run_dst.step);
     dst_step.dependOn(&run_aosc_dst.step);
+    dst_step.dependOn(&run_jobs_dst.step);
+    dst_step.dependOn(&run_tts_mlp_reuse_dst.step);
 
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_lib_tests.step);
     test_step.dependOn(&run_exe_tests.step);
+    test_step.dependOn(&run_tts_mlp_reuse_dst_tests.step);
     test_step.dependOn(&run_dst_tests.step);
     test_step.dependOn(&run_aosc_dst_tests.step);
+    test_step.dependOn(&run_jobs_dst_tests.step);
 
     // Release build: fixed ReleaseSafe + strip + check for build-machine path leaks
     const release_mod = b.createModule(.{

@@ -40,6 +40,7 @@ pub const HttpServer = struct {
     config: ServerConfig,
     scheduler: registry.ModelScheduler,
     jobs_store: jobs.JobsStore,
+    job_exec_lock: registry.SpinFutexLock = .{},
     tts_model: ?higgs_tts_v3.HiggsTtsV3 = null,
     active_conns: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     stopping: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -81,6 +82,35 @@ pub const HttpServer = struct {
         self.scheduler.deinit();
     }
 
+    fn nowSec(self: *const HttpServer) i64 {
+        const ts = std.Io.Clock.real.now(self.io);
+        return @intCast(@divTrunc(ts.nanoseconds, std.time.ns_per_s));
+    }
+
+    fn nowMs(self: *const HttpServer) i64 {
+        const ts = std.Io.Clock.awake.now(self.io);
+        return @intCast(@divTrunc(ts.nanoseconds, std.time.ns_per_ms));
+    }
+
+    fn logInfo(self: *const HttpServer, comptime fmt: []const u8, args: anytype) void {
+        var buf: [1024]u8 = undefined;
+        var w = std.Io.File.stderr().writer(self.io, &buf);
+        w.interface.print("[z-infer] " ++ fmt ++ "\n", args) catch {};
+        w.interface.flush() catch {};
+    }
+
+    const ConnThreadArgs = struct {
+        server: *HttpServer,
+        stream: std.Io.net.Stream,
+    };
+
+    fn handleStreamThunk(args: *ConnThreadArgs) void {
+        const srv = args.server;
+        const st = args.stream;
+        srv.allocator.destroy(args);
+        srv.handleStream(st);
+    }
+
     pub fn serve(self: *HttpServer) !void {
         const addr = try std.Io.net.IpAddress.parse(self.config.host, self.config.port);
         var tcp_server = try addr.listen(self.io, .{ .reuse_address = true });
@@ -92,7 +122,17 @@ pub const HttpServer = struct {
                 if (err == error.Canceled) break;
                 continue;
             };
-            self.handleStream(stream);
+            const args = self.allocator.create(ConnThreadArgs) catch {
+                self.handleStream(stream);
+                continue;
+            };
+            args.* = .{ .server = self, .stream = stream };
+            if (std.Thread.spawn(.{}, handleStreamThunk, .{args})) |th| {
+                th.detach();
+            } else |_| {
+                self.allocator.destroy(args);
+                self.handleStream(stream);
+            }
         }
     }
 
@@ -176,7 +216,7 @@ pub const HttpServer = struct {
                     self.handleGetJobResult(req, job_id, origin_hdr);
                     return;
                 }
-                self.handleGetJob(req, rel, if_none_match, origin_hdr);
+                self.handleGetJob(req, rel, query_str, if_none_match, origin_hdr);
                 return;
             }
             self.sendJsonError(req, .not_found, "NOT_FOUND", "route not found", is_jobs_route, origin_hdr);
@@ -360,8 +400,8 @@ pub const HttpServer = struct {
         const has_diar = self.scheduler.diarize_model_path != null;
         const tail = std.fmt.allocPrint(
             self.allocator,
-            "],\"diarization\":{{\"available\":{}}},\"capabilities\":{{\"jobs\":true,\"vad\":{},\"diarization\":{}}}}}",
-            .{ has_diar, self.scheduler.vad_model_path != null, has_diar },
+            "],\"diarization\":{{\"available\":{}}},\"capabilities\":{{\"resumable_jobs\":true,\"protocol_version\":\"{s}\",\"jobs\":true,\"vad\":{},\"diarization\":{}}}}}",
+            .{ has_diar, jobs.PROTOCOL_VERSION, self.scheduler.vad_model_path != null, has_diar },
         ) catch return;
         defer self.allocator.free(tail);
         out.appendSlice(self.allocator, tail) catch return;
@@ -424,16 +464,106 @@ pub const HttpServer = struct {
         self.sendJson(req, .ok, resp, false, origin_hdr, null, null);
     }
 
-    fn handleListJobs(self: *HttpServer, req: *std.http.Server.Request, query_str: []const u8, origin_hdr: ?[]const u8) void {
-        _ = query_str;
-        const inv = self.jobs_store.debugCheckInvariants();
-        const resp = std.fmt.allocPrint(
+    fn parseOptionalBool(val: ?[]const u8, default_val: bool) bool {
+        const s = val orelse return default_val;
+        const t = std.mem.trim(u8, s, " \r\n\t");
+        if (t.len == 0) return default_val;
+        if (std.ascii.eqlIgnoreCase(t, "true") or std.mem.eql(u8, t, "1") or std.ascii.eqlIgnoreCase(t, "yes")) return true;
+        if (std.ascii.eqlIgnoreCase(t, "false") or std.mem.eql(u8, t, "0") or std.ascii.eqlIgnoreCase(t, "no")) return false;
+        return default_val;
+    }
+
+    fn parseOptionalUsize(val: ?[]const u8) ?usize {
+        const s = val orelse return null;
+        const t = std.mem.trim(u8, s, " \r\n\t");
+        if (t.len == 0) return null;
+        return std.fmt.parseInt(usize, t, 10) catch null;
+    }
+
+    fn getQueryParam(query_str: []const u8, key: []const u8) ?[]const u8 {
+        var it = std.mem.splitScalar(u8, query_str, '&');
+        while (it.next()) |pair| {
+            const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
+            if (std.mem.eql(u8, pair[0..eq], key)) return pair[eq + 1 ..];
+        }
+        return null;
+    }
+
+    fn formatJobSummaryJson(self: *HttpServer, meta: *const jobs.JobMeta, reused: ?bool) ![]u8 {
+        const now = self.nowSec();
+        const elapsed_s: f64 = @floatFromInt(@max(0, (if (meta.status.isTerminal()) meta.updated_at else now) - meta.created_at));
+        var out = std.ArrayListUnmanaged(u8).empty;
+        errdefer out.deinit(self.allocator);
+
+        const base = try std.fmt.allocPrint(
             self.allocator,
-            "{{\"protocol\":\"{s}\",\"jobs\":[],\"active_count\":{d}}}",
-            .{ jobs.PROTOCOL_VERSION, inv.non_terminal_jobs },
-        ) catch return;
-        defer self.allocator.free(resp);
-        self.sendJson(req, .ok, resp, true, origin_hdr, null, null);
+            "{{\"protocol\":\"{s}\",\"job_id\":\"{s}\",\"client_job_id\":\"{s}\",\"status\":\"{s}\",\"stage\":\"{s}\",\"revision\":{d},\"file_sha256\":\"{s}\",\"params_hash\":\"{s}\",\"created_at\":{d},\"updated_at\":{d},\"acked\":{},\"progress\":{{\"percent\":{d:.2},\"chunks_done\":{d},\"chunks_total\":{d},\"elapsed_s\":{d:.2}}}",
+            .{
+                jobs.PROTOCOL_VERSION,
+                meta.job_id,
+                meta.client_job_id orelse "",
+                meta.status.toString(),
+                meta.stage.toString(),
+                meta.revision,
+                meta.file_sha256,
+                meta.params_hash,
+                meta.created_at,
+                meta.updated_at,
+                meta.acked_at != null,
+                meta.progress,
+                meta.chunks_done,
+                meta.chunks_total,
+                elapsed_s,
+            },
+        );
+        defer self.allocator.free(base);
+        try out.appendSlice(self.allocator, base);
+        if (reused) |r| {
+            const rs = try std.fmt.allocPrint(self.allocator, ",\"reused\":{}", .{r});
+            defer self.allocator.free(rs);
+            try out.appendSlice(self.allocator, rs);
+        }
+        if (meta.error_message) |em| {
+            try out.appendSlice(self.allocator, ",\"error\":{\"code\":\"JOB_FAILED\",\"message\":");
+            try appendJsonEscaped(self.allocator, &out, em);
+            try out.appendSlice(self.allocator, ",\"retryable\":true}");
+        }
+        try out.append(self.allocator, '}');
+        return try out.toOwnedSlice(self.allocator);
+    }
+
+    fn handleListJobs(self: *HttpServer, req: *std.http.Server.Request, query_str: []const u8, origin_hdr: ?[]const u8) void {
+        const filter_cid = getQueryParam(query_str, "client_job_id");
+        const filter_sha = getQueryParam(query_str, "file_sha256");
+
+        const snaps = self.jobs_store.listJobSnapshots(self.allocator) catch {
+            self.sendJsonError(req, .internal_server_error, "INTERNAL_ERROR", "failed to list jobs", true, origin_hdr);
+            return;
+        };
+        defer {
+            for (snaps) |*s| s.deinit(self.allocator);
+            self.allocator.free(snaps);
+        }
+
+        var out = std.ArrayListUnmanaged(u8).empty;
+        defer out.deinit(self.allocator);
+        out.appendSlice(self.allocator, "{\"object\":\"list\",\"protocol\":\"stt-jobs/v1\",\"data\":[") catch return;
+        var first = true;
+        for (snaps) |*m| {
+            if (filter_cid) |cid| {
+                if (m.client_job_id == null or !std.mem.eql(u8, m.client_job_id.?, cid)) continue;
+            }
+            if (filter_sha) |sha| {
+                if (!std.ascii.eqlIgnoreCase(m.file_sha256, sha)) continue;
+            }
+            const item = self.formatJobSummaryJson(m, null) catch continue;
+            defer self.allocator.free(item);
+            if (!first) out.append(self.allocator, ',') catch return;
+            first = false;
+            out.appendSlice(self.allocator, item) catch return;
+        }
+        out.appendSlice(self.allocator, "]}") catch return;
+        self.sendJson(req, .ok, out.items, true, origin_hdr, null, null);
     }
 
     fn handleCreateJob(self: *HttpServer, req: *std.http.Server.Request, content_type: ?[]const u8, origin_hdr: ?[]const u8) void {
@@ -476,14 +606,25 @@ pub const HttpServer = struct {
         }
         const model_field = parsed.getField("model") orelse "";
         const lang_field = parsed.getField("language") orelse self.config.default_language;
-        const params_hash = std.fmt.allocPrint(self.allocator, "{s}:{s}", .{ model_field, lang_field }) catch return;
+        const diarize_flag = parseOptionalBool(parsed.getField("diarize"), false);
+        const split_on_spk = parseOptionalBool(parsed.getField("split_on_speaker_change"), true);
+        const min_spk = parseOptionalUsize(parsed.getField("min_speakers"));
+        const max_spk = parseOptionalUsize(parsed.getField("max_speakers"));
+        const auto_start = parseOptionalBool(parsed.getField("auto_start"), true);
+        const params_hash = std.fmt.allocPrint(
+            self.allocator,
+            "{s}:{s}:d={}:s={}:min={d}:max={d}",
+            .{ model_field, lang_field, diarize_flag, split_on_spk, min_spk orelse 0, max_spk orelse 0 },
+        ) catch return;
         defer self.allocator.free(params_hash);
 
+        const now = self.nowSec();
         const res = self.jobs_store.createOrReuseJob(.{
             .client_job_id = client_job_id,
             .file_sha256 = &file.sha256_hex,
             .params_hash = params_hash,
-            .now_sec = 0,
+            .auto_start = auto_start,
+            .now_sec = now,
         }) catch |err| {
             switch (err) {
                 error.JobParamsMismatch => self.sendJsonError(req, .conflict, "JOB_PARAMS_MISMATCH", "client_job_id already exists with different file or params", true, origin_hdr),
@@ -494,27 +635,55 @@ pub const HttpServer = struct {
         };
         defer self.allocator.free(res.job_id);
 
-        const etag = jobs.formatEtag(self.allocator, res.job_id, res.revision) catch return;
+        const job_audio_path = std.fmt.allocPrint(self.allocator, "{s}/{s}/source_upload", .{ self.config.jobs_dir, res.job_id }) catch return;
+        defer self.allocator.free(job_audio_path);
+        if (!res.reused) {
+            std.Io.Dir.cwd().rename(file.temp_path, std.Io.Dir.cwd(), job_audio_path, self.io) catch {};
+        } else {
+            std.Io.Dir.cwd().deleteFile(self.io, file.temp_path) catch {};
+        }
+
+        if (res.status == .queued) {
+            self.spawnJobWorker(res.job_id, model_field, lang_field, parsed.getField("chunk_sec"), diarize_flag, split_on_spk, min_spk, max_spk);
+        }
+
+        var snap = self.jobs_store.getJobSnapshot(res.job_id) orelse {
+            self.sendJsonError(req, .internal_server_error, "INTERNAL_ERROR", "created job snapshot missing", true, origin_hdr);
+            return;
+        };
+        defer snap.deinit(self.allocator);
+
+        const etag = jobs.formatEtag(self.allocator, snap.job_id, snap.revision) catch return;
         defer self.allocator.free(etag);
-        const body = std.fmt.allocPrint(
-            self.allocator,
-            "{{\"protocol\":\"{s}\",\"job_id\":\"{s}\",\"client_job_id\":\"{s}\",\"status\":\"{s}\",\"revision\":{d},\"file_sha256\":\"{s}\",\"reused\":{}}}",
-            .{
-                jobs.PROTOCOL_VERSION,
-                res.job_id,
-                client_job_id,
-                res.status.toString(),
-                res.revision,
-                &file.sha256_hex,
-                res.reused,
-            },
-        ) catch return;
+        const body = self.formatJobSummaryJson(&snap, res.reused) catch return;
         defer self.allocator.free(body);
 
         self.sendJson(req, if (res.reused) .ok else .accepted, body, true, origin_hdr, etag, null);
     }
 
-    fn handleGetJob(self: *HttpServer, req: *std.http.Server.Request, job_id: []const u8, if_none_match: ?[]const u8, origin_hdr: ?[]const u8) void {
+    fn handleGetJob(self: *HttpServer, req: *std.http.Server.Request, job_id: []const u8, query_str: []const u8, if_none_match: ?[]const u8, origin_hdr: ?[]const u8) void {
+        const wait_rev: ?u64 = if (getQueryParam(query_str, "wait_revision")) |wr| (std.fmt.parseInt(u64, wr, 10) catch null) else null;
+        const timeout_s: f64 = blk: {
+            if (getQueryParam(query_str, "timeout_s")) |ts| {
+                const v = std.fmt.parseFloat(f64, ts) catch 25.0;
+                break :blk std.math.clamp(v, 0.05, 25.0);
+            }
+            break :blk 25.0;
+        };
+
+        if (wait_rev) |wr| {
+            self.jobs_store.acquireWaiter() catch {};
+            defer self.jobs_store.releaseWaiter();
+            const deadline_ms = self.nowMs() + @as(i64, @intFromFloat(timeout_s * 1000.0));
+            while (self.nowMs() < deadline_ms and !self.stopping.load(.acquire)) {
+                var cur = self.jobs_store.getJobSnapshot(job_id) orelse break;
+                const done_wait = cur.revision > wr or cur.status.isTerminal();
+                cur.deinit(self.allocator);
+                if (done_wait) break;
+                self.io.sleep(.fromMilliseconds(100), .awake) catch break;
+            }
+        }
+
         var meta = self.jobs_store.getJobSnapshot(job_id) orelse {
             self.sendJsonError(req, .not_found, "JOB_NOT_FOUND", "job not found", true, origin_hdr);
             return;
@@ -531,22 +700,7 @@ pub const HttpServer = struct {
             }
         }
 
-        const body = std.fmt.allocPrint(
-            self.allocator,
-            "{{\"protocol\":\"{s}\",\"job_id\":\"{s}\",\"client_job_id\":\"{s}\",\"status\":\"{s}\",\"stage\":\"{s}\",\"progress\":{d:.2},\"revision\":{d},\"file_sha256\":\"{s}\",\"chunks_done\":{d},\"chunks_total\":{d}}}",
-            .{
-                jobs.PROTOCOL_VERSION,
-                meta.job_id,
-                meta.client_job_id orelse "",
-                meta.status.toString(),
-                meta.stage.toString(),
-                meta.progress,
-                meta.revision,
-                meta.file_sha256,
-                meta.chunks_done,
-                meta.chunks_total,
-            },
-        ) catch return;
+        const body = self.formatJobSummaryJson(&meta, null) catch return;
         defer self.allocator.free(body);
         self.sendJson(req, .ok, body, true, origin_hdr, etag, null);
     }
@@ -570,7 +724,14 @@ pub const HttpServer = struct {
             self.sendJsonError(req, .conflict, "JOB_NOT_COMPLETED", "job has not completed yet", true, origin_hdr);
             return;
         }
-        self.sendJson(req, .ok, "{\"text\":\"\",\"segments\":[],\"words_source\":\"none\"}", true, origin_hdr, null, null);
+        const result_path = std.fmt.allocPrint(self.allocator, "{s}/{s}/result.json", .{ self.config.jobs_dir, job_id }) catch return;
+        defer self.allocator.free(result_path);
+        const result_body = std.Io.Dir.cwd().readFileAlloc(self.io, result_path, self.allocator, std.Io.Limit.limited(64 * 1024 * 1024)) catch {
+            self.sendJsonError(req, .internal_server_error, "RESULT_MISSING", "completed job result.json not found", true, origin_hdr);
+            return;
+        };
+        defer self.allocator.free(result_body);
+        self.sendJson(req, .ok, result_body, true, origin_hdr, null, null);
     }
 
     fn handleJobAction(self: *HttpServer, req: *std.http.Server.Request, rel: []const u8, origin_hdr: ?[]const u8) void {
@@ -581,23 +742,25 @@ pub const HttpServer = struct {
         const job_id = rel[0..slash];
         const action = rel[slash + 1 ..];
 
+        const now = self.nowSec();
         if (std.mem.eql(u8, action, "pause")) {
-            _ = self.jobs_store.pause(job_id, 0) catch {
+            _ = self.jobs_store.pause(job_id, now) catch {
                 self.sendJsonError(req, .not_found, "JOB_NOT_FOUND", "job not found", true, origin_hdr);
                 return;
             };
         } else if (std.mem.eql(u8, action, "resume")) {
-            _ = self.jobs_store.@"resume"(job_id, 0) catch {
+            _ = self.jobs_store.@"resume"(job_id, now) catch {
                 self.sendJsonError(req, .conflict, "JOB_NOT_RETRYABLE", "job cannot be resumed", true, origin_hdr);
                 return;
             };
+            self.spawnJobWorker(job_id, "", self.config.default_language, null, false, true, null, null);
         } else if (std.mem.eql(u8, action, "cancel")) {
-            _ = self.jobs_store.cancel(job_id, 0) catch {
+            _ = self.jobs_store.cancel(job_id, now) catch {
                 self.sendJsonError(req, .not_found, "JOB_NOT_FOUND", "job not found", true, origin_hdr);
                 return;
             };
         } else if (std.mem.eql(u8, action, "ack")) {
-            _ = self.jobs_store.ack(job_id, 0) catch {
+            _ = self.jobs_store.ack(job_id, now) catch {
                 self.sendJsonError(req, .not_found, "JOB_NOT_FOUND", "job not found", true, origin_hdr);
                 return;
             };
@@ -609,7 +772,7 @@ pub const HttpServer = struct {
             self.sendJsonError(req, .not_found, "NOT_FOUND", "unknown job action", true, origin_hdr);
             return;
         }
-        self.handleGetJob(req, job_id, null, origin_hdr);
+        self.handleGetJob(req, job_id, "", null, origin_hdr);
     }
 
     fn handleTranscribe(self: *HttpServer, req: *std.http.Server.Request, content_type: ?[]const u8, origin_hdr: ?[]const u8) void {
@@ -660,7 +823,7 @@ pub const HttpServer = struct {
             break :blk 30.0;
         };
 
-        const chunks = chunking.splitAudioByEnergy(self.allocator, pcm_16k, 16000, chunk_sec, @min(12.0, chunk_sec * 0.4), 0.35) catch {
+        const chunks = self.splitChunksSmart(pcm_16k, chunk_sec, spec.format != .whisper_ggml) catch {
             self.sendJsonError(req, .internal_server_error, "CHUNKING_FAILED", "failed to split audio into chunks", false, origin_hdr);
             return;
         };
@@ -677,45 +840,424 @@ pub const HttpServer = struct {
         defer full_text.deinit(self.allocator);
         var words_source: registry.WordsSource = .none;
 
-        for (chunks) |ch| {
-            const slice = pcm_16k[ch.start_sample..ch.end_sample];
-            if (chunking.isDeadSilence(slice)) {
-                skipped_silence.append(self.allocator, .{ .start_s = ch.start_s, .end_s = ch.end_s }) catch {};
-                continue;
-            }
-            var res = self.scheduler.transcribeChunk(self.allocator, spec, slice, lang, ch.start_s, ch.end_s) catch |err| {
-                if (err == error.ModelBusy) {
-                    self.sendJsonError(req, .service_unavailable, "MODEL_BUSY", "model engine is busy", false, origin_hdr);
-                    return;
+        const max_batch: usize = if (registry.ModelScheduler.supportsBatchTranscribe(spec)) registry.COHERE_MAX_BATCH_CHUNKS else 1;
+        var idx: usize = 0;
+        while (idx < chunks.len) {
+            const batch_end = @min(idx + max_batch, chunks.len);
+            const batch_count = batch_end - idx;
+
+            var is_silent: [registry.COHERE_MAX_BATCH_CHUNKS]bool = @splat(false);
+            var active_inputs: [registry.COHERE_MAX_BATCH_CHUNKS]registry.ChunkInput = undefined;
+            var active_n: usize = 0;
+
+            for (0..batch_count) |bi| {
+                const ch = chunks[idx + bi];
+                const slice = pcm_16k[ch.start_sample..ch.end_sample];
+                if (chunking.isDeadSilence(slice)) {
+                    is_silent[bi] = true;
+                } else {
+                    active_inputs[active_n] = .{
+                        .pcm_16k = slice,
+                        .start_s = ch.start_s,
+                        .end_s = ch.end_s,
+                    };
+                    active_n += 1;
                 }
-                self.sendJsonError(req, .internal_server_error, "TRANSCRIBE_FAILED", "transcription failed", false, origin_hdr);
-                return;
+            }
+
+            var batch_results: ?[]registry.ChunkTranscribeResult = null;
+            defer if (batch_results) |br| {
+                for (br) |*r| r.deinit(self.allocator);
+                self.allocator.free(br);
             };
-            if (res.words_source != .none) words_source = res.words_source;
-            for (res.segments) |seg| {
-                var cloned = seg.clone(self.allocator, all_segments.items.len) catch continue;
-                if (cloned.text.len > 0) {
-                    if (full_text.items.len > 0) full_text.append(self.allocator, ' ') catch {};
-                    full_text.appendSlice(self.allocator, cloned.text) catch {};
-                }
-                all_segments.append(self.allocator, cloned) catch cloned.deinit(self.allocator);
+            if (active_n > 0) {
+                batch_results = self.scheduler.transcribeChunksBatch(self.allocator, spec, active_inputs[0..active_n], lang) catch |err| {
+                    if (err == error.ModelBusy) {
+                        self.sendJsonError(req, .service_unavailable, "MODEL_BUSY", "model engine is busy", false, origin_hdr);
+                        return;
+                    }
+                    self.sendJsonError(req, .internal_server_error, "TRANSCRIBE_FAILED", "transcription failed", false, origin_hdr);
+                    return;
+                };
             }
-            res.deinit(self.allocator);
+
+            var active_cursor: usize = 0;
+            for (0..batch_count) |bi| {
+                const ch = chunks[idx + bi];
+                if (is_silent[bi]) {
+                    skipped_silence.append(self.allocator, .{ .start_s = ch.start_s, .end_s = ch.end_s }) catch {};
+                    continue;
+                }
+                const res = batch_results.?[active_cursor];
+                active_cursor += 1;
+                if (res.words_source != .none) words_source = res.words_source;
+                for (res.segments) |seg| {
+                    var cloned = seg.clone(self.allocator, all_segments.items.len) catch continue;
+                    if (cloned.text.len > 0) {
+                        if (full_text.items.len > 0) full_text.append(self.allocator, ' ') catch {};
+                        full_text.appendSlice(self.allocator, cloned.text) catch {};
+                    }
+                    all_segments.append(self.allocator, cloned) catch cloned.deinit(self.allocator);
+                }
+            }
+            idx = batch_end;
         }
 
+        const t0_ms = self.nowMs();
+        const diarize_flag = parseOptionalBool(parsed.getField("diarize"), false);
+        const split_on_spk = parseOptionalBool(parsed.getField("split_on_speaker_change"), true);
+        const min_spk = parseOptionalUsize(parsed.getField("min_speakers"));
+        const max_spk = parseOptionalUsize(parsed.getField("max_speakers"));
+
+        self.logInfo("[sync] model={s} lang={s} diarize={} stage=preparing", .{ spec.id, lang, diarize_flag });
+        var align_res: ?diarize_align.AlignResult = null;
+        defer if (align_res) |*ar| ar.deinit(self.allocator);
+        var diar_raw: ?[]diarize_align.DiarSegment = null;
+        defer if (diar_raw) |dr| {
+            for (dr) |s| self.allocator.free(s.speaker_id);
+            self.allocator.free(dr);
+        };
+
+        if (diarize_flag and self.scheduler.diarize_model_path != null) {
+            self.logInfo("[sync] stage=diarization", .{});
+            if (self.scheduler.runDiarization(self.allocator, pcm_16k)) |dr| {
+                diar_raw = dr;
+                if (diarize_align.alignAndAnnotateSegments(self.allocator, all_segments.items, dr, split_on_spk, min_spk, max_spk)) |ar| {
+                    align_res = ar;
+                } else |_| {}
+            } else |_| {}
+        }
+
+        const elapsed_s = @as(f64, @floatFromInt(@max(0, self.nowMs() - t0_ms))) / 1000.0;
+        self.logInfo("[sync] done chunks={d} elapsed={d:.2}s", .{ chunks.len, elapsed_s });
+        const final_segs = if (align_res) |ar| ar.segments else all_segments.items;
         const resp = self.formatTranscriptionJson(
             full_text.items,
-            all_segments.items,
+            final_segs,
             skipped_silence.items,
             chunks.len,
             spec.id,
             words_source,
+            elapsed_s,
+            diarize_flag and align_res != null,
+            if (align_res) |ar| ar.speakers else &.{},
+            if (diar_raw) |dr| dr else &.{},
+            if (align_res) |ar| ar.warnings else &.{},
         ) catch {
             self.sendJsonError(req, .internal_server_error, "SERIALIZE_FAILED", "failed to format JSON response", false, origin_hdr);
             return;
         };
         defer self.allocator.free(resp);
         self.sendJson(req, .ok, resp, false, origin_hdr, null, null);
+    }
+
+    const JobWorkerArgs = struct {
+        server: *HttpServer,
+        job_id: []u8,
+        model: []u8,
+        language: []u8,
+        chunk_sec: f64,
+        diarize: bool,
+        split_on_speaker_change: bool,
+        min_speakers: ?usize,
+        max_speakers: ?usize,
+
+        fn deinit(self: *JobWorkerArgs, allocator: std.mem.Allocator) void {
+            allocator.free(self.job_id);
+            allocator.free(self.model);
+            allocator.free(self.language);
+        }
+    };
+
+    fn spawnJobWorker(
+        self: *HttpServer,
+        job_id: []const u8,
+        model: []const u8,
+        language: []const u8,
+        chunk_sec_str: ?[]const u8,
+        diarize: bool,
+        split_on_speaker_change: bool,
+        min_speakers: ?usize,
+        max_speakers: ?usize,
+    ) void {
+        const chunk_sec: f64 = if (chunk_sec_str) |cs| (std.fmt.parseFloat(f64, cs) catch 30.0) else 30.0;
+        const args = self.allocator.create(JobWorkerArgs) catch return;
+        args.* = .{
+            .server = self,
+            .job_id = self.allocator.dupe(u8, job_id) catch {
+                self.allocator.destroy(args);
+                return;
+            },
+            .model = self.allocator.dupe(u8, model) catch {
+                self.allocator.free(args.job_id);
+                self.allocator.destroy(args);
+                return;
+            },
+            .language = self.allocator.dupe(u8, language) catch {
+                self.allocator.free(args.job_id);
+                self.allocator.free(args.model);
+                self.allocator.destroy(args);
+                return;
+            },
+            .chunk_sec = chunk_sec,
+            .diarize = diarize,
+            .split_on_speaker_change = split_on_speaker_change,
+            .min_speakers = min_speakers,
+            .max_speakers = max_speakers,
+        };
+        const thread = std.Thread.spawn(.{}, runJobWorker, .{args}) catch {
+            args.deinit(self.allocator);
+            self.allocator.destroy(args);
+            return;
+        };
+        thread.detach();
+    }
+
+    fn runJobWorker(args: *JobWorkerArgs) void {
+        const self = args.server;
+        defer {
+            args.deinit(self.allocator);
+            self.allocator.destroy(args);
+        }
+
+        // Execute jobs strictly one at a time (FIFO) so two jobs with different models
+        // never thrash/reload weights round-robin on every chunk.
+        self.job_exec_lock.lock(self.io);
+        defer self.job_exec_lock.unlock(self.io);
+
+        const t0_ms = self.nowMs();
+
+        self.jobs_store.startJob(args.job_id, self.nowSec()) catch return;
+        self.logInfo("[job {s}] stage=preparing (decoding/ffmpeg)", .{args.job_id});
+
+        const spec = self.scheduler.resolveModel(if (args.model.len > 0) args.model else null) orelse {
+            self.jobs_store.failJob(args.job_id, "no STT model loaded", self.nowSec()) catch {};
+            return;
+        };
+
+        const audio_path = std.fmt.allocPrint(self.allocator, "{s}/{s}/source_upload", .{ self.config.jobs_dir, args.job_id }) catch return;
+        defer self.allocator.free(audio_path);
+
+        const pcm_16k = self.decodeAudioTo16k(audio_path) catch {
+            self.jobs_store.failJob(args.job_id, "failed to decode audio (WAV/ffmpeg)", self.nowSec()) catch {};
+            return;
+        };
+        defer self.allocator.free(pcm_16k);
+
+        const audio_dur_s = @as(f64, @floatFromInt(pcm_16k.len)) / 16000.0;
+        const max_c: f64 = if (spec.format == .whisper_ggml) 30.0 else 60.0;
+        const eff_chunk = std.math.clamp(args.chunk_sec, 1.0, max_c);
+        const chunks = self.splitChunksSmart(pcm_16k, eff_chunk, spec.format != .whisper_ggml) catch {
+            self.jobs_store.failJob(args.job_id, "failed to split audio into chunks", self.nowSec()) catch {};
+            return;
+        };
+        defer self.allocator.free(chunks);
+
+        var prior = self.jobs_store.repairAndLoadNdjson(self.allocator, args.job_id) catch std.ArrayList(jobs.AsrChunkRecord).empty;
+        defer {
+            for (prior.items) |*r| r.deinit(self.allocator);
+            prior.deinit(self.allocator);
+        }
+
+        const asr_weight: f64 = if (args.diarize) 80.0 else 95.0;
+        const total_u32: u32 = @intCast(chunks.len);
+        var done_u32: u32 = @intCast(@min(prior.items.len, chunks.len));
+        const init_pct: f64 = if (chunks.len > 0) (@as(f64, @floatFromInt(done_u32)) / @as(f64, @floatFromInt(chunks.len))) * asr_weight else asr_weight;
+        self.jobs_store.updateProgress(args.job_id, .asr, init_pct, done_u32, total_u32, self.nowSec()) catch {};
+        self.logInfo("[job {s}] stage=asr model={s} audio={d:.1}s chunks={d} resumed={d} diarize={}", .{ args.job_id, spec.id, audio_dur_s, chunks.len, done_u32, args.diarize });
+
+        var all_segments = std.ArrayListUnmanaged(chunking.Segment).empty;
+        defer {
+            for (all_segments.items) |*s| s.deinit(self.allocator);
+            all_segments.deinit(self.allocator);
+        }
+        var full_text = std.ArrayListUnmanaged(u8).empty;
+        defer full_text.deinit(self.allocator);
+        var skipped_silence = std.ArrayListUnmanaged(chunking.SilenceRange).empty;
+        defer skipped_silence.deinit(self.allocator);
+        var words_source: registry.WordsSource = .estimated;
+
+        for (prior.items) |rec| {
+            if (rec.text.len > 0) {
+                if (full_text.items.len > 0) full_text.append(self.allocator, ' ') catch {};
+                full_text.appendSlice(self.allocator, rec.text) catch {};
+                all_segments.append(self.allocator, .{
+                    .id = all_segments.items.len,
+                    .start = rec.start_s,
+                    .end = rec.end_s,
+                    .text = self.allocator.dupe(u8, rec.text) catch continue,
+                }) catch {};
+            }
+        }
+
+        const max_batch: usize = if (registry.ModelScheduler.supportsBatchTranscribe(spec)) registry.COHERE_MAX_BATCH_CHUNKS else 1;
+        var idx: usize = @min(prior.items.len, chunks.len);
+        while (idx < chunks.len) {
+            if (self.jobs_store.getJobSnapshot(args.job_id)) |snap_val| {
+                var snap = snap_val;
+                defer snap.deinit(self.allocator);
+                if (snap.status == .paused or snap.status == .canceled or snap.status == .failed) return;
+            }
+
+            const batch_end = @min(idx + max_batch, chunks.len);
+            const batch_count = batch_end - idx;
+            const b_t0 = self.nowMs();
+
+            var is_silent: [registry.COHERE_MAX_BATCH_CHUNKS]bool = @splat(false);
+            var active_inputs: [registry.COHERE_MAX_BATCH_CHUNKS]registry.ChunkInput = undefined;
+            var active_n: usize = 0;
+            var batch_audio_dur_s: f64 = 0.0;
+
+            for (0..batch_count) |bi| {
+                const ch = chunks[idx + bi];
+                batch_audio_dur_s += @max(0.0, ch.end_s - ch.start_s);
+                const slice = pcm_16k[ch.start_sample..ch.end_sample];
+                if (chunking.isDeadSilence(slice)) {
+                    is_silent[bi] = true;
+                } else {
+                    active_inputs[active_n] = .{
+                        .pcm_16k = slice,
+                        .start_s = ch.start_s,
+                        .end_s = ch.end_s,
+                    };
+                    active_n += 1;
+                }
+            }
+
+            var batch_results: ?[]registry.ChunkTranscribeResult = null;
+            defer if (batch_results) |br| {
+                for (br) |*r| r.deinit(self.allocator);
+                self.allocator.free(br);
+            };
+            if (active_n > 0) {
+                batch_results = self.scheduler.transcribeChunksBatch(self.allocator, spec, active_inputs[0..active_n], args.language) catch {
+                    self.jobs_store.failJob(args.job_id, "transcription failed on chunk", self.nowSec()) catch {};
+                    return;
+                };
+            }
+
+            var active_cursor: usize = 0;
+            for (0..batch_count) |bi| {
+                const chunk_idx = idx + bi;
+                const ch = chunks[chunk_idx];
+                var chunk_text = std.ArrayListUnmanaged(u8).empty;
+                defer chunk_text.deinit(self.allocator);
+
+                if (is_silent[bi]) {
+                    skipped_silence.append(self.allocator, .{ .start_s = ch.start_s, .end_s = ch.end_s }) catch {};
+                } else {
+                    const res = batch_results.?[active_cursor];
+                    active_cursor += 1;
+                    if (res.words_source != .none) words_source = res.words_source;
+                    for (res.segments) |seg| {
+                        var cloned = seg.clone(self.allocator, all_segments.items.len) catch continue;
+                        if (cloned.text.len > 0) {
+                            if (chunk_text.items.len > 0) chunk_text.append(self.allocator, ' ') catch {};
+                            chunk_text.appendSlice(self.allocator, cloned.text) catch {};
+                            if (full_text.items.len > 0) full_text.append(self.allocator, ' ') catch {};
+                            full_text.appendSlice(self.allocator, cloned.text) catch {};
+                        }
+                        all_segments.append(self.allocator, cloned) catch cloned.deinit(self.allocator);
+                    }
+                }
+
+                self.jobs_store.appendAsrChunk(args.job_id, .{
+                    .chunk_index = @intCast(chunk_idx),
+                    .start_s = ch.start_s,
+                    .end_s = ch.end_s,
+                    .text = chunk_text.items,
+                }) catch {};
+
+                done_u32 += 1;
+            }
+
+            const b_elapsed_s = @as(f64, @floatFromInt(@max(1, self.nowMs() - b_t0))) / 1000.0;
+            const rtf = b_elapsed_s / @max(0.1, batch_audio_dur_s);
+            const avg_chunk_s = b_elapsed_s / @as(f64, @floatFromInt(batch_count));
+            const rem_chunks = chunks.len - done_u32;
+            const eta_s = @as(f64, @floatFromInt(rem_chunks)) * avg_chunk_s;
+            const pct = (@as(f64, @floatFromInt(done_u32)) / @as(f64, @floatFromInt(chunks.len))) * asr_weight;
+            self.jobs_store.updateProgress(args.job_id, .asr, pct, done_u32, total_u32, self.nowSec()) catch {};
+            if (batch_count > 1) {
+                self.logInfo("[job {s}] batch {d}/{d} (B={d}, {d:.1}s, RTF={d:.2}x, ETA={d:.0}s, {d:.0}%)", .{ args.job_id, done_u32, total_u32, batch_count, b_elapsed_s, rtf, eta_s, pct });
+            } else {
+                self.logInfo("[job {s}] chunk {d}/{d} ({d:.1}s, RTF={d:.2}x, ETA={d:.0}s, {d:.0}%)", .{ args.job_id, done_u32, total_u32, b_elapsed_s, rtf, eta_s, pct });
+            }
+
+            idx = batch_end;
+        }
+
+        var align_res: ?diarize_align.AlignResult = null;
+        defer if (align_res) |*ar| ar.deinit(self.allocator);
+        var diar_raw: ?[]diarize_align.DiarSegment = null;
+        defer if (diar_raw) |dr| {
+            for (dr) |s| self.allocator.free(s.speaker_id);
+            self.allocator.free(dr);
+        };
+
+        if (args.diarize and self.scheduler.diarize_model_path != null) {
+            self.jobs_store.updateProgress(args.job_id, .diarization, 85.0, done_u32, total_u32, self.nowSec()) catch {};
+            self.logInfo("[job {s}] stage=diarization (Nemotron-3-Diarization)", .{args.job_id});
+            if (self.scheduler.runDiarization(self.allocator, pcm_16k)) |dr| {
+                diar_raw = dr;
+                if (diarize_align.alignAndAnnotateSegments(self.allocator, all_segments.items, dr, args.split_on_speaker_change, args.min_speakers, args.max_speakers)) |ar| {
+                    align_res = ar;
+                } else |_| {}
+            } else |_| {}
+        }
+
+        const total_elapsed_s = @as(f64, @floatFromInt(@max(0, self.nowMs() - t0_ms))) / 1000.0;
+        const final_segs = if (align_res) |ar| ar.segments else all_segments.items;
+        const resp = self.formatTranscriptionJson(
+            full_text.items,
+            final_segs,
+            skipped_silence.items,
+            chunks.len,
+            spec.id,
+            words_source,
+            total_elapsed_s,
+            args.diarize and align_res != null,
+            if (align_res) |ar| ar.speakers else &.{},
+            if (diar_raw) |dr| dr else &.{},
+            if (align_res) |ar| ar.warnings else &.{},
+        ) catch {
+            self.jobs_store.failJob(args.job_id, "failed to serialize result.json", self.nowSec()) catch {};
+            return;
+        };
+        defer self.allocator.free(resp);
+
+        const result_path = std.fmt.allocPrint(self.allocator, "{s}/{s}/result.json", .{ self.config.jobs_dir, args.job_id }) catch return;
+        defer self.allocator.free(result_path);
+        const rf = std.Io.Dir.cwd().createFile(self.io, result_path, .{ .truncate = true }) catch {
+            self.jobs_store.failJob(args.job_id, "failed to write result.json", self.nowSec()) catch {};
+            return;
+        };
+        defer rf.close(self.io);
+        var wbuf: [4096]u8 = undefined;
+        var w = rf.writer(self.io, &wbuf);
+        w.interface.writeAll(resp) catch {};
+        w.interface.flush() catch {};
+
+        self.jobs_store.completeJob(args.job_id, self.nowSec()) catch {};
+        self.logInfo("[job {s}] stage=done total={d:.1}s", .{ args.job_id, total_elapsed_s });
+    }
+
+    fn splitChunksSmart(self: *HttpServer, pcm_16k: []const f32, max_chunk_sec: f64, prefer_vad: bool) ![]chunking.ChunkRange {
+        if (prefer_vad and self.scheduler.vad_model_path != null) {
+            if (self.scheduler.runVad(self.allocator, pcm_16k, 0.35)) |vad_segs| {
+                defer self.allocator.free(vad_segs);
+                if (vad_segs.len > 0) {
+                    const vad_cap = @min(max_chunk_sec, 12.0);
+                    const vad_chunks = try chunking.splitAudioByVadSegments(self.allocator, vad_segs, pcm_16k.len, 16000, vad_cap);
+                    if (vad_chunks.len > 0) {
+                        self.logInfo("chunking: Silero VAD active ({d} speech segments -> {d} chunks <= {d:.0}s)", .{ vad_segs.len, vad_chunks.len, vad_cap });
+                        return vad_chunks;
+                    }
+                    self.allocator.free(vad_chunks);
+                }
+            } else |_| {}
+        }
+        return try chunking.splitAudioByEnergy(self.allocator, pcm_16k, 16000, max_chunk_sec, @min(12.0, max_chunk_sec * 0.4), 0.35);
     }
 
     fn decodeAudioTo16k(self: *HttpServer, src_path: []const u8) ![]f32 {
@@ -778,6 +1320,11 @@ pub const HttpServer = struct {
         chunks_total: usize,
         model_id: []const u8,
         words_source: registry.WordsSource,
+        elapsed_s: f64,
+        diarization_enabled: bool,
+        speakers: []const diarize_align.SpeakerInfo,
+        diar_segments: []const diarize_align.DiarSegment,
+        diar_warnings: []const []u8,
     ) ![]u8 {
         var out = std.ArrayListUnmanaged(u8).empty;
         errdefer out.deinit(self.allocator);
@@ -791,6 +1338,12 @@ pub const HttpServer = struct {
             defer self.allocator.free(head);
             try out.appendSlice(self.allocator, head);
             try appendJsonEscaped(self.allocator, &out, seg.text);
+            if (seg.speaker_id) |spk| {
+                try out.appendSlice(self.allocator, ",\"speakerId\":");
+                try appendJsonEscaped(self.allocator, &out, spk);
+                try out.appendSlice(self.allocator, ",\"speaker\":");
+                try appendJsonEscaped(self.allocator, &out, spk);
+            }
             if (seg.words) |words| {
                 try out.appendSlice(self.allocator, ",\"words\":[");
                 for (words, 0..) |w, wi| {
@@ -812,10 +1365,31 @@ pub const HttpServer = struct {
             defer self.allocator.free(sk_str);
             try out.appendSlice(self.allocator, sk_str);
         }
+        try out.appendSlice(self.allocator, "],\"speakers\":[");
+        for (speakers, 0..) |sp, i| {
+            if (i > 0) try out.append(self.allocator, ',');
+            try out.appendSlice(self.allocator, "{\"id\":");
+            try appendJsonEscaped(self.allocator, &out, sp.id);
+            try out.appendSlice(self.allocator, ",\"name\":");
+            try appendJsonEscaped(self.allocator, &out, sp.name);
+            try out.append(self.allocator, '}');
+        }
+        try out.appendSlice(self.allocator, "],\"diarization_segments\":[");
+        for (diar_segments, 0..) |ds, i| {
+            if (i > 0) try out.append(self.allocator, ',');
+            const ds_str = try std.fmt.allocPrint(self.allocator, "{{\"start\":{d:.3},\"end\":{d:.3},\"speakerId\":\"{s}\"}}", .{ ds.start, ds.end, ds.speaker_id });
+            defer self.allocator.free(ds_str);
+            try out.appendSlice(self.allocator, ds_str);
+        }
+        try out.appendSlice(self.allocator, "],\"diarization_warnings\":[");
+        for (diar_warnings, 0..) |dw, i| {
+            if (i > 0) try out.append(self.allocator, ',');
+            try appendJsonEscaped(self.allocator, &out, dw);
+        }
         const tail = try std.fmt.allocPrint(
             self.allocator,
-            "],\"backend\":\"z-infer\",\"model\":\"{s}\",\"words_source\":\"{s}\",\"chunks_total\":{d},\"task\":\"transcribe\"}}",
-            .{ model_id, words_source.toString(), chunks_total },
+            "],\"elapsed_s\":{d:.3},\"diarization_enabled\":{},\"diarize_backend\":\"z-infer\",\"backend\":\"z-infer\",\"model\":\"{s}\",\"words_source\":\"{s}\",\"chunks_total\":{d},\"task\":\"transcribe\"}}",
+            .{ elapsed_s, diarization_enabled, model_id, words_source.toString(), chunks_total },
         );
         defer self.allocator.free(tail);
         try out.appendSlice(self.allocator, tail);
@@ -827,12 +1401,62 @@ pub const HttpServer = struct {
     }
 
     fn handleDiarization(self: *HttpServer, req: *std.http.Server.Request, content_type: ?[]const u8, origin_hdr: ?[]const u8) void {
-        _ = content_type;
         if (self.scheduler.diarize_model_path == null) {
             self.sendJsonError(req, .service_unavailable, "DIARIZATION_UNAVAILABLE", "diarization model is not configured", false, origin_hdr);
             return;
         }
-        self.sendJson(req, .ok, "{\"speakers\":[],\"diarization_segments\":[],\"diarize_backend\":\"z-infer\"}", false, origin_hdr, null, null);
+        const ctype = content_type orelse "";
+        const boundary = multipart.extractBoundary(ctype) catch {
+            self.sendJsonError(req, .bad_request, "INVALID_CONTENT_TYPE", "multipart/form-data required", false, origin_hdr);
+            return;
+        };
+        var rbuf: [16384]u8 = undefined;
+        const reader = req.readerExpectContinue(&rbuf) catch {
+            self.sendJsonError(req, .bad_request, "INVALID_BODY", "failed to read body", false, origin_hdr);
+            return;
+        };
+        var parsed = multipart.parseMultipart(self.allocator, self.io, reader, boundary, .{
+            .temp_dir = self.config.jobs_dir,
+            .max_upload_bytes = self.config.max_upload_bytes,
+        }) catch {
+            self.sendJsonError(req, .bad_request, "INVALID_MULTIPART", "failed to parse multipart", false, origin_hdr);
+            return;
+        };
+        defer parsed.deinit(self.allocator);
+
+        const file = parsed.file orelse {
+            self.sendJsonError(req, .bad_request, "MISSING_FILE", "file field is required", false, origin_hdr);
+            return;
+        };
+        defer std.Io.Dir.cwd().deleteFile(self.io, file.temp_path) catch {};
+
+        const t0_ms = self.nowMs();
+        const pcm_16k = self.decodeAudioTo16k(file.temp_path) catch {
+            self.sendJsonError(req, .bad_request, "INVALID_AUDIO", "failed to decode audio (WAV/ffmpeg)", false, origin_hdr);
+            return;
+        };
+        defer self.allocator.free(pcm_16k);
+
+        const min_spk = parseOptionalUsize(parsed.getField("min_speakers"));
+        const max_spk = parseOptionalUsize(parsed.getField("max_speakers"));
+        const dr = self.scheduler.runDiarization(self.allocator, pcm_16k) catch {
+            self.sendJsonError(req, .internal_server_error, "DIARIZATION_FAILED", "diarization failed", false, origin_hdr);
+            return;
+        };
+        defer {
+            for (dr) |s| self.allocator.free(s.speaker_id);
+            self.allocator.free(dr);
+        }
+        var ar = diarize_align.alignAndAnnotateSegments(self.allocator, &.{}, dr, true, min_spk, max_spk) catch {
+            self.sendJsonError(req, .internal_server_error, "ALIGN_FAILED", "diarization align failed", false, origin_hdr);
+            return;
+        };
+        defer ar.deinit(self.allocator);
+
+        const elapsed_s = @as(f64, @floatFromInt(@max(0, self.nowMs() - t0_ms))) / 1000.0;
+        const resp = self.formatTranscriptionJson("", ar.segments, &.{}, 0, "nemotron-3-diarization", .none, elapsed_s, true, ar.speakers, dr, ar.warnings) catch return;
+        defer self.allocator.free(resp);
+        self.sendJson(req, .ok, resp, false, origin_hdr, null, null);
     }
 
     fn handleSpeech(self: *HttpServer, req: *std.http.Server.Request, origin_hdr: ?[]const u8) void {
