@@ -761,18 +761,80 @@ pub fn rfft(input: []const f32, out: []Complex) !void {
     }
 }
 
+/// Inverse real-to-complex FFT: `spec` of length `N / 2 + 1` -> `out` of length `N`.
+/// Uses Hermitian symmetry + conjugate `fftRadix2SoA` for powers of two (<= 4096 stack-allocated).
+pub fn irfft(spec: []const Complex, out: []f32) !void {
+    const n = out.len;
+    if (n == 0 or (n & 1) != 0 or spec.len != n / 2 + 1) return error.InvalidLength;
+
+    const half = n / 2;
+    const inv_n: f32 = 1.0 / @as(f32, @floatFromInt(n));
+
+    if ((n & (n - 1)) == 0 and n <= 4096) {
+        var re_buf: [4096]f32 = undefined;
+        var im_buf: [4096]f32 = undefined;
+
+        re_buf[0] = spec[0].re;
+        im_buf[0] = -spec[0].im;
+        for (1..half) |k| {
+            re_buf[k] = spec[k].re;
+            im_buf[k] = -spec[k].im;
+            re_buf[n - k] = spec[k].re;
+            im_buf[n - k] = spec[k].im;
+        }
+        re_buf[half] = spec[half].re;
+        im_buf[half] = -spec[half].im;
+
+        fftRadix2SoA(re_buf[0..n], im_buf[0..n]);
+
+        const scale_v: @Vector(8, f32) = @splat(inv_n);
+        var i: usize = 0;
+        while (i + 8 <= n) : (i += 8) {
+            const rv: @Vector(8, f32) = re_buf[i..][0..8].*;
+            out[i..][0..8].* = rv * scale_v;
+        }
+        while (i < n) : (i += 1) {
+            out[i] = re_buf[i] * inv_n;
+        }
+        return;
+    }
+
+    // Direct IDFT fallback
+    const two_pi_over_n: f64 = 2.0 * std.math.pi / @as(f64, @floatFromInt(n));
+    const inv_n_f64: f64 = 1.0 / @as(f64, @floatFromInt(n));
+    for (0..n) |i| {
+        var sum: f64 = spec[0].re;
+        for (1..half) |k| {
+            const a = two_pi_over_n * @as(f64, @floatFromInt(k * i));
+            sum += 2.0 * (@as(f64, spec[k].re) * @cos(a) - @as(f64, spec[k].im) * @sin(a));
+        }
+        if ((i & 1) == 0) {
+            sum += spec[half].re;
+        } else {
+            sum -= spec[half].re;
+        }
+        out[i] = @floatCast(sum * inv_n_f64);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 4. STFT + Log-Mel Filterbank
 // ---------------------------------------------------------------------------
 
 pub const PadMode = enum {
     center_zero,
+    center_reflect,
     none,
 };
 
 pub const SpectrumMode = enum {
     power,
     magnitude,
+};
+
+pub const LogMode = enum {
+    add_guard,
+    clamp_min,
 };
 
 pub const FilterbankSource = union(enum) {
@@ -793,6 +855,7 @@ pub const MelConfig = struct {
     pad_mode: PadMode = .center_zero,
     spectrum: SpectrumMode = .power,
     log_guard: f32 = 5.960464477539063e-8,
+    log_mode: LogMode = .add_guard,
     fb_source: FilterbankSource = .computed_slaney,
 
     /// Exact NeMo FilterbankFeatures 128-mel preset matching `diarize_max_engine.py`.
@@ -836,6 +899,26 @@ pub const MelConfig = struct {
         var cfg = whisper80();
         cfg.n_mels = 128;
         return cfg;
+    }
+
+    /// Vocos 24 kHz 100-mel preset (`n_fft=1024`, `hop_len=256`, HTK mel without Slaney norm,
+    /// reflect center padding, magnitude spectrum, `ln(max(x, 1e-7))`).
+    pub fn vocos24k(external_fb: ?[]const f32) MelConfig {
+        return .{
+            .sample_rate = 24000,
+            .n_fft = 1024,
+            .win_len = 1024,
+            .hop_len = 256,
+            .n_mels = 100,
+            .f_min = 0.0,
+            .f_max = 12000.0,
+            .preemph = 0.0,
+            .pad_mode = .center_reflect,
+            .spectrum = .magnitude,
+            .log_guard = 1e-7,
+            .log_mode = .clamp_min,
+            .fb_source = if (external_fb) |fb| .{ .external = fb } else .computed_htk,
+        };
     }
 };
 
@@ -975,7 +1058,7 @@ pub fn computeLogMel(
 
     // Pre-emphasis + padding
     const pad: usize = switch (cfg.pad_mode) {
-        .center_zero => cfg.n_fft / 2,
+        .center_zero, .center_reflect => cfg.n_fft / 2,
         .none => 0,
     };
     const padded_len = pcm_16k.len + 2 * pad;
@@ -990,6 +1073,29 @@ pub fn computeLogMel(
         }
     } else {
         @memcpy(x_pad[pad .. pad + pcm_16k.len], pcm_16k);
+    }
+
+    if (cfg.pad_mode == .center_reflect and pad > 0) {
+        const n_in = pcm_16k.len;
+        const center = x_pad[pad .. pad + n_in];
+        if (n_in == 1) {
+            @memset(x_pad[0..pad], center[0]);
+            @memset(x_pad[pad + 1 .. padded_len], center[0]);
+        } else {
+            const period = 2 * (n_in - 1);
+            for (0..pad) |i| {
+                const dist = pad - i;
+                const rem = dist % period;
+                const src_idx = if (rem < n_in) rem else period - rem;
+                x_pad[i] = center[src_idx];
+            }
+            for (0..pad) |i| {
+                const dist = (n_in - 1) + (i + 1);
+                const rem = dist % period;
+                const src_idx = if (rem < n_in) rem else period - rem;
+                x_pad[pad + n_in + i] = center[src_idx];
+            }
+        }
     }
 
     if (padded_len < cfg.n_fft) {
@@ -1133,7 +1239,10 @@ pub fn computeLogMel(
             while (k < end) : (k += 1) {
                 acc += mag_buf[k] * fb_row[k];
             }
-            out_row[m] = @log(acc + cfg.log_guard);
+            out_row[m] = switch (cfg.log_mode) {
+                .add_guard => @log(acc + cfg.log_guard),
+                .clamp_min => @log(@max(acc, cfg.log_guard)),
+            };
         }
     }
 

@@ -2753,7 +2753,7 @@ pub const HiggsTtsV3 = struct {
         model_dir: []const u8,
         threads: usize,
     ) !HiggsTtsV3 {
-        const cfg = HiggsV3Config{};
+        var cfg = HiggsV3Config{};
 
         const model_path = try std.fs.path.join(allocator, &.{ model_dir, "model.safetensors" });
         defer allocator.free(model_path);
@@ -2763,6 +2763,17 @@ pub const HiggsTtsV3 = struct {
 
         var sf = try safetensors.SafetensorsFile.open(allocator, io, model_path);
         errdefer sf.deinit();
+
+        // Auto-detect layer count from safetensors (supports distilled 12L/18L and 36L models).
+        var detected_layers: usize = 0;
+        var probe_buf: [128]u8 = undefined;
+        while (detected_layers < 64) : (detected_layers += 1) {
+            const probe_name = std.fmt.bufPrint(&probe_buf, "backbone.layers.{d}.input_layernorm.weight", .{detected_layers}) catch break;
+            if (sf.getTensor(probe_name) == null) break;
+        }
+        if (detected_layers > 0) {
+            cfg.n_layers = detected_layers;
+        }
 
         var tokenizer = try hf_tokenizer.HfTokenizer.initFromFile(allocator, io, tok_path);
         errdefer tokenizer.deinit();

@@ -1,4 +1,5 @@
 const std = @import("std");
+const metal_gguf = @import("metal_gguf.zig");
 
 pub const GgmlType = enum(u32) {
     f32 = 0,
@@ -143,6 +144,9 @@ pub const GenericGguf = struct {
         var gguf = try initFromBytes(allocator, mapped);
         gguf.mapped = mapped;
         gguf.owns_mmap = true;
+        if (file_size >= 4 * 1024 * 1024) {
+            metal_gguf.registerMmapRegion(mapped.ptr, file_size);
+        }
         return gguf;
     }
 
@@ -323,7 +327,10 @@ pub const GenericGguf = struct {
         self.metadata.deinit(self.allocator);
         self.tensors.deinit(self.allocator);
         if (self.owns_mmap) {
-            if (self.mapped) |m| std.posix.munmap(m);
+            if (self.mapped) |m| {
+                metal_gguf.unregisterMmapRegionIfReady(m.ptr, m.len);
+                std.posix.munmap(m);
+            }
             self.mapped = null;
             self.owns_mmap = false;
         }

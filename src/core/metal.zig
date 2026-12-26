@@ -117,6 +117,18 @@ pub const CommandPass = struct {
     t_begin_ns: u64 = 0,
 };
 
+pub const BufferBinding = struct {
+    buf: *anyopaque,
+    offset: usize = 0,
+    index: usize,
+};
+
+pub const BytesBinding = struct {
+    ptr: *const anyopaque,
+    len: usize,
+    index: usize,
+};
+
 /// Embedded Metal Shading Language (MSL) compute kernels for MLX affine quantized matvec
 /// (`group_size = 64`, BF16 scales and biases, little-endian packed `u32` weights).
 const msl_source: [:0]const u8 =
@@ -2563,6 +2575,58 @@ pub const MetalContext = if (builtin.os.tag == .macos) struct {
         self.objc.release(buf);
     }
 
+    /// Releases any Objective-C/Metal object (library, pipeline, buffer).
+    pub fn releaseObject(self: *const MetalContext, obj: *anyopaque) void {
+        self.objc.release(obj);
+    }
+
+    /// Compiles an MSL source string into a `MTLLibrary`.
+    pub fn compileLibrary(self: *const MetalContext, source: [:0]const u8) MetalError!*anyopaque {
+        const pool = self.objc.autoreleasePoolPush();
+        defer self.objc.autoreleasePoolPop(pool);
+
+        const src_ns = self.objc.nsString(source.ptr) orelse return MetalError.ShaderCompilationFailed;
+        var err_obj: ?*anyopaque = null;
+        const newLibFn: *const fn (*anyopaque, ObjCRuntime.Sel, *anyopaque, ?*anyopaque, *?*anyopaque) callconv(.c) ?*anyopaque =
+            @ptrCast(@alignCast(self.objc.objc_msgSend));
+        return newLibFn(self.device, self.objc.sel_newLibraryWithSource, src_ns, null, &err_obj) orelse
+            MetalError.ShaderCompilationFailed;
+    }
+
+    /// Creates a `MTLComputePipelineState` from a compiled library and kernel function name.
+    pub fn createPipeline(self: *const MetalContext, library: *anyopaque, name: [*:0]const u8) MetalError!*anyopaque {
+        const pool = self.objc.autoreleasePoolPush();
+        defer self.objc.autoreleasePoolPop(pool);
+        return makePipeline(&self.objc, self.device, library, name);
+    }
+
+    /// Encodes a generic compute dispatch into an active command encoder.
+    pub fn encodeDispatch(
+        self: *const MetalContext,
+        encoder: *anyopaque,
+        pipeline: *anyopaque,
+        buffers: []const BufferBinding,
+        bytes_list: []const BytesBinding,
+        grid: MTLSize,
+        threadgroup: MTLSize,
+    ) void {
+        const setBufFn: *const fn (*anyopaque, ObjCRuntime.Sel, *anyopaque, usize, usize) callconv(.c) void =
+            @ptrCast(@alignCast(self.objc.objc_msgSend));
+        const setBytesFn: *const fn (*anyopaque, ObjCRuntime.Sel, *const anyopaque, usize, usize) callconv(.c) void =
+            @ptrCast(@alignCast(self.objc.objc_msgSend));
+        const dispatchFn: *const fn (*anyopaque, ObjCRuntime.Sel, MTLSize, MTLSize) callconv(.c) void =
+            @ptrCast(@alignCast(self.objc.objc_msgSend));
+
+        self.objc.msgSendVoidId(encoder, self.objc.sel_setComputePipelineState, pipeline);
+        for (buffers) |b| {
+            setBufFn(encoder, self.objc.sel_setBufferOffsetAtIndex, b.buf, b.offset, b.index);
+        }
+        for (bytes_list) |b| {
+            setBytesFn(encoder, self.objc.sel_setBytesLengthAtIndex, b.ptr, b.len, b.index);
+        }
+        dispatchFn(encoder, self.objc.sel_dispatchThreadgroups, grid, threadgroup);
+    }
+
     /// Begins a single-CommandBuffer compute pass (call `endCommandPass` to commit & wait).
     pub fn beginCommandPass(self: *MetalContext) MetalError!CommandPass {
         const t_begin = if (self.profile_enabled) nowNs() else 0;
@@ -3479,6 +3543,18 @@ pub const MetalContext = if (builtin.os.tag == .macos) struct {
     }
 
     pub fn releaseBuffer(_: *const MetalContext, _: *anyopaque) void {}
+
+    pub fn releaseObject(_: *const MetalContext, _: *anyopaque) void {}
+
+    pub fn compileLibrary(_: *const MetalContext, _: [:0]const u8) MetalError!*anyopaque {
+        return MetalError.MetalUnavailable;
+    }
+
+    pub fn createPipeline(_: *const MetalContext, _: *anyopaque, _: [*:0]const u8) MetalError!*anyopaque {
+        return MetalError.MetalUnavailable;
+    }
+
+    pub fn encodeDispatch(_: *const MetalContext, _: *anyopaque, _: *anyopaque, _: []const BufferBinding, _: []const BytesBinding, _: MTLSize, _: MTLSize) void {}
 
     pub fn beginCommandPass(_: *MetalContext) MetalError!CommandPass {
         return MetalError.MetalUnavailable;

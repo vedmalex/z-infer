@@ -1,6 +1,7 @@
 const std = @import("std");
 const gguf = @import("gguf.zig");
 const kernels = @import("kernels.zig");
+const metal_gguf = @import("metal_gguf.zig");
 
 const BlockQ8_0 = gguf.BlockQ8_0;
 const BlockQ5_0 = gguf.BlockQ5_0;
@@ -56,11 +57,64 @@ pub const WeightMatrix = struct {
         return self.data == .q8_0 or self.data == .q5_0;
     }
 
+    pub inline fn toMetalDesc(self: WeightMatrix) ?metal_gguf.WeightDesc {
+        return switch (self.data) {
+            .q8_0 => |p| .{ .kind = .q8_0, .ptr = @ptrCast(p), .out_dim = self.out_dim, .in_dim = self.in_dim },
+            .q5_0 => |p| .{ .kind = .q5_0, .ptr = @ptrCast(p), .out_dim = self.out_dim, .in_dim = self.in_dim },
+            .f16 => |p| .{ .kind = .f16, .ptr = @ptrCast(p), .out_dim = self.out_dim, .in_dim = self.in_dim },
+            .f32 => null,
+        };
+    }
+
+    pub inline fn willUseGpu(self: WeightMatrix, n_tokens: usize) bool {
+        if (self.data == .f32) return false;
+        if (n_tokens < 8 or n_tokens *| self.out_dim *| self.in_dim < 2_000_000) return false;
+        return metal_gguf.global() != null;
+    }
+
+    pub inline fn needsPackedFor(self: WeightMatrix, n_tokens: usize) bool {
+        return self.needsPacked() and !self.willUseGpu(n_tokens);
+    }
+
     /// Compute `y_out[t, r] = dot(W[r, :], x_mat[t, :]) + (bias ? bias[r] : 0)`
     /// for `t in 0..n_tokens`, `r in 0..out_dim`.
     /// Uses dynamic tile stealing on `ThreadPool` when `pool != null` (disjoint row tiles
     /// guarantee bit-exact determinism across any thread count).
     pub fn matMul(
+        self: WeightMatrix,
+        pool: ?*kernels.ThreadPool,
+        y_out: []f32,
+        x_mat: []const f32,
+        x_packed: ?[]const PackedAct4,
+        n_tokens: usize,
+        bias: ?[]const f32,
+    ) void {
+        if (n_tokens == 0 or self.out_dim == 0) return;
+        std.debug.assert(y_out.len >= n_tokens * self.out_dim);
+        std.debug.assert(x_mat.len >= n_tokens * self.in_dim);
+        if (bias) |b| std.debug.assert(b.len == self.out_dim);
+
+        // Auto-dispatch large multi-token GEMMs to Apple Silicon Metal simdgroup_matrix GPU
+        // (disable at runtime with Z_INFER_CPU=1).
+        if (n_tokens >= 8 and n_tokens *| self.out_dim *| self.in_dim >= 2_000_000) {
+            if (metal_gguf.global()) |gpu| {
+                const ok = switch (self.data) {
+                    .q8_0 => |w_ptr| gpu.matMulQ8_0(y_out, w_ptr, x_mat, self.out_dim, self.in_dim, n_tokens, bias),
+                    .q5_0 => |w_ptr| gpu.matMulQ5_0(y_out, w_ptr, x_mat, self.out_dim, self.in_dim, n_tokens, bias),
+                    .f16 => |w_ptr| gpu.matMulF16(y_out, w_ptr, x_mat, self.out_dim, self.in_dim, n_tokens, bias),
+                    .f32 => false,
+                };
+                if (ok) return;
+            }
+        }
+
+        self.matMulCpu(pool, y_out, x_mat, x_packed, n_tokens, bias);
+    }
+
+    /// CPU-only batched `matMul` (bypasses per-op Metal GPU dispatch).
+    /// Ideal for small-batch autoregressive decode (`n_tokens = 1..8`) where per-op GPU
+    /// CommandBuffer overhead dominates and bit-exact parity with `n_tokens = 1` is required.
+    pub fn matMulCpu(
         self: WeightMatrix,
         pool: ?*kernels.ThreadPool,
         y_out: []f32,
