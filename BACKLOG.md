@@ -46,3 +46,11 @@
   - `src/models/smart_turn.zig` — `Smart Turn v3.2` (end-of-turn detection)
   - `src/models/sava.zig` — `SAVA` (streaming 40 ms end-of-turn / voice activation)
   - `src/models/ecapa_langid.zig` — `VoxLingua107 ECAPA-TDNN` (107 languages ID) + CLI `z-infer langid` / `z-infer turn` (real-weights parity pending `R-011`)
+
+## Wave 7 (P1) — `z-infer serve` (OpenAI-совместимый STT/VAD/Diarization HTTP-сервер)
+- [ ] `docs/WAVE7_PLAN.md` — Critic R1 учтён, ожидает `PLAN_GATE`
+- [ ] W7-E: Whisper timestamp-декодирование (`segments[]` + token-span `words[]`)
+- [ ] W7-A: `src/server/chunking.zig` + `src/server/diarize_align.zig` (энергетическая + Silero VAD нарезка, `rechunkSegmentsByWords`, выравнивание спикеров)
+- [ ] W7-B: `src/core/sync.zig` + `src/server/multipart.zig` + `src/server/jobs.zig` + `src/dst/jobs_sim.zig` (streaming 2 GiB + SHA-256, crash-safe `stt-jobs/v1`, 50-seed DST)
+- [ ] W7-C: `src/server/registry.zig` + `src/server/http.zig` + CLI `z-infer serve` + loopback & schema-diff тесты
+- [ ] W7-D: интеграция в `audiobook-studio` (`make stt-server`), dual-run, прогон `audio_transcript_check`, затем очистка legacy Python STT-сервера
