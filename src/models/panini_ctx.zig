@@ -63,6 +63,36 @@ pub const PositionQuery = struct {
     candidates: []const CandidateInput,
 };
 
+pub const VerseBatchItem = struct {
+    verse_words: []const []const u8,
+    queries: []const PositionQuery,
+    mask_pos: ?usize = null,
+};
+
+pub const EncodedVersesBatch = struct {
+    /// Concatenated contextual word vectors across all verses: shape `[total_words * d_model]`.
+    c_words: []f32,
+    /// Starting word offset into `c_words` for each verse `b in 0..B`.
+    verse_offsets: []u32,
+    /// Number of encoded words (`@min(verse_words.len, max_words)`) for each verse `b in 0..B`.
+    verse_lens: []u32,
+    d_model: usize,
+
+    pub fn deinit(self: *EncodedVersesBatch, allocator: Allocator) void {
+        if (self.c_words.len > 0) allocator.free(self.c_words);
+        if (self.verse_offsets.len > 0) allocator.free(self.verse_offsets);
+        if (self.verse_lens.len > 0) allocator.free(self.verse_lens);
+        self.c_words = &.{};
+        self.verse_offsets = &.{};
+        self.verse_lens = &.{};
+    }
+
+    pub fn wordVec(self: *const EncodedVersesBatch, verse_idx: usize, pos: usize) []const f32 {
+        const off: usize = self.verse_offsets[verse_idx] + pos;
+        return self.c_words[off * self.d_model ..][0..self.d_model];
+    }
+};
+
 pub const RankOptions = struct {
     ref_f32: bool = false,
     use_gpu: bool = false,
@@ -566,6 +596,327 @@ pub const PaniniCtxModel = struct {
 
         return results;
     }
+
+    /// Encode a batch of `B` verses in TWO ragged-batch Metal GPU (or CPU) passes:
+    /// 1. Packs all words across all `B` verses into 1 ragged `word_enc` pass -> mean-pool per word.
+    /// 2. Packs all `B` verses into 1 ragged `verse_enc` pass -> contextual vectors `c_words`.
+    /// Stateless & thread-safe on `*const PaniniCtxModel`.
+    pub fn encodeVersesBatch(
+        self: *const PaniniCtxModel,
+        allocator: Allocator,
+        verses: []const []const []const u8,
+        mask_positions: ?[]const ?usize,
+        opts: RankOptions,
+    ) RankError!EncodedVersesBatch {
+        if (verses.len == 0) {
+            return .{
+                .c_words = &.{},
+                .verse_offsets = &.{},
+                .verse_lens = &.{},
+                .d_model = self.config.d_model,
+            };
+        }
+        if (mask_positions) |mp| {
+            if (mp.len != verses.len) return error.InvalidInput;
+        }
+
+        const d_model = self.config.d_model;
+        const max_word_len = self.config.max_word_len;
+        const max_words = self.config.max_words;
+
+        // Fail-closed upfront validation & count totals
+        var total_words: usize = 0;
+        var total_chars: usize = 0;
+        for (verses, 0..) |v_words, bi| {
+            const t_words = @min(v_words.len, max_words);
+            if (t_words == 0) return error.InvalidInput;
+            const mpos: ?usize = if (mask_positions) |mp| mp[bi] else opts.mask_pos;
+            for (0..t_words) |w| {
+                const w_len: usize = if (mpos != null and mpos.? == w)
+                    1
+                else if (v_words[w].len == 0)
+                    1
+                else
+                    @min(v_words[w].len, max_word_len);
+                total_chars += w_len;
+            }
+            total_words += t_words;
+        }
+
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const aa = arena.allocator();
+
+        const tok_buf = try aa.alloc(u8, max_word_len);
+        const x_words_in = try aa.alloc(f32, total_chars * d_model);
+        const enc_words_out = try aa.alloc(f32, total_chars * d_model);
+        const word_offsets = try aa.alloc(u32, total_words);
+        const word_lens = try aa.alloc(u32, total_words);
+        const word_seq_id = try aa.alloc(u32, total_chars);
+        const word_tok_pos = try aa.alloc(u32, total_chars);
+
+        const verse_offsets = try allocator.alloc(u32, verses.len);
+        errdefer allocator.free(verse_offsets);
+        const verse_lens = try allocator.alloc(u32, verses.len);
+        errdefer allocator.free(verse_lens);
+        const verse_seq_id = try aa.alloc(u32, total_words);
+        const verse_pos = try aa.alloc(u32, total_words);
+
+        const mask_tok = [_]u8{MASK_ID};
+        var cur_word: usize = 0;
+        var cur_char: usize = 0;
+        for (verses, 0..) |v_words, bi| {
+            const t_words = @min(v_words.len, max_words);
+            const mpos: ?usize = if (mask_positions) |mp| mp[bi] else opts.mask_pos;
+            verse_offsets[bi] = @intCast(cur_word);
+            verse_lens[bi] = @intCast(t_words);
+
+            for (0..t_words) |w| {
+                const tokens: []const u8 = if (mpos != null and mpos.? == w)
+                    &mask_tok
+                else
+                    tokenizeWord(v_words[w], max_word_len, tok_buf);
+                word_offsets[cur_word] = @intCast(cur_char);
+                word_lens[cur_word] = @intCast(tokens.len);
+                verse_seq_id[cur_word] = @intCast(bi);
+                verse_pos[cur_word] = @intCast(w);
+
+                for (tokens, 0..) |tok, p| {
+                    word_seq_id[cur_char + p] = @intCast(cur_word);
+                    word_tok_pos[cur_char + p] = @intCast(p);
+                    common.embeddingLookup(self.tok_emb, tok, x_words_in[(cur_char + p) * d_model ..][0..d_model], 1.0);
+                }
+                cur_char += tokens.len;
+                cur_word += 1;
+            }
+        }
+
+        // 1. Single ragged-batch `word_enc` pass across all words of all B verses
+        const cfg = self.encConfig();
+        try common.runEncoderRagged(
+            aa,
+            &self.file,
+            x_words_in,
+            enc_words_out,
+            total_chars,
+            word_offsets,
+            word_lens,
+            word_seq_id,
+            word_tok_pos,
+            cfg,
+            self.word_enc_layers,
+            self.word_enc_norm,
+            self.rope_cos,
+            self.rope_sin,
+            opts.use_gpu,
+            opts.ref_f32,
+        );
+
+        // 2. Mean-pool each word into `h_words[0..total_words]`
+        const h_words = try aa.alloc(f32, total_words * d_model);
+        for (0..total_words) |w| {
+            const off: usize = word_offsets[w];
+            const len: usize = word_lens[w];
+            const dst = h_words[w * d_model ..][0..d_model];
+            @memset(dst, 0.0);
+            const inv_len: f32 = 1.0 / @as(f32, @floatFromInt(len));
+            for (0..len) |i| {
+                kernels.axpyF32(dst, enc_words_out[(off + i) * d_model ..][0..d_model], inv_len);
+            }
+        }
+
+        // 3. Single ragged-batch `verse_enc` pass across all B verses
+        const c_words = try allocator.alloc(f32, total_words * d_model);
+        errdefer allocator.free(c_words);
+
+        try common.runEncoderRagged(
+            aa,
+            &self.file,
+            h_words,
+            c_words,
+            total_words,
+            verse_offsets,
+            verse_lens,
+            verse_seq_id,
+            verse_pos,
+            cfg,
+            self.verse_enc_layers,
+            self.verse_enc_norm,
+            self.rope_cos,
+            self.rope_sin,
+            opts.use_gpu,
+            opts.ref_f32,
+        );
+
+        return .{
+            .c_words = c_words,
+            .verse_offsets = verse_offsets,
+            .verse_lens = verse_lens,
+            .d_model = d_model,
+        };
+    }
+
+    /// Batch-rank `B` verses in 1 ragged `word_enc` pass + 1 ragged `verse_enc` pass.
+    /// Returns a slice of length `items.len`, where `result[b]` has length `items[b].queries.len`.
+    /// Caller owns each `RankResult` (`deinit`), each inner slice, and the outer slice.
+    pub fn rankVerseBatch(
+        self: *const PaniniCtxModel,
+        allocator: Allocator,
+        items: []const VerseBatchItem,
+        opts: RankOptions,
+    ) RankError![][]RankResult {
+        const t0 = if (self.io) |io| std.Io.Timestamp.now(io, .awake) else null;
+
+        if (items.len == 0) return &.{};
+
+        // Fail-closed upfront validation of all verses, query positions, and candidate slots
+        for (items) |item| {
+            const t_words = @min(item.verse_words.len, self.config.max_words);
+            if (t_words == 0) return error.InvalidInput;
+            for (item.queries) |q| {
+                if (q.pos >= t_words) return error.InvalidInput;
+                for (q.candidates) |cand| {
+                    for (0..NUM_SLOTS) |s| {
+                        if (cand.op_slots[s] >= SLOT_VOCAB_SIZES[s]) return error.InvalidSlotValue;
+                    }
+                }
+            }
+        }
+
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const aa = arena.allocator();
+
+        const verses = try aa.alloc([]const []const u8, items.len);
+        const mask_positions = try aa.alloc(?usize, items.len);
+        for (items, 0..) |item, bi| {
+            verses[bi] = item.verse_words;
+            mask_positions[bi] = item.mask_pos orelse opts.mask_pos;
+        }
+
+        var encoded = try self.encodeVersesBatch(allocator, verses, mask_positions, opts);
+        defer encoded.deinit(allocator);
+
+        const d_model = self.config.d_model;
+        const max_word_len = self.config.max_word_len;
+        const tok_buf = try aa.alloc(u8, max_word_len);
+        const ctx_vec = try aa.alloc(f32, d_model);
+        const cand_sum = try aa.alloc(f32, d_model);
+        const cand_u = try aa.alloc(f32, d_model);
+        const tmp_row = try aa.alloc(f32, d_model);
+
+        const cand_bias_ptr = self.cand_bias.asF32Ptr();
+        const cand_norm_ptr = self.cand_norm.asF32Ptr();
+        const inv_sqrt_d: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(d_model)));
+
+        const all_results = try allocator.alloc([]RankResult, items.len);
+        var built_verses: usize = 0;
+        errdefer {
+            for (all_results[0..built_verses]) |vr| {
+                for (vr) |*r| r.deinit(allocator);
+                if (vr.len > 0) allocator.free(vr);
+            }
+            allocator.free(all_results);
+        }
+
+        for (items, 0..) |item, bi| {
+            if (item.queries.len == 0) {
+                all_results[bi] = &.{};
+                built_verses += 1;
+                continue;
+            }
+
+            const v_res = try allocator.alloc(RankResult, item.queries.len);
+            var built_q: usize = 0;
+            errdefer {
+                for (v_res[0..built_q]) |*r| r.deinit(allocator);
+                allocator.free(v_res);
+            }
+
+            for (item.queries, 0..) |q, qi| {
+                if (q.candidates.len == 0) {
+                    const elapsed_ns: u64 = if (t0) |start| blk: {
+                        const diff = start.durationTo(std.Io.Timestamp.now(self.io.?, .awake)).toNanoseconds();
+                        break :blk if (diff > 0) @intCast(diff) else 0;
+                    } else 0;
+                    v_res[qi] = .{
+                        .logits = &.{},
+                        .probs = &.{},
+                        .best_idx = 0,
+                        .elapsed_ns = elapsed_ns,
+                    };
+                    built_q += 1;
+                    continue;
+                }
+
+                const c_target = encoded.wordVec(bi, q.pos);
+                common.linearExactVec(self.ctx_proj, c_target, ctx_vec, d_model, d_model);
+
+                const logits = try allocator.alloc(f32, q.candidates.len);
+                errdefer allocator.free(logits);
+                const probs = try allocator.alloc(f32, q.candidates.len);
+                errdefer allocator.free(probs);
+
+                for (q.candidates, 0..) |cand, k| {
+                    @memset(cand_sum, 0.0);
+                    for (0..NUM_SLOTS) |s| {
+                        const row_idx = SLOT_OFFSETS[s] + cand.op_slots[s];
+                        common.embeddingLookupAdd(self.slot_emb, row_idx, cand_sum, tmp_row, 1.0);
+                    }
+
+                    const lem_tokens = tokenizeWord(cand.lemma, max_word_len, tok_buf);
+                    const inv_lem_len: f32 = 1.0 / @as(f32, @floatFromInt(lem_tokens.len));
+                    for (lem_tokens) |tok| {
+                        common.embeddingLookupAdd(self.tok_emb, tok, cand_sum, tmp_row, inv_lem_len);
+                    }
+
+                    kernels.rmsNorm(cand_sum, cand_u, cand_norm_ptr, self.config.rms_eps);
+
+                    const ctx_dot = kernels.dotF32(ctx_vec, cand_u);
+                    var bias_dot: f32 = 0.0;
+                    for (0..d_model) |i| {
+                        bias_dot = @mulAdd(f32, cand_bias_ptr[i], cand_u[i], bias_dot);
+                    }
+                    logits[k] = ctx_dot * inv_sqrt_d + bias_dot;
+                    probs[k] = logits[k];
+                }
+
+                common.softmaxInPlace(probs);
+
+                var best_idx: usize = 0;
+                var best_val: f32 = logits[0];
+                for (logits[1..], 1..) |v, idx| {
+                    if (std.math.isNan(best_val)) {
+                        if (!std.math.isNan(v)) {
+                            best_val = v;
+                            best_idx = idx;
+                        }
+                    } else if (!std.math.isNan(v) and v > best_val) {
+                        best_val = v;
+                        best_idx = idx;
+                    }
+                }
+
+                const elapsed_ns: u64 = if (t0) |start| blk: {
+                    const diff = start.durationTo(std.Io.Timestamp.now(self.io.?, .awake)).toNanoseconds();
+                    break :blk if (diff > 0) @intCast(diff) else 0;
+                } else 0;
+
+                v_res[qi] = .{
+                    .logits = logits,
+                    .probs = probs,
+                    .best_idx = best_idx,
+                    .elapsed_ns = elapsed_ns,
+                };
+                built_q += 1;
+            }
+
+            all_results[bi] = v_res;
+            built_verses += 1;
+        }
+
+        return all_results;
+    }
 };
 
 // ============================================================================
@@ -907,4 +1258,76 @@ test "W17-D panini_ctx: F32/F16/Q8_0 round-trip, rankVerse == rankPosition, and 
         }
         try std.testing.expect(max_gpu_diff < 1e-3);
     }
+}
+
+test "W16 panini_ctx: rankVerseBatch matches per-verse rankVerse on CPU and Metal GPU" {
+    const allocator = std.testing.allocator;
+
+    const verse0 = [_][]const u8{ "karmaRi", "eva", "aDikAraH", "te" };
+    const verse1 = [_][]const u8{ "Darma", "kzetre", "kuru", "kzetre", "samavetAH" };
+    const cands0 = [_]CandidateInput{
+        .{ .lemma = "karman", .op_slots = .{ 0, 5, 7, 1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 } },
+        .{ .lemma = "kf", .op_slots = .{ 1, 0, 0, 1, 0, 1, 8, 3, 1, 0, 0, 0, 0, 0, 0, 0 } },
+    };
+    const cands1 = [_]CandidateInput{
+        .{ .lemma = "Darma", .op_slots = .{ 0, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 } },
+        .{ .lemma = "kzetra", .op_slots = .{ 0, 1, 7, 1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 } },
+    };
+    const q0 = [_]PositionQuery{.{ .pos = 0, .candidates = &cands0 }};
+    const q1 = [_]PositionQuery{.{ .pos = 1, .candidates = &cands1 }};
+
+    const items = [_]VerseBatchItem{
+        .{ .verse_words = &verse0, .queries = &q0 },
+        .{ .verse_words = &verse1, .queries = &q1 },
+    };
+
+    const bytes = try buildSyntheticCtxGguf(allocator, .{
+        .d_model = 192,
+        .n_heads = 4,
+        .d_ff = 512,
+        .word_layers = 2,
+        .verse_layers = 2,
+        .max_words = 32,
+        .max_word_len = 32,
+        .weight_dtype = .f16,
+        .seed = 0xBA7C_1920,
+    });
+    defer allocator.free(bytes);
+
+    var model = try PaniniCtxModel.initFromBytes(allocator, bytes);
+    defer model.deinit();
+
+    const ref0 = try model.rankVerse(allocator, &verse0, &q0, .{ .ref_f32 = true, .use_gpu = false });
+    defer {
+        for (ref0) |*r| r.deinit(allocator);
+        allocator.free(ref0);
+    }
+    const ref1 = try model.rankVerse(allocator, &verse1, &q1, .{ .ref_f32 = true, .use_gpu = false });
+    defer {
+        for (ref1) |*r| r.deinit(allocator);
+        allocator.free(ref1);
+    }
+
+    const batch_gpu = try model.rankVerseBatch(allocator, &items, .{ .ref_f32 = false, .use_gpu = true });
+    defer {
+        for (batch_gpu) |vr| {
+            for (vr) |*r| r.deinit(allocator);
+            allocator.free(vr);
+        }
+        allocator.free(batch_gpu);
+    }
+
+    const refs = [_][]RankResult{ ref0, ref1 };
+    var max_diff: f32 = 0.0;
+    for (refs, batch_gpu) |rv_ref, rv_batch| {
+        try std.testing.expectEqual(rv_ref.len, rv_batch.len);
+        for (rv_ref, rv_batch) |r_ref, r_b| {
+            try std.testing.expectEqual(r_ref.best_idx, r_b.best_idx);
+            for (r_ref.logits, r_b.logits) |a, b| {
+                const d = @abs(a - b);
+                if (d > max_diff) max_diff = d;
+            }
+        }
+    }
+    try std.testing.expect(max_diff < 1e-3);
 }
