@@ -5,6 +5,10 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const audio = @import("../core/audio.zig");
+const gguf = @import("../core/gguf.zig");
+const gemma_tok = @import("../core/gemma_tokenizer.zig");
+const gemma4 = @import("../models/gemma4.zig");
+const embeddinggemma2 = @import("../models/embeddinggemma2.zig");
 const higgs_tts_v3 = @import("../models/higgs_tts_v3.zig");
 const chunking = @import("chunking.zig");
 const diarize_align = @import("diarize_align.zig");
@@ -249,12 +253,32 @@ pub const HttpServer = struct {
                 self.handleDiarization(req, content_type, origin_hdr);
                 return;
             }
+            if (std.mem.eql(u8, route_path, "/v1/audio/phonemes")) {
+                self.handlePhonemes(req, content_type, origin_hdr);
+                return;
+            }
             if (std.mem.eql(u8, route_path, "/v1/audio/speech")) {
                 self.handleSpeech(req, origin_hdr);
                 return;
             }
             if (std.mem.eql(u8, route_path, "/v1/audio/speech/batch")) {
                 self.handleSpeechBatch(req, origin_hdr);
+                return;
+            }
+            if (std.mem.eql(u8, route_path, "/v1/chat/completions")) {
+                self.handleChatCompletions(req, origin_hdr);
+                return;
+            }
+            if (std.mem.eql(u8, route_path, "/v1/completions")) {
+                self.handleCompletions(req, origin_hdr);
+                return;
+            }
+            if (std.mem.eql(u8, route_path, "/v1/embeddings")) {
+                self.handleEmbeddings(req, origin_hdr);
+                return;
+            }
+            if (std.mem.eql(u8, route_path, "/v1/decide")) {
+                self.handleDecide(req, origin_hdr);
                 return;
             }
             self.sendJsonError(req, .not_found, "NOT_FOUND", "route not found", is_jobs_route, origin_hdr);
@@ -1344,15 +1368,33 @@ pub const HttpServer = struct {
                 try out.appendSlice(self.allocator, ",\"speaker\":");
                 try appendJsonEscaped(self.allocator, &out, spk);
             }
+            if (seg.ipa) |ipa_s| {
+                try out.appendSlice(self.allocator, ",\"ipa\":");
+                try appendJsonEscaped(self.allocator, &out, ipa_s);
+            }
+            if (seg.phoneme_avg_prob) |p| {
+                try out.print(self.allocator, ",\"phoneme_avg_prob\":{d:.4}", .{p});
+            }
+            if (seg.phoneme_suspect) |sus| {
+                try out.print(self.allocator, ",\"phoneme_suspect\":{s}", .{if (sus) "true" else "false"});
+            }
             if (seg.words) |words| {
                 try out.appendSlice(self.allocator, ",\"words\":[");
                 for (words, 0..) |w, wi| {
                     if (wi > 0) try out.append(self.allocator, ',');
                     try out.appendSlice(self.allocator, "{\"word\":");
                     try appendJsonEscaped(self.allocator, &out, w.word);
-                    const wtail = try std.fmt.allocPrint(self.allocator, ",\"start\":{d:.3},\"end\":{d:.3}}}", .{ w.start, w.end });
+                    const wtail = try std.fmt.allocPrint(self.allocator, ",\"start\":{d:.3},\"end\":{d:.3}", .{ w.start, w.end });
                     defer self.allocator.free(wtail);
                     try out.appendSlice(self.allocator, wtail);
+                    if (w.ipa) |w_ipa| {
+                        try out.appendSlice(self.allocator, ",\"ipa\":");
+                        try appendJsonEscaped(self.allocator, &out, w_ipa);
+                    }
+                    if (w.phoneme_prob) |wp| {
+                        try out.print(self.allocator, ",\"phoneme_prob\":{d:.4}", .{wp});
+                    }
+                    try out.append(self.allocator, '}');
                 }
                 try out.append(self.allocator, ']');
             }
@@ -1457,6 +1499,89 @@ pub const HttpServer = struct {
         const resp = self.formatTranscriptionJson("", ar.segments, &.{}, 0, "nemotron-3-diarization", .none, elapsed_s, true, ar.speakers, dr, ar.warnings) catch return;
         defer self.allocator.free(resp);
         self.sendJson(req, .ok, resp, false, origin_hdr, null, null);
+    }
+
+    fn handlePhonemes(self: *HttpServer, req: *std.http.Server.Request, content_type: ?[]const u8, origin_hdr: ?[]const u8) void {
+        if (self.scheduler.phoneme_head_06b_path == null and self.scheduler.phoneme_head_17b_path == null) {
+            self.sendJsonError(req, .service_unavailable, "PHONEME_HEAD_UNAVAILABLE", "phoneme_ctc_head*.safetensors not found in models-dir", false, origin_hdr);
+            return;
+        }
+        const ctype = content_type orelse "";
+        const boundary = multipart.extractBoundary(ctype) catch {
+            self.sendJsonError(req, .bad_request, "INVALID_CONTENT_TYPE", "multipart/form-data required", false, origin_hdr);
+            return;
+        };
+        var rbuf: [16384]u8 = undefined;
+        const reader = req.readerExpectContinue(&rbuf) catch {
+            self.sendJsonError(req, .bad_request, "INVALID_BODY", "failed to read body", false, origin_hdr);
+            return;
+        };
+        var parsed = multipart.parseMultipart(self.allocator, self.io, reader, boundary, .{
+            .temp_dir = self.config.jobs_dir,
+            .max_upload_bytes = self.config.max_upload_bytes,
+        }) catch {
+            self.sendJsonError(req, .bad_request, "INVALID_MULTIPART", "failed to parse multipart", false, origin_hdr);
+            return;
+        };
+        defer parsed.deinit(self.allocator);
+
+        const file = parsed.file orelse {
+            self.sendJsonError(req, .bad_request, "MISSING_FILE", "file field is required", false, origin_hdr);
+            return;
+        };
+        defer std.Io.Dir.cwd().deleteFile(self.io, file.temp_path) catch {};
+
+        const t0_ms = self.nowMs();
+        const pcm_16k = self.decodeAudioTo16k(file.temp_path) catch {
+            self.sendJsonError(req, .bad_request, "INVALID_AUDIO", "failed to decode audio (WAV/ffmpeg)", false, origin_hdr);
+            return;
+        };
+        defer self.allocator.free(pcm_16k);
+
+        const model_override = parsed.getField("model");
+        var res = self.scheduler.runPhonemes(self.allocator, pcm_16k, model_override) catch |err| {
+            const msg = switch (err) {
+                error.Qwen3AsrUnavailable => "No Qwen3-ASR GGUF model registered in models-dir",
+                error.PhonemeHeadUnavailable => "Matching phoneme_ctc_head*.safetensors not found",
+                else => "phoneme CTC inference failed",
+            };
+            self.sendJsonError(req, .internal_server_error, "PHONEME_FAILED", msg, false, origin_hdr);
+            return;
+        };
+        defer res.deinit(self.allocator);
+
+        var prob_sum: f32 = 0.0;
+        for (res.spans) |sp| prob_sum += sp.avg_prob;
+        const avg_prob: f32 = if (res.spans.len > 0) prob_sum / @as(f32, @floatFromInt(res.spans.len)) else 0.0;
+        const suspect_threshold: f32 = 0.68;
+        const phoneme_suspect = (res.spans.len == 0) or (avg_prob < suspect_threshold);
+        const elapsed_s = @as(f64, @floatFromInt(@max(0, self.nowMs() - t0_ms))) / 1000.0;
+
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(self.allocator);
+        out.print(
+            self.allocator,
+            "{{\"ipa\":\"{s}\",\"frame_ms\":{d:.1},\"n_frames\":{d},\"avg_prob\":{d:.4},\"phoneme_suspect\":{s},\"suspect_threshold\":{d:.2},\"elapsed_s\":{d:.3},\"spans\":[",
+            .{
+                res.ipa_text,
+                res.frame_ms,
+                res.n_frames,
+                avg_prob,
+                if (phoneme_suspect) "true" else "false",
+                suspect_threshold,
+                elapsed_s,
+            },
+        ) catch return;
+        for (res.spans, 0..) |sp, si| {
+            if (si > 0) out.append(self.allocator, ',') catch return;
+            out.print(
+                self.allocator,
+                "{{\"sym\":\"{s}\",\"start_ms\":{d:.1},\"end_ms\":{d:.1},\"prob\":{d:.3}}}",
+                .{ sp.symbol, sp.start_ms, sp.end_ms, sp.avg_prob },
+            ) catch return;
+        }
+        out.appendSlice(self.allocator, "]}") catch return;
+        self.sendJson(req, .ok, out.items, false, origin_hdr, null, null);
     }
 
     fn handleSpeech(self: *HttpServer, req: *std.http.Server.Request, origin_hdr: ?[]const u8) void {
@@ -1641,6 +1766,290 @@ pub const HttpServer = struct {
         }
         out.appendSlice(self.allocator, "]}") catch return;
         self.sendJson(req, .ok, out.items, false, origin_hdr, null, null);
+    }
+
+    fn resolveModelPath(self: *HttpServer, name: []const u8) ![]u8 {
+        if (std.mem.indexOfScalar(u8, name, '/') != null) {
+            return self.allocator.dupe(u8, name);
+        }
+        const dir = self.config.models_dir orelse "models";
+        if (std.mem.endsWith(u8, name, ".gguf")) {
+            return std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ dir, name });
+        }
+        return std.fmt.allocPrint(self.allocator, "{s}/{s}.gguf", .{ dir, name });
+    }
+
+    fn handleChatCompletions(self: *HttpServer, req: *std.http.Server.Request, origin_hdr: ?[]const u8) void {
+        const body = self.readSmallBody(req, 1024 * 1024) catch {
+            self.sendJsonError(req, .bad_request, "INVALID_BODY", "failed to read request body", false, origin_hdr);
+            return;
+        };
+        defer self.allocator.free(body);
+
+        const MsgReq = struct { role: []const u8 = "user", content: []const u8 = "" };
+        const ChatReq = struct {
+            model: []const u8 = "gemma4_e2b_it_q5mix.gguf",
+            messages: []const MsgReq = &.{},
+            max_tokens: usize = 256,
+            temperature: f32 = 0.7,
+            thinking: bool = false,
+        };
+        var parsed = std.json.parseFromSlice(ChatReq, self.allocator, body, .{ .ignore_unknown_fields = true }) catch {
+            self.sendJsonError(req, .bad_request, "INVALID_JSON", "invalid chat/completions JSON", false, origin_hdr);
+            return;
+        };
+        defer parsed.deinit();
+        const r = parsed.value;
+
+        const mpath = self.resolveModelPath(r.model) catch {
+            self.sendJsonError(req, .internal_server_error, "OOM", "out of memory", false, origin_hdr);
+            return;
+        };
+        defer self.allocator.free(mpath);
+
+        var model = gemma4.Gemma4Model.load(self.allocator, self.io, mpath, 4096, true) catch |err| {
+            var eb: [128]u8 = undefined;
+            const em = std.fmt.bufPrint(&eb, "failed to load model: {s}", .{@errorName(err)}) catch "model load failed";
+            self.sendJsonError(req, .bad_request, "MODEL_LOAD_FAILED", em, false, origin_hdr);
+            return;
+        };
+        defer model.deinit();
+
+        var msgs: std.ArrayListUnmanaged(gemma_tok.ChatMessage) = .empty;
+        defer msgs.deinit(self.allocator);
+        var sys_prompt: ?[]const u8 = null;
+        for (r.messages) |m| {
+            if (std.mem.eql(u8, m.role, "system")) {
+                sys_prompt = m.content;
+            } else if (std.mem.eql(u8, m.role, "assistant") or std.mem.eql(u8, m.role, "model")) {
+                msgs.append(self.allocator, .{ .role = .model, .content = m.content }) catch return;
+            } else if (std.mem.eql(u8, m.role, "tool")) {
+                msgs.append(self.allocator, .{ .role = .tool, .content = m.content }) catch return;
+            } else {
+                msgs.append(self.allocator, .{ .role = .user, .content = m.content }) catch return;
+            }
+        }
+
+        const formatted = gemma_tok.GemmaTokenizer.formatChatPrompt(self.allocator, msgs.items, sys_prompt, r.thinking) catch return;
+        defer self.allocator.free(formatted);
+        const prompt_ids = model.tokenizer.encode(self.allocator, formatted, true) catch return;
+        defer self.allocator.free(prompt_ids);
+
+        var logits: []const f32 = &.{};
+        for (prompt_ids, 0..) |tid, pos| {
+            logits = model.forwardToken(tid, pos) catch break;
+        }
+
+        var rng = std.Random.DefaultPrng.init(42);
+        var gen_ids: std.ArrayListUnmanaged(u32) = .empty;
+        defer gen_ids.deinit(self.allocator);
+        var text_out: std.ArrayListUnmanaged(u8) = .empty;
+        defer text_out.deinit(self.allocator);
+
+        const sp = gemma4.SampleParams{ .temperature = r.temperature };
+        for (0..@min(r.max_tokens, 2048)) |_| {
+            const rs = if (gen_ids.items.len > 64) gen_ids.items.len - 64 else 0;
+            const nid = gemma4.Gemma4Model.sampleToken(logits, gen_ids.items[rs..], sp, &rng);
+            if (model.tokenizer.isStopToken(nid)) break;
+            gen_ids.append(self.allocator, nid) catch break;
+            model.tokenizer.decodeToken(self.allocator, nid, true, &text_out) catch break;
+            if (model.cur_pos >= model.cfg.max_seq_len) break;
+            logits = model.forwardToken(nid, model.cur_pos) catch break;
+        }
+
+        const RespChoiceMsg = struct { role: []const u8, content: []const u8 };
+        const RespChoice = struct { index: usize, message: RespChoiceMsg, finish_reason: []const u8 };
+        const Resp = struct {
+            object: []const u8,
+            model: []const u8,
+            choices: []const RespChoice,
+        };
+        const choices = [_]RespChoice{.{
+            .index = 0,
+            .message = .{ .role = "assistant", .content = text_out.items },
+            .finish_reason = "stop",
+        }};
+        const payload = std.json.Stringify.valueAlloc(self.allocator, Resp{
+            .object = "chat.completion",
+            .model = r.model,
+            .choices = &choices,
+        }, .{}) catch return;
+        defer self.allocator.free(payload);
+        self.sendJson(req, .ok, payload, false, origin_hdr, null, null);
+    }
+
+    fn handleCompletions(self: *HttpServer, req: *std.http.Server.Request, origin_hdr: ?[]const u8) void {
+        const body = self.readSmallBody(req, 1024 * 1024) catch {
+            self.sendJsonError(req, .bad_request, "INVALID_BODY", "failed to read request body", false, origin_hdr);
+            return;
+        };
+        defer self.allocator.free(body);
+
+        const CompReq = struct {
+            model: []const u8 = "gemma4_e2b_it_q5mix.gguf",
+            prompt: []const u8 = "",
+            max_tokens: usize = 256,
+            temperature: f32 = 0.7,
+        };
+        var parsed = std.json.parseFromSlice(CompReq, self.allocator, body, .{ .ignore_unknown_fields = true }) catch {
+            self.sendJsonError(req, .bad_request, "INVALID_JSON", "invalid completions JSON", false, origin_hdr);
+            return;
+        };
+        defer parsed.deinit();
+        const r = parsed.value;
+
+        const mpath = self.resolveModelPath(r.model) catch return;
+        defer self.allocator.free(mpath);
+        var model = gemma4.Gemma4Model.load(self.allocator, self.io, mpath, 4096, true) catch {
+            self.sendJsonError(req, .bad_request, "MODEL_LOAD_FAILED", "failed to load model", false, origin_hdr);
+            return;
+        };
+        defer model.deinit();
+
+        const prompt_ids = model.tokenizer.encode(self.allocator, r.prompt, true) catch return;
+        defer self.allocator.free(prompt_ids);
+        var logits: []const f32 = &.{};
+        for (prompt_ids, 0..) |tid, pos| {
+            logits = model.forwardToken(tid, pos) catch break;
+        }
+        var rng = std.Random.DefaultPrng.init(42);
+        var gen_ids: std.ArrayListUnmanaged(u32) = .empty;
+        defer gen_ids.deinit(self.allocator);
+        var text_out: std.ArrayListUnmanaged(u8) = .empty;
+        defer text_out.deinit(self.allocator);
+        const sp = gemma4.SampleParams{ .temperature = r.temperature };
+        for (0..@min(r.max_tokens, 2048)) |_| {
+            const rs = if (gen_ids.items.len > 64) gen_ids.items.len - 64 else 0;
+            const nid = gemma4.Gemma4Model.sampleToken(logits, gen_ids.items[rs..], sp, &rng);
+            if (model.tokenizer.isStopToken(nid)) break;
+            gen_ids.append(self.allocator, nid) catch break;
+            model.tokenizer.decodeToken(self.allocator, nid, true, &text_out) catch break;
+            if (model.cur_pos >= model.cfg.max_seq_len) break;
+            logits = model.forwardToken(nid, model.cur_pos) catch break;
+        }
+        const CompChoice = struct { index: usize, text: []const u8, finish_reason: []const u8 };
+        const CompResp = struct { object: []const u8, model: []const u8, choices: []const CompChoice };
+        const choices = [_]CompChoice{.{ .index = 0, .text = text_out.items, .finish_reason = "stop" }};
+        const payload = std.json.Stringify.valueAlloc(self.allocator, CompResp{
+            .object = "text_completion",
+            .model = r.model,
+            .choices = &choices,
+        }, .{}) catch return;
+        defer self.allocator.free(payload);
+        self.sendJson(req, .ok, payload, false, origin_hdr, null, null);
+    }
+
+    fn handleEmbeddings(self: *HttpServer, req: *std.http.Server.Request, origin_hdr: ?[]const u8) void {
+        const body = self.readSmallBody(req, 1024 * 1024) catch {
+            self.sendJsonError(req, .bad_request, "INVALID_BODY", "failed to read request body", false, origin_hdr);
+            return;
+        };
+        defer self.allocator.free(body);
+
+        const EmbReq = struct {
+            model: []const u8 = "embeddinggemma2_q5mix.gguf",
+            input: []const u8 = "",
+            dimensions: usize = 768,
+        };
+        var parsed = std.json.parseFromSlice(EmbReq, self.allocator, body, .{ .ignore_unknown_fields = true }) catch {
+            self.sendJsonError(req, .bad_request, "INVALID_JSON", "invalid embeddings JSON", false, origin_hdr);
+            return;
+        };
+        defer parsed.deinit();
+        const r = parsed.value;
+
+        const mpath = self.resolveModelPath(r.model) catch return;
+        defer self.allocator.free(mpath);
+        var model = embeddinggemma2.EmbeddingGemma2Model.load(self.allocator, self.io, mpath) catch {
+            self.sendJsonError(req, .bad_request, "MODEL_LOAD_FAILED", "failed to load embedding model", false, origin_hdr);
+            return;
+        };
+        defer model.deinit();
+
+        const emb = model.embedText(self.allocator, r.input, r.dimensions) catch {
+            self.sendJsonError(req, .internal_server_error, "EMBED_FAILED", "embedding failed", false, origin_hdr);
+            return;
+        };
+        defer self.allocator.free(emb);
+
+        const EmbItem = struct { object: []const u8, index: usize, embedding: []const f32 };
+        const EmbResp = struct { object: []const u8, model: []const u8, data: []const EmbItem };
+        const data = [_]EmbItem{.{ .object = "embedding", .index = 0, .embedding = emb }};
+        const payload = std.json.Stringify.valueAlloc(self.allocator, EmbResp{
+            .object = "list",
+            .model = r.model,
+            .data = &data,
+        }, .{}) catch return;
+        defer self.allocator.free(payload);
+        self.sendJson(req, .ok, payload, false, origin_hdr, null, null);
+    }
+
+    fn handleDecide(self: *HttpServer, req: *std.http.Server.Request, origin_hdr: ?[]const u8) void {
+        const body = self.readSmallBody(req, 1024 * 1024) catch {
+            self.sendJsonError(req, .bad_request, "INVALID_BODY", "failed to read request body", false, origin_hdr);
+            return;
+        };
+        defer self.allocator.free(body);
+
+        const DecReq = struct {
+            model: []const u8 = "embeddinggemma2_typed_decision_q5mix.gguf",
+            state: []const u8 = "",
+            question: []const u8 = "",
+            type: []const u8 = "choice",
+            options: []const []const u8 = &.{},
+        };
+        var parsed = std.json.parseFromSlice(DecReq, self.allocator, body, .{ .ignore_unknown_fields = true }) catch {
+            self.sendJsonError(req, .bad_request, "INVALID_JSON", "invalid decide JSON", false, origin_hdr);
+            return;
+        };
+        defer parsed.deinit();
+        const r = parsed.value;
+
+        const qtype: embeddinggemma2.DecisionType = if (std.mem.eql(u8, r.type, "bool") or std.mem.eql(u8, r.type, "noul"))
+            .bool_q
+        else if (std.mem.eql(u8, r.type, "score"))
+            .score
+        else
+            .choice;
+
+        const default_bool = [_][]const u8{ "no", "yes" };
+        const opts = if (r.options.len > 0) r.options else if (qtype == .bool_q) &default_bool else {
+            self.sendJsonError(req, .bad_request, "MISSING_OPTIONS", "options required", false, origin_hdr);
+            return;
+        };
+
+        const mpath = self.resolveModelPath(r.model) catch return;
+        defer self.allocator.free(mpath);
+        var model = embeddinggemma2.TypedDecisionModel.load(self.allocator, self.io, mpath) catch {
+            self.sendJsonError(req, .bad_request, "MODEL_LOAD_FAILED", "failed to load typed decision model", false, origin_hdr);
+            return;
+        };
+        defer model.deinit();
+
+        const probs = model.decide(self.allocator, r.state, r.question, qtype, opts) catch {
+            self.sendJsonError(req, .internal_server_error, "DECIDE_FAILED", "decide failed", false, origin_hdr);
+            return;
+        };
+        defer self.allocator.free(probs);
+
+        var best_idx: usize = 0;
+        for (probs, 0..) |p, idx| if (p > probs[best_idx]) {
+            best_idx = idx;
+        };
+
+        const OptScore = struct { label: []const u8, prob: f32 };
+        const scored = self.allocator.alloc(OptScore, opts.len) catch return;
+        defer self.allocator.free(scored);
+        for (opts, 0..) |o, idx| scored[idx] = .{ .label = o, .prob = probs[idx] };
+
+        const DecResp = struct { best: []const u8, confidence: f32, options: []const OptScore };
+        const payload = std.json.Stringify.valueAlloc(self.allocator, DecResp{
+            .best = opts[best_idx],
+            .confidence = probs[best_idx],
+            .options = scored,
+        }, .{}) catch return;
+        defer self.allocator.free(payload);
+        self.sendJson(req, .ok, payload, false, origin_hdr, null, null);
     }
 };
 

@@ -79,6 +79,10 @@ pub fn main(init: std.process.Init) !void {
         try cmdComplete(gpa, io, args[2..], stdout, stderr);
     } else if (std.mem.eql(u8, cmd, "chat")) {
         try cmdChat(gpa, io, args[2..], stdout, stderr);
+    } else if (std.mem.eql(u8, cmd, "embed2")) {
+        try cmdEmbed2(gpa, io, args[2..], stdout, stderr);
+    } else if (std.mem.eql(u8, cmd, "decide")) {
+        try cmdDecide(gpa, io, args[2..], stdout, stderr);
     } else {
         try stderr.print("Unknown command: {s}\n\n{s}", .{ cmd, usage });
         try stderr.flush();
@@ -3456,7 +3460,13 @@ fn cmdModels(
         };
         defer g.deinit();
 
-        const arch = g.getString("general.architecture") orelse "unknown";
+        const raw_arch = g.getString("general.architecture") orelse "unknown";
+        const arch = if (g.getTensor("head.state_proj.weight") != null)
+            "typed_decision"
+        else if (g.getTensor("language_model.embedding_projection.weight") != null)
+            "embeddinggemma2"
+        else
+            raw_arch;
         const quant = g.getString("gemma4.quant_scheme") orelse "-";
         const has_audio = (g.getU32Opt("gemma4.has_audio") orelse 0) != 0;
         const has_vision = (g.getU32Opt("gemma4.has_vision") orelse 0) != 0;
@@ -3674,5 +3684,148 @@ fn cmdChat(
         logits = try model.forwardToken(next_id, model.cur_pos);
     }
     try stdout.writeAll("\n");
+    try stdout.flush();
+}
+
+fn cmdEmbed2(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    args: []const []const u8,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+) !void {
+    var model_path: ?[]const u8 = null;
+    var text: ?[]const u8 = null;
+    var dims: usize = 768;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if ((std.mem.eql(u8, args[i], "--model") or std.mem.eql(u8, args[i], "-m")) and i + 1 < args.len) {
+            i += 1;
+            model_path = args[i];
+        } else if ((std.mem.eql(u8, args[i], "--text") or std.mem.eql(u8, args[i], "-t")) and i + 1 < args.len) {
+            i += 1;
+            text = args[i];
+        } else if (std.mem.eql(u8, args[i], "--dims") and i + 1 < args.len) {
+            i += 1;
+            dims = try std.fmt.parseInt(usize, args[i], 10);
+        }
+    }
+
+    const mp = model_path orelse {
+        try stderr.writeAll("Usage: z-infer embed2 --model <path.gguf> --text <text> [--dims 768|512|256|128]\n");
+        try stderr.flush();
+        std.process.exit(2);
+    };
+    const txt = text orelse {
+        try stderr.writeAll("Missing --text\n");
+        try stderr.flush();
+        std.process.exit(2);
+    };
+
+    var model = try z_infer.models.embeddinggemma2.EmbeddingGemma2Model.load(allocator, io, mp);
+    defer model.deinit();
+
+    const emb = try model.embedText(allocator, txt, dims);
+    defer allocator.free(emb);
+
+    try stdout.print("{{\"dims\":{d},\"embedding\":[", .{emb.len});
+    for (emb, 0..) |v, idx| {
+        if (idx > 0) try stdout.writeAll(",");
+        try stdout.print("{d:.6}", .{v});
+    }
+    try stdout.writeAll("]}\n");
+    try stdout.flush();
+}
+
+fn cmdDecide(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    args: []const []const u8,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+) !void {
+    var model_path: ?[]const u8 = null;
+    var state_text: ?[]const u8 = null;
+    var question_text: ?[]const u8 = null;
+    var opts_csv: ?[]const u8 = null;
+    var qtype: z_infer.models.embeddinggemma2.DecisionType = .choice;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if ((std.mem.eql(u8, args[i], "--model") or std.mem.eql(u8, args[i], "-m")) and i + 1 < args.len) {
+            i += 1;
+            model_path = args[i];
+        } else if (std.mem.eql(u8, args[i], "--state") and i + 1 < args.len) {
+            i += 1;
+            state_text = args[i];
+        } else if (std.mem.eql(u8, args[i], "--question") and i + 1 < args.len) {
+            i += 1;
+            question_text = args[i];
+        } else if (std.mem.eql(u8, args[i], "--options") and i + 1 < args.len) {
+            i += 1;
+            opts_csv = args[i];
+        } else if (std.mem.eql(u8, args[i], "--type") and i + 1 < args.len) {
+            i += 1;
+            if (std.mem.eql(u8, args[i], "bool") or std.mem.eql(u8, args[i], "noul")) {
+                qtype = .bool_q;
+            } else if (std.mem.eql(u8, args[i], "score")) {
+                qtype = .score;
+            } else {
+                qtype = .choice;
+            }
+        }
+    }
+
+    const mp = model_path orelse {
+        try stderr.writeAll("Usage: z-infer decide --model <path.gguf> --state <text> --question <text> --options <a,b,c> [--type choice|bool|score]\n");
+        try stderr.flush();
+        std.process.exit(2);
+    };
+    const st = state_text orelse {
+        try stderr.writeAll("Missing --state\n");
+        try stderr.flush();
+        std.process.exit(2);
+    };
+    const qu = question_text orelse {
+        try stderr.writeAll("Missing --question\n");
+        try stderr.flush();
+        std.process.exit(2);
+    };
+
+    var opt_list: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer opt_list.deinit(allocator);
+    if (opts_csv) |csv| {
+        var it = std.mem.splitScalar(u8, csv, ',');
+        while (it.next()) |tok| {
+            const trimmed = std.mem.trim(u8, tok, " \t\r\n");
+            if (trimmed.len > 0) try opt_list.append(allocator, trimmed);
+        }
+    } else if (qtype == .bool_q) {
+        try opt_list.append(allocator, "no");
+        try opt_list.append(allocator, "yes");
+    } else {
+        try stderr.writeAll("Missing --options\n");
+        try stderr.flush();
+        std.process.exit(2);
+    }
+
+    var model = try z_infer.models.embeddinggemma2.TypedDecisionModel.load(allocator, io, mp);
+    defer model.deinit();
+
+    const probs = try model.decide(allocator, st, qu, qtype, opt_list.items);
+    defer allocator.free(probs);
+
+    var best_idx: usize = 0;
+    for (probs, 0..) |p, idx| {
+        if (p > probs[best_idx]) best_idx = idx;
+    }
+
+    try stdout.print("{{\"best\":\"{s}\",\"confidence\":{d:.4},\"options\":[", .{ opt_list.items[best_idx], probs[best_idx] });
+    for (opt_list.items, 0..) |opt, idx| {
+        if (idx > 0) try stdout.writeAll(",");
+        try stdout.print("{{\"label\":\"{s}\",\"prob\":{d:.4}}}", .{ opt, probs[idx] });
+    }
+    try stdout.writeAll("]}\n");
     try stdout.flush();
 }

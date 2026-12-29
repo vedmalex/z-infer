@@ -70,6 +70,7 @@ pub const models = struct {
     pub const panini_ctx = @import("models/panini_ctx.zig");
     pub const panini_sandhi = @import("models/panini_sandhi.zig");
     pub const gemma4 = @import("models/gemma4.zig");
+    pub const embeddinggemma2 = @import("models/embeddinggemma2.zig");
 };
 
 // Convenience top-level re-exports
@@ -191,4 +192,5 @@ test {
     std.testing.refAllDecls(models.panini_ctx);
     std.testing.refAllDecls(models.panini_sandhi);
     std.testing.refAllDecls(models.gemma4);
+    std.testing.refAllDecls(models.embeddinggemma2);
 }

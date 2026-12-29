@@ -309,7 +309,7 @@ def download_hf_files(repo_id: str, dst_dir: pathlib.Path) -> None:
 def export_gemma4(model_dir: pathlib.Path, out_path: pathlib.Path, quant: str, include_audio: bool, include_vision: bool, name: str) -> None:
     t0 = time.time()
     cfg = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
-    tc = cfg.get("text_config", cfg)
+    tc = cfg.get("text_config") or (cfg.get("encoder_config") or {}).get("text_config") or (cfg.get("backbone_config") or {}).get("text_config") or cfg
 
     st_path = model_dir / "model.safetensors"
     with open(st_path, "rb") as f:
