@@ -472,3 +472,48 @@ HEAD `daf19d6cb76b4dcb3cf548c5a6562db5b86acb44`. Оба ревью провер�
   - `zig build test --summary all` (чистый кэш): **`206/207 tests passed (1 skipped), 0 fail`**.
   - `zig build -Doptimize=ReleaseFast` & `zig build release`: **exit 0** (0 предупреждений, 0 утечек путей build-машины).
   - `DA_VERIFY R1` (`vedmalex / gemini-helium (high)`): `0 CRITICAL / 0 HIGH`, `1 MEDIUM` + `3 LOW` → все исправлены → **`DA_VERIFY R2`: `PASS` (0 открытых замечаний)**. Риски `W17-R1..W17-R5` закрыты в `RISK_REGISTER.md`.
+
+## 2026-12-27 — Wave 19: Native Pure-Zig `Qwen3-TTS-12Hz` (`0.6B` & `1.7B`) Inference Engine (Metal GPU + Portable `@Vector` CPU, `B=1` & `B=1..8` Continuous Batching)
+
+- **План:** `docs/WAVE19_PLAN.md` (прошёл `Critic R1 → R2`, `0 CRITICAL / 0 HIGH / 0 MEDIUM`, `PLAN_GATE APPROVED`).
+- **Треки и файлы (0 C/C++, 0 Python в рантайме, 0 inline `asm`):**
+  - `W19-A1`: `src/core/gguf.zig` (`BlockQ4_0`, `copyToF32` для `q4_0`/`q5_0`, unaligned-safe `string_array`/`u32_array` метаданные), `src/core/kernels.zig` (`@Vector` `dotQ4_0`/`matvecQ4_0`/`matMulQ4_0`), `src/core/conformer.zig` & `src/core/causal_lm.zig` (`.q4_0`), `src/core/metal_gguf.zig` (`WeightKind.q4_0`, `gguf_q4_0_gemm_sg`/`matvec`, register-reuse `gguf_q{4,5,8}_0_matvec_b` для `B=1..8`, потокобезопасный `pub` Metal bridge + non-macOS `MetalGgufStub`).
+  - `W19-A2`: `scripts/export_qwen3_tts_gguf.py` (GGUF v3 `schema_version=2` для `0.6B`/`1.7B`, `--quant q8_0|q5_0|q4_0`, гибридный `--cp-quant`, предвычисленные RVQ-кодбуки и `SnakeBeta`, `F16` 12 Hz декодер).
+  - `W19-B`: `src/core/hf_tokenizer.zig` (`initFromGguf` + NFC-нормализация для `ӣ`/`х̣`), `src/models/qwen3_codec_12hz.zig` (`Qwen3Codec12Hz`, `1920` samples/frame, `chunked_decode`), `src/core/metal_qwen3_codec.zig` (1-command-buffer `simdgroup_matrix` + fused `SnakeBeta` на Metal GPU, `96%` пика M1 GEMM).
+  - `W19-C`: `src/core/metal_qwen3_tts.zig` (единый `MTLCommandBuffer` на `28L Talker + 15× 5L CodePredictor + GPU sampling`, `F16` KV-кэш, fused `QKV`/`Gate+Up+SwiGLU`/`O+Down residual`, `BM=8×BN=64` `simdgroup_half8x8` MMA, `0.6B` & `1.7B`), `src/models/qwen3_tts.zig` (`BatchSlotScheduler` continuous batching, CPU fallback с `0` Metal-вызовов), `src/dst/qwen3_batch_sim.zig` (multi-seed DST, `120 seeds`, `0 violations`).
+  - `W19-D`: `src/root.zig`, `build.zig`, `src/main.zig` (`z-infer tts --arch qwen3_tts` / авто-детект GGUF с обходом `sanitizeTtsText` для сохранения `+` ударений и `[emotion]`, флаги `--speaker`, `--lang`, `--batch`, `--batch-size`, `--gpu`, `--temp`, `--top-k`, `--top-p`, `--rep-penalty`, `--seed`, `--max-tokens`, `--max-seq`, `--stream`).
+- **Real-Weights Parity (`qwen3_tts_06b_owner_2stage_v2` vs PyTorch `BF16`):**
+  - BPE (`hf_tokenizer.initFromGguf`): **6/6** золотых RU+SA промптов — **100% совпадение token IDs (`0` расхождений)**.
+  - `12 Hz Decoder`: CPU vs PyTorch **`cos = 1.000000`** (`max_diff = 4.10e-4`), Metal GPU vs PyTorch **`cos = 1.000000`** (`max_diff = 5.07e-4`).
+  - `Talker + 15× CodePredictor` (`Q8_0`): `prefill cos = 0.999998`, Talker `logits_step0 cos = 0.999959` (`argmax = 1221`), все 15 подшагов CP `min_cos = 0.999928` (`15/15` greedy match); `Q5_0` vs `Q8_0`: `cos = 0.996325` (`argmax = 1221`); `B=8 == B=1` побитово.
+- **Benchmarks (`docs/WAVE19_BENCH.md`, Apple M1 `ReleaseFast`, AC Power, `Peak RSS ~265 MB`):**
+  - `Q8_0`: `B=1` **`1.25× RT`**, `B=8` **`4.59× RT`** (`110.2 с` за `24.0 с`).
+  - `Q5_0`: `B=1` **`1.64× RT`**, `B=8` **`5.09× RT`** (`119.5 с` за `23.5 с`).
+  - **Hybrid `Q5_0 + CP Q4_0`:** `B=1` **`1.68× RT`**, `B=8` **`5.12× RT`** (`114.2 с` за `22.3 с`, **12.2× быстрее Colab L4**, чистая дикция подтверждена прослушиванием).
+  - Чистый `Q4_0` на 28L Talker `0.6B` отклонён по качеству (`cos = 0.944`, артефакты дикции).
+- **Quality Gates:**
+  - `zig build test --summary all`: **`220/221 tests passed (1 skipped), 0 fail`**.
+  - `zig build dst`: **5/5 симуляций PASS, 0 violations** (включая `qwen3_batch_sim`: `120 seeds, 0 violations`).
+  - `zig build -Dtarget=x86_64-linux`, `zig build -Doptimize=ReleaseFast`, `zig build release` (`PATH_CHECK: CLEAN`): **exit 0**.
+
+
+## 2026-12-27 — Wave 20: Native `Phoneme CTC v2` (`25 Hz`) + `Qwen3-ASR` (`mahanidhi`) GGUF Export & Local Eval
+- **Треки / файлы:**
+  - `W20-A`: `scripts/export_qwen3_asr_gguf.py` — zero-torch GGUF v3 экспортёр для `Qwen3-ASR` (`0.6B`/`1.7B`, `Q5_0`/`Q8_0`/`F16`). Экспортированы изолированные чекпоинты `models/qwen3_asr_06b_mahanidhi_q5.gguf` (`555.2 MB`, val WER `47.34% → 24.66%`) и `models/qwen3_asr_17b_mahanidhi_q5.gguf` (`1419.0 MB`, val WER `43.09% → 23.01%`).
+  - `W20-B`: `src/models/phoneme_ctc.zig` — pure-Zig `PhonemeCtcHead` (v1 `12.5 Hz` и v2 `25 Hz` с `2×` `ConvTranspose1d` + residual `Conv1d`), pre-transposed weight layout + `2× @Vector(8, f32)` FMA, `ctcGreedyDecode` (40 мс таймкоды) и `editAlignment` (PER + `sub`/`del`/`ins`).
+  - `W20-C`: `src/root.zig`, `src/main.zig` — CLI `z-infer phoneme --model <gguf> --head <safetensors> --audio <wav> [--json]`. Локальный прогон на M1 по лекции Маханидхи Свами подтвердил `3.7× RT` (включая загрузку модели) и детекцию `svoːoːmɐnɪroːaːnɪ` (*Svamini Radharani*) там, где ASR пропустил слово.
+- **Quality Gates:**
+  - `zig build test --summary all` — **221/222 passed (1 skipped, 0 fail)**.
+  - `zig build dst` — **5/5 PASS, 0 violations**.
+  - `zig build -Doptimize=ReleaseFast` — **exit 0**.
+- **Temp:** `$TMPDIR/z_infer_target/w20_eval` очищен.
+
+## 2026-12-29 — Wave 24: `libz_infer.dylib` C-ABI + интеграция в `giga-pisar` (arm64)
+
+- **План:** `docs/WAVE24_PLAN.md` (утверждён на `PLAN_GATE`).
+- **Трек W24-A (`z-infer`):**
+  - `include/z_infer.h`, `src/c_api.zig`, `build.zig` — стабильный C-ABI (`Z_INFER_ABI_VERSION = 1`: `z_infer_abi_version`, `z_infer_stt_open`, `z_infer_stt_model_arch`, `z_infer_stt_transcribe_f32`, `z_infer_stt_close`, `z_infer_string_free`) с автоопределением всех 4 STT-архитектур (`gigaam`, `qwen3_asr`, `cohere_v2`, `whisper`) и потокобезопасностью через `SpinFutexLock`.
+  - Проверки: `zig build test -Dtest-filter=c_api` (exit 0), `zig build -Doptimize=ReleaseFast` → `zig-out/lib/libz_infer.dylib` (1.1 MB), `nm -gU` подтвердил экспорт всех 6 `z_infer_*` символов.
+- **Трек W24-B (`/Users/vedmalex/work/giga-pisar`):**
+  - `swift/ZInferBackend.swift`, `swift/bridge.h`, `main.swift`, `swift/SettingsPages.swift`, `build.sh` — добавлены бэкенды `z-infer (C-ABI)` (по умолчанию), `z-infer (HTTP)` (`POST /v1/audio/transcriptions`) и `ONNX (GigaAM)`, выбор папки и всех найденных STT-моделей, удержание модели в памяти по умолчанию (`unloadModel == false`).
+  - Сборка: `./build.sh` (arm64) → `/Applications/Giga Pisar.app` (104M), `otool -L` подтвердил `@rpath/libz_infer.dylib`.

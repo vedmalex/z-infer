@@ -27,6 +27,23 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(exe);
 
+    // C-ABI shared library: `libz_infer.dylib` / `libz_infer.so`
+    const c_api_mod = b.createModule(.{
+        .root_source_file = b.path("src/c_api.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "z_infer", .module = z_infer_mod },
+        },
+    });
+    const c_lib = b.addLibrary(.{
+        .name = "z_infer",
+        .linkage = .dynamic,
+        .root_module = c_api_mod,
+    });
+    b.installArtifact(c_lib);
+
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
     run_cmd.addPassthruArgs();
@@ -46,6 +63,12 @@ pub fn build(b: *std.Build) void {
         .filters = if (test_filter) |f| &.{f} else &.{},
     });
     const run_exe_tests = b.addRunArtifact(exe_tests);
+
+    const c_api_tests = b.addTest(.{
+        .root_module = c_api_mod,
+        .filters = if (test_filter) |f| &.{f} else &.{},
+    });
+    const run_c_api_tests = b.addRunArtifact(c_api_tests);
 
     // DST module & smoke test
     const model_manager_mod = b.createModule(.{
@@ -141,16 +164,40 @@ pub fn build(b: *std.Build) void {
     });
     const run_tts_mlp_reuse_dst = b.addRunArtifact(tts_mlp_reuse_dst_exe);
 
+    // Qwen3-TTS Continuous-Batching DST module & test (Wave 19 Rule 8)
+    const qwen3_batch_dst_mod = b.createModule(.{
+        .root_source_file = b.path("src/dst/qwen3_batch_sim.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "z_infer", .module = z_infer_mod },
+        },
+    });
+    const qwen3_batch_dst_tests = b.addTest(.{
+        .root_module = qwen3_batch_dst_mod,
+        .filters = if (test_filter) |f| &.{f} else &.{},
+    });
+    const run_qwen3_batch_dst_tests = b.addRunArtifact(qwen3_batch_dst_tests);
+
+    const qwen3_batch_dst_exe = b.addExecutable(.{
+        .name = "z-infer-qwen3-batch-dst",
+        .root_module = qwen3_batch_dst_mod,
+    });
+    const run_qwen3_batch_dst = b.addRunArtifact(qwen3_batch_dst_exe);
+
     const dst_step = b.step("dst", "Run multi-seed DST simulation suite");
     dst_step.dependOn(&run_dst.step);
     dst_step.dependOn(&run_aosc_dst.step);
     dst_step.dependOn(&run_jobs_dst.step);
     dst_step.dependOn(&run_tts_mlp_reuse_dst.step);
+    dst_step.dependOn(&run_qwen3_batch_dst.step);
 
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_lib_tests.step);
     test_step.dependOn(&run_exe_tests.step);
+    test_step.dependOn(&run_c_api_tests.step);
     test_step.dependOn(&run_tts_mlp_reuse_dst_tests.step);
+    test_step.dependOn(&run_qwen3_batch_dst_tests.step);
     test_step.dependOn(&run_dst_tests.step);
     test_step.dependOn(&run_aosc_dst_tests.step);
     test_step.dependOn(&run_jobs_dst_tests.step);
