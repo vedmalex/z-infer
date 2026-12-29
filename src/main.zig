@@ -22,7 +22,8 @@ const usage =
     \\  z-infer quantize --src <model_dir> --dst <out_dir> [--bits 2|3]
     \\  z-infer panini  morph --model <gguf> (--slp1 <word> [--aligned-ipa-json <path>] | --ipa-ids <csv>) [--beam-size <1..8>] [--max-len <1..63>] [--gpu] [--ref-f32]
     \\  z-infer panini  phon  --model <gguf> (--slp1 <word> [--aligned-ipa-json <path>] | --ipa-ids <csv>) [--index-dir <dir>] [--dtype i8|f16] [--allow-cross-modal] [--top-k <n>] [--threads <n>] [--gpu] [--ref-f32]
-    \\  z-infer panini  ctx   --model <gguf> --candidates-json <path> [--mask-pos <n>] [--gpu] [--ref-f32]
+    \\  z-infer panini  ctx    --model <gguf> --candidates-json <path> [--mask-pos <n>] [--gpu] [--ref-f32]
+    \\  z-infer panini  sandhi --model <gguf> [--surface <str>] [--batch] [--cpu] [--ref-f32]
     \\  z-infer serve   [--host 127.0.0.1] [--port 8093] [--models-dir <dir>] [--model <id>] [--language ru] [--jobs-dir <dir>] [--api-key <key>] [--cors-origin <origins>] [--allow-audio-root <dir>] [--tts-model <dir>] [--voice-cache <vcache>] [--no-gpu] [--threads <n>]
     \\  z-infer --help
     \\
@@ -70,6 +71,14 @@ pub fn main(init: std.process.Init) !void {
         try cmdPanini(gpa, io, args[2..], stdout, stderr);
     } else if (std.mem.eql(u8, cmd, "serve")) {
         try cmdServe(gpa, io, args[2..], stdout, stderr);
+    } else if (std.mem.eql(u8, cmd, "phoneme")) {
+        try cmdPhoneme(gpa, io, args[2..], stdout, stderr);
+    } else if (std.mem.eql(u8, cmd, "models")) {
+        try cmdModels(gpa, io, args[2..], stdout, stderr);
+    } else if (std.mem.eql(u8, cmd, "complete")) {
+        try cmdComplete(gpa, io, args[2..], stdout, stderr);
+    } else if (std.mem.eql(u8, cmd, "chat")) {
+        try cmdChat(gpa, io, args[2..], stdout, stderr);
     } else {
         try stderr.print("Unknown command: {s}\n\n{s}", .{ cmd, usage });
         try stderr.flush();
@@ -645,6 +654,17 @@ fn cmdTts(
     var vc_ref_path: ?[]const u8 = null;
     var vc_cache_path: ?[]const u8 = null;
     var vc_tau: f32 = 0.3;
+    // Qwen3-TTS options (Wave 19)
+    var speaker_arg: ?[]const u8 = null;
+    var lang_arg: []const u8 = "russian";
+    var top_p: f32 = 1.0;
+    var rep_penalty: f32 = 1.05;
+    var max_seq_len: usize = 1024;
+    var streaming_mode: bool = false;
+    var batch_path: ?[]const u8 = null;
+    var batch_size: usize = 8;
+    var out_dir_path: ?[]const u8 = null;
+    var temp_set: bool = false;
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -679,17 +699,49 @@ fn cmdTts(
             i += 1;
             max_frames = try std.fmt.parseInt(usize, args[i], 10);
             max_frames_set = true;
+        } else if (std.mem.eql(u8, args[i], "--max-tokens") and i + 1 < args.len) {
+            i += 1;
+            max_frames = try std.fmt.parseInt(usize, args[i], 10);
+            max_frames_set = true;
         } else if (std.mem.eql(u8, args[i], "--temperature") and i + 1 < args.len) {
             i += 1;
             temperature = try std.fmt.parseFloat(f32, args[i]);
             pocket_temp = temperature;
+            temp_set = true;
         } else if (std.mem.eql(u8, args[i], "--temp") and i + 1 < args.len) {
             i += 1;
             pocket_temp = try std.fmt.parseFloat(f32, args[i]);
             temperature = pocket_temp;
+            temp_set = true;
         } else if (std.mem.eql(u8, args[i], "--top-k") and i + 1 < args.len) {
             i += 1;
             top_k = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--top-p") and i + 1 < args.len) {
+            i += 1;
+            top_p = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, args[i], "--rep-penalty") and i + 1 < args.len) {
+            i += 1;
+            rep_penalty = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, args[i], "--speaker") and i + 1 < args.len) {
+            i += 1;
+            speaker_arg = args[i];
+        } else if (std.mem.eql(u8, args[i], "--lang") and i + 1 < args.len) {
+            i += 1;
+            lang_arg = args[i];
+        } else if (std.mem.eql(u8, args[i], "--max-seq") and i + 1 < args.len) {
+            i += 1;
+            max_seq_len = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--stream")) {
+            streaming_mode = true;
+        } else if (std.mem.eql(u8, args[i], "--batch") and i + 1 < args.len) {
+            i += 1;
+            batch_path = args[i];
+        } else if (std.mem.eql(u8, args[i], "--batch-size") and i + 1 < args.len) {
+            i += 1;
+            batch_size = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--out-dir") and i + 1 < args.len) {
+            i += 1;
+            out_dir_path = args[i];
         } else if (std.mem.eql(u8, args[i], "--seed") and i + 1 < args.len) {
             i += 1;
             seed = try std.fmt.parseInt(u64, args[i], 10);
@@ -805,10 +857,87 @@ fn cmdTts(
             stderr,
         );
         return;
+    } else if (std.mem.eql(u8, tts_arch, "qwen3_tts") or std.mem.eql(u8, tts_arch, "qwen3")) {
+        try cmdTtsQwen3(
+            allocator,
+            io,
+            model_path,
+            text,
+            out_path,
+            batch_path,
+            out_dir_path,
+            batch_size,
+            speaker_arg,
+            lang_arg,
+            threads,
+            .{
+                .speaker = speaker_arg,
+                .language = lang_arg,
+                .max_audio_tokens = if (max_frames_set) max_frames else 256,
+                .use_gpu = use_gpu,
+                .temperature = if (temp_set) temperature else 0.9,
+                .top_k = @intCast(top_k),
+                .top_p = top_p,
+                .repetition_penalty = rep_penalty,
+                .subtalker_dosample = (if (temp_set) temperature else 0.9) > 0.0,
+                .subtalker_temperature = if (temp_set) temperature else 0.9,
+                .subtalker_top_k = @intCast(top_k),
+                .subtalker_top_p = top_p,
+                .seed = seed,
+                .non_streaming_mode = !streaming_mode,
+                .max_seq_len = max_seq_len,
+            },
+            stdout,
+            stderr,
+        );
+        return;
     } else if (!std.mem.eql(u8, tts_arch, "higgs")) {
-        try stderr.print("Unsupported --arch: {s} (expected 'higgs', 'f5', or 'pocket')\n", .{tts_arch});
+        try stderr.print("Unsupported --arch: {s} (expected 'higgs', 'f5', 'pocket', or 'qwen3_tts')\n", .{tts_arch});
         try stderr.flush();
         std.process.exit(2);
+    }
+
+    // Auto-dispatch Qwen3-TTS GGUF BEFORE sanitizeTtsText (so '+' stress & '[emotion]' tags are preserved!)
+    if (model_path != null and std.mem.endsWith(u8, model_path.?, ".gguf")) {
+        var g_probe = try z_infer.gguf.GenericGguf.openWithOptions(allocator, io, model_path.?, .{ .register_metal = false });
+        const probe_arch = g_probe.getString("general.architecture");
+        const is_qwen3 = probe_arch != null and std.mem.eql(u8, probe_arch.?, "qwen3_tts");
+        g_probe.deinit();
+        if (is_qwen3) {
+            try cmdTtsQwen3(
+                allocator,
+                io,
+                model_path,
+                text,
+                out_path,
+                batch_path,
+                out_dir_path,
+                batch_size,
+                speaker_arg,
+                lang_arg,
+                threads,
+                .{
+                    .speaker = speaker_arg,
+                    .language = lang_arg,
+                    .max_audio_tokens = if (max_frames_set) max_frames else 256,
+                    .use_gpu = use_gpu,
+                    .temperature = if (temp_set) temperature else 0.9,
+                    .top_k = @intCast(top_k),
+                    .top_p = top_p,
+                    .repetition_penalty = rep_penalty,
+                    .subtalker_dosample = (if (temp_set) temperature else 0.9) > 0.0,
+                    .subtalker_temperature = if (temp_set) temperature else 0.9,
+                    .subtalker_top_k = @intCast(top_k),
+                    .subtalker_top_p = top_p,
+                    .seed = seed,
+                    .non_streaming_mode = !streaming_mode,
+                    .max_seq_len = max_seq_len,
+                },
+                stdout,
+                stderr,
+            );
+            return;
+        }
     }
 
     if (model_path == null or text == null or out_path == null) {
@@ -905,25 +1034,7 @@ fn cmdTts(
         std.process.exit(2);
     };
 
-    if (std.mem.eql(u8, arch, "qwen3_tts")) {
-        var model = try z_infer.qwen3_tts.Qwen3TtsModel.initFromGenericGguf(allocator, io, &g, threads);
-        defer model.deinit();
-        var res = try model.synthesize(allocator, text_audit.clean_text, .{});
-        defer res.deinit(allocator);
-        const q = z_infer.audio.analyzeAudioQuality(res.pcm, 0.35);
-        if (!q.isClean()) {
-            try stderr.print(
-                "Warning: TTS audio quality check failed (is_silent={}, clicks={}, clipped={}, full_scale={d:.4}, dc={d:.4}, non_finite={})\n",
-                .{ q.is_silent, q.click_count, q.clipped_samples, q.full_scale_fraction, q.dc_offset, q.non_finite_samples },
-            );
-            try stderr.flush();
-        }
-        try z_infer.audio.writeWavFile(allocator, io, out_path.?, res.pcm, res.sample_rate);
-        try stdout.print(
-            "{{\"out\":\"{s}\",\"samples\":{d},\"sample_rate\":{d},\"is_clean\":{},\"click_count\":{d},\"clipped_samples\":{d},\"full_scale_fraction\":{d:.6},\"is_silent\":{}}}\n",
-            .{ out_path.?, res.pcm.len, res.sample_rate, q.isClean(), q.click_count, q.clipped_samples, q.full_scale_fraction, q.is_silent },
-        );
-    } else if (std.mem.eql(u8, arch, "higgs_tts")) {
+    if (std.mem.eql(u8, arch, "higgs_tts")) {
         var model = try z_infer.higgs_tts.HiggsTtsModel.initFromGenericGguf(allocator, io, &g, threads);
         defer model.deinit();
         var res = try model.synthesize(allocator, text_audit.clean_text, .{});
@@ -946,6 +1057,207 @@ fn cmdTts(
         try stderr.flush();
         std.process.exit(2);
     }
+    try stdout.flush();
+}
+
+const ParsedBatchLine = struct {
+    text: []u8,
+    speaker: ?[]u8 = null,
+    language: ?[]u8 = null,
+    out_name: ?[]u8 = null,
+
+    fn deinit(self: *ParsedBatchLine, allocator: std.mem.Allocator) void {
+        allocator.free(self.text);
+        if (self.speaker) |s| allocator.free(s);
+        if (self.language) |l| allocator.free(l);
+        if (self.out_name) |o| allocator.free(o);
+    }
+};
+
+fn parseQwen3BatchJsonl(
+    allocator: std.mem.Allocator,
+    content: []const u8,
+) !std.ArrayList(ParsedBatchLine) {
+    var list: std.ArrayList(ParsedBatchLine) = .empty;
+    errdefer {
+        for (list.items) |*it| it.deinit(allocator);
+        list.deinit(allocator);
+    }
+
+    const LineJson = struct {
+        text: []const u8,
+        speaker: ?[]const u8 = null,
+        lang: ?[]const u8 = null,
+        language: ?[]const u8 = null,
+        out: ?[]const u8 = null,
+    };
+
+    var lines = std.mem.splitScalar(u8, content, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0) continue;
+        if (line[0] == '{') {
+            var parsed = try std.json.parseFromSlice(LineJson, allocator, line, .{ .ignore_unknown_fields = true });
+            defer parsed.deinit();
+            const v = parsed.value;
+            const txt_dup = try allocator.dupe(u8, v.text);
+            errdefer allocator.free(txt_dup);
+            const spk_dup: ?[]u8 = if (v.speaker) |s| try allocator.dupe(u8, s) else null;
+            errdefer if (spk_dup) |s| allocator.free(s);
+            const lang_src = v.language orelse v.lang;
+            const lang_dup: ?[]u8 = if (lang_src) |l| try allocator.dupe(u8, l) else null;
+            errdefer if (lang_dup) |l| allocator.free(l);
+            const out_dup: ?[]u8 = if (v.out) |o| try allocator.dupe(u8, o) else null;
+            errdefer if (out_dup) |o| allocator.free(o);
+            try list.append(allocator, .{
+                .text = txt_dup,
+                .speaker = spk_dup,
+                .language = lang_dup,
+                .out_name = out_dup,
+            });
+        } else {
+            // Plain text line: preserve '+' stress and '[emotion]' tags verbatim!
+            try list.append(allocator, .{ .text = try allocator.dupe(u8, line) });
+        }
+    }
+    return list;
+}
+
+fn cmdTtsQwen3(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    model_path: ?[]const u8,
+    text: ?[]const u8,
+    out_path: ?[]const u8,
+    batch_path: ?[]const u8,
+    out_dir_path: ?[]const u8,
+    batch_size: usize,
+    default_speaker: ?[]const u8,
+    default_lang: []const u8,
+    threads: usize,
+    opts: z_infer.qwen3_tts.SynthOptions,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+) !void {
+    if (model_path == null) {
+        try stderr.writeAll("qwen3_tts requires --model <model.gguf>\n");
+        try stderr.flush();
+        std.process.exit(2);
+    }
+    if (batch_path == null and (text == null or out_path == null)) {
+        try stderr.writeAll(
+            "qwen3_tts requires either:\n" ++
+                "  --model <gguf> --text \"...\" --out <out.wav> [--speaker <name>] [--lang russian|auto] [--gpu]\n" ++
+                "or:\n" ++
+                "  --model <gguf> --batch <lines.jsonl> --out-dir <dir> [--batch-size 1..8] [--gpu]\n",
+        );
+        try stderr.flush();
+        std.process.exit(2);
+    }
+
+    const t_load0 = std.Io.Clock.awake.now(io);
+    var g = try z_infer.gguf.GenericGguf.openWithOptions(allocator, io, model_path.?, .{
+        .register_metal = opts.use_gpu,
+    });
+    defer g.deinit();
+
+    var model = try z_infer.qwen3_tts.Qwen3TtsModel.initFromGenericGguf(allocator, io, &g, threads);
+    defer model.deinit();
+    const t_load1 = std.Io.Clock.awake.now(io);
+    const load_ms: f64 = @as(f64, @floatFromInt(t_load0.durationTo(t_load1).nanoseconds)) / 1_000_000.0;
+
+    if (batch_path) |bp| {
+        const bf = try std.Io.Dir.cwd().openFile(io, bp, .{ .mode = .read_only });
+        defer bf.close(io);
+        const bstat = try bf.stat(io);
+        const blen: usize = @intCast(bstat.size);
+        const bbuf = try allocator.alloc(u8, blen);
+        defer allocator.free(bbuf);
+        _ = try bf.readPositionalAll(io, bbuf, 0);
+
+        var parsed_lines = try parseQwen3BatchJsonl(allocator, bbuf);
+        defer {
+            for (parsed_lines.items) |*it| it.deinit(allocator);
+            parsed_lines.deinit(allocator);
+        }
+
+        const target_dir = out_dir_path orelse ".";
+        std.Io.Dir.cwd().createDirPath(io, target_dir) catch {};
+
+        var items = try allocator.alloc(z_infer.qwen3_tts.BatchItem, parsed_lines.items.len);
+        defer allocator.free(items);
+        for (parsed_lines.items, 0..) |pl, idx| {
+            items[idx] = .{
+                .text = pl.text,
+                .speaker = pl.speaker orelse default_speaker,
+                .language = pl.language orelse default_lang,
+            };
+        }
+
+        const eff_bs = @max(@as(usize, 1), @min(batch_size, z_infer.qwen3_tts.MAX_BATCH));
+        const t0 = std.Io.Clock.awake.now(io);
+        const results = try model.synthesizeBatch(allocator, items, opts, eff_bs);
+        defer {
+            for (results) |*r| r.deinit(allocator);
+            allocator.free(results);
+        }
+        const t1 = std.Io.Clock.awake.now(io);
+        const elapsed_ms: f64 = @as(f64, @floatFromInt(t0.durationTo(t1).nanoseconds)) / 1_000_000.0;
+
+        var total_samples: usize = 0;
+        var total_frames: usize = 0;
+        var clean_count: usize = 0;
+        for (results, 0..) |r, idx| {
+            total_samples += r.pcm.len;
+            total_frames += r.n_frames;
+            const q = z_infer.audio.analyzeAudioQuality(r.pcm, 0.35);
+            if (q.isClean()) clean_count += 1;
+            const fname = if (parsed_lines.items[idx].out_name) |on|
+                try std.fmt.allocPrint(allocator, "{s}/{s}", .{ target_dir, on })
+            else
+                try std.fmt.allocPrint(allocator, "{s}/line_{d:0>4}.wav", .{ target_dir, idx });
+            defer allocator.free(fname);
+            try z_infer.audio.writeWavFile(allocator, io, fname, r.pcm, r.sample_rate);
+        }
+        const sr_f: f64 = @floatFromInt(model.hp.sample_rate);
+        const audio_s: f64 = @as(f64, @floatFromInt(total_samples)) / sr_f;
+        const elapsed_s: f64 = elapsed_ms / 1000.0;
+        const xrt: f64 = if (elapsed_s > 0.0) audio_s / elapsed_s else 0.0;
+        const rtf: f64 = if (audio_s > 0.0) elapsed_s / audio_s else 0.0;
+
+        try stdout.print(
+            "{{\"arch\":\"qwen3_tts\",\"mode\":\"batch\",\"items\":{d},\"batch_size\":{d},\"backend\":\"{s}\",\"load_ms\":{d:.1},\"elapsed_ms\":{d:.1},\"frames\":{d},\"audio_s\":{d:.2},\"xrt\":{d:.2},\"rtf\":{d:.4},\"clean_items\":{d},\"out_dir\":\"{s}\"}}\n",
+            .{ results.len, eff_bs, if (opts.use_gpu) "metal" else "cpu", load_ms, elapsed_ms, total_frames, audio_s, xrt, rtf, clean_count, target_dir },
+        );
+        try stdout.flush();
+        return;
+    }
+
+    // Single-utterance synthesis (preserves '+' stress & '[emotion]' tags verbatim!)
+    const t0 = std.Io.Clock.awake.now(io);
+    var res = try model.synthesize(allocator, text.?, opts);
+    defer res.deinit(allocator);
+    const t1 = std.Io.Clock.awake.now(io);
+    const elapsed_ms: f64 = @as(f64, @floatFromInt(t0.durationTo(t1).nanoseconds)) / 1_000_000.0;
+
+    const q = z_infer.audio.analyzeAudioQuality(res.pcm, 0.35);
+    if (!q.isClean()) {
+        try stderr.print(
+            "Warning: Qwen3-TTS audio quality check failed (is_silent={}, clicks={}, clipped={}, full_scale={d:.4}, dc={d:.4}, non_finite={})\n",
+            .{ q.is_silent, q.click_count, q.clipped_samples, q.full_scale_fraction, q.dc_offset, q.non_finite_samples },
+        );
+        try stderr.flush();
+    }
+    try z_infer.audio.writeWavFile(allocator, io, out_path.?, res.pcm, res.sample_rate);
+    const audio_s: f64 = @as(f64, @floatFromInt(res.pcm.len)) / @as(f64, @floatFromInt(res.sample_rate));
+    const elapsed_s: f64 = elapsed_ms / 1000.0;
+    const xrt: f64 = if (elapsed_s > 0.0) audio_s / elapsed_s else 0.0;
+    const rtf: f64 = if (audio_s > 0.0) elapsed_s / audio_s else 0.0;
+
+    try stdout.print(
+        "{{\"arch\":\"qwen3_tts\",\"backend\":\"{s}\",\"out\":\"{s}\",\"load_ms\":{d:.1},\"elapsed_ms\":{d:.1},\"frames\":{d},\"samples\":{d},\"sample_rate\":{d},\"audio_s\":{d:.2},\"xrt\":{d:.2},\"rtf\":{d:.4},\"is_clean\":{},\"click_count\":{d},\"clipped_samples\":{d},\"is_silent\":{}}}\n",
+        .{ if (opts.use_gpu) "metal" else "cpu", out_path.?, load_ms, elapsed_ms, res.n_frames, res.pcm.len, res.sample_rate, audio_s, xrt, rtf, q.isClean(), q.click_count, q.clipped_samples, q.is_silent },
+    );
     try stdout.flush();
 }
 
@@ -1556,7 +1868,8 @@ const panini_usage =
     \\Usage:
     \\  z-infer panini morph --model <gguf> (--slp1 <word> [--aligned-ipa-json <path>] | --ipa-ids <csv>) [--beam-size <1..8>] [--max-len <1..63>] [--gpu] [--ref-f32]
     \\  z-infer panini phon  --model <gguf> (--slp1 <word> [--aligned-ipa-json <path>] | --ipa-ids <csv>) [--index-dir <dir>] [--dtype i8|f16] [--allow-cross-modal] [--top-k <n>] [--threads <n>] [--gpu] [--ref-f32]
-    \\  z-infer panini ctx   --model <gguf> --candidates-json <path> [--mask-pos <n>] [--gpu] [--ref-f32]
+    \\  z-infer panini ctx    --model <gguf> --candidates-json <path> [--mask-pos <n>] [--gpu] [--ref-f32]
+    \\  z-infer panini sandhi --model <gguf> [--surface <str>] [--batch] [--cpu] [--ref-f32]
     \\
 ;
 
@@ -1564,6 +1877,7 @@ const kSchemaMorphInfer = "panini-morph-infer/v1";
 const kSchemaPhonEmbed = "panini-phon-embed/v1";
 const kSchemaPhonSearch = "panini-phon-search/v1";
 const kSchemaCtxRank = "panini-ctx-rank/v1";
+const kSchemaSandhiSplit = "panini-sandhi-v1";
 
 const PaniniErrorEnvelope = struct {
     schema_version: []const u8,
@@ -1889,6 +2203,55 @@ pub fn parsePaniniCtxArgs(args: []const []const u8) PaniniCliParseError!PaniniCt
         .model_path = mp,
         .candidates_json = cj,
         .mask_pos = mask_pos,
+        .use_gpu = use_gpu,
+        .ref_f32 = ref_f32,
+    };
+}
+
+pub const PaniniSandhiCliArgs = struct {
+    model_path: []const u8,
+    surface: ?[]const u8 = null,
+    batch: bool = false,
+    use_gpu: bool = true,
+    ref_f32: bool = false,
+};
+
+pub fn parsePaniniSandhiArgs(args: []const []const u8) PaniniCliParseError!PaniniSandhiCliArgs {
+    var model_path: ?[]const u8 = null;
+    var surface: ?[]const u8 = null;
+    var batch = false;
+    var use_gpu = true;
+    var ref_f32 = false;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            return error.DisplayHelp;
+        } else if (std.mem.eql(u8, arg, "--batch")) {
+            batch = true;
+        } else if (std.mem.eql(u8, arg, "--cpu")) {
+            use_gpu = false;
+        } else if (std.mem.eql(u8, arg, "--gpu")) {
+            use_gpu = true;
+        } else if (std.mem.eql(u8, arg, "--ref-f32")) {
+            ref_f32 = true;
+        } else if (try parseCliFlagValue(args, &i, "--model")) |val| {
+            if (val.len == 0) return error.MissingCliValue;
+            model_path = val;
+        } else if (try parseCliFlagValue(args, &i, "--surface")) |val| {
+            if (val.len == 0) return error.InvalidCliValue;
+            surface = val;
+        } else {
+            return error.UnknownCliArgument;
+        }
+    }
+
+    const mp = model_path orelse return error.MissingCliValue;
+    return .{
+        .model_path = mp,
+        .surface = surface,
+        .batch = batch,
         .use_gpu = use_gpu,
         .ref_f32 = ref_f32,
     };
@@ -2446,6 +2809,144 @@ fn runPaniniCtx(
     return 0;
 }
 
+fn emitSandhiBatchJsonl(
+    allocator: std.mem.Allocator,
+    model: *const z_infer.panini_sandhi.PaniniSandhiModel,
+    surfaces: []const []const u8,
+    infer_opts: z_infer.panini_sandhi.InferOptions,
+    stdout: *std.Io.Writer,
+) !void {
+    if (surfaces.len == 0) return;
+
+    const logits_batch = try model.predictLogitsBatch(allocator, surfaces, infer_opts);
+    defer {
+        for (logits_batch) |row| allocator.free(row);
+        allocator.free(logits_batch);
+    }
+
+    const BoundaryOut = struct {
+        pos: usize,
+        class: u8,
+        prob: f32,
+    };
+    const SandhiLineOut = struct {
+        surface: []const u8,
+        boundaries: []const BoundaryOut,
+    };
+
+    const num_classes = model.config.num_classes;
+    var prob_buf: [64]f32 = undefined;
+    var boundaries: std.ArrayList(BoundaryOut) = .empty;
+    defer boundaries.deinit(allocator);
+
+    for (surfaces, 0..) |s, si| {
+        boundaries.clearRetainingCapacity();
+        const logits = logits_batch[si];
+        for (0..s.len) |pos| {
+            const p = prob_buf[0..num_classes];
+            @memcpy(p, logits[pos * num_classes ..][0..num_classes]);
+            z_infer.panini_common.softmaxInPlace(p);
+            const cls = z_infer.panini_common.argmaxU8(p);
+            if (cls != 0) {
+                try boundaries.append(allocator, .{
+                    .pos = pos,
+                    .class = cls,
+                    .prob = p[cls],
+                });
+            }
+        }
+        const line = SandhiLineOut{
+            .surface = s,
+            .boundaries = boundaries.items,
+        };
+        try stdout.print("{f}\n", .{std.json.fmt(line, .{})});
+    }
+}
+
+fn runPaniniSandhi(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    args: []const []const u8,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+) !u8 {
+    const opts = parsePaniniSandhiArgs(args) catch |err| switch (err) {
+        error.DisplayHelp => {
+            try stdout.writeAll(panini_usage);
+            return 0;
+        },
+        else => {
+            try stderr.print("Invalid arguments for panini sandhi: {s}\n{s}", .{ @errorName(err), panini_usage });
+            return 2;
+        },
+    };
+
+    var model = z_infer.panini_sandhi.PaniniSandhiModel.init(allocator, io, opts.model_path) catch |err| {
+        const err_code: []const u8 = switch (err) {
+            error.SchemaVersionMismatch => "schema_version_mismatch",
+            error.UnsupportedArchitecture => "unsupported_architecture",
+            else => "model_load_failed",
+        };
+        try writePaniniErrorEnvelope(stdout, kSchemaSandhiSplit, err_code, @errorName(err));
+        return 1;
+    };
+    defer model.deinit();
+
+    const infer_opts = z_infer.panini_sandhi.InferOptions{
+        .ref_f32 = opts.ref_f32,
+        .use_gpu = opts.use_gpu,
+    };
+
+    if (opts.surface) |surf| {
+        emitSandhiBatchJsonl(allocator, &model, &.{surf}, infer_opts, stdout) catch |err| {
+            try writePaniniErrorEnvelope(stdout, kSchemaSandhiSplit, "infer_error", @errorName(err));
+            return 1;
+        };
+        return 0;
+    }
+
+    // Batch mode: read 1 SLP1 surface per line from stdin, batching up to 256 surfaces per GPU call.
+    var stdin_buf: [16384]u8 = undefined;
+    var stdin_reader = std.Io.File.stdin().reader(io, &stdin_buf);
+    const reader = &stdin_reader.interface;
+
+    var batch: std.ArrayList([]u8) = .empty;
+    defer {
+        for (batch.items) |s| allocator.free(s);
+        batch.deinit(allocator);
+    }
+
+    while (true) {
+        const maybe_line = reader.takeDelimiter('\n') catch |err| {
+            try writePaniniErrorEnvelope(stdout, kSchemaSandhiSplit, "stdin_read_error", @errorName(err));
+            return 1;
+        };
+        if (maybe_line) |raw_line| {
+            const trimmed = std.mem.trim(u8, raw_line, " \t\r\n");
+            if (trimmed.len == 0) continue;
+            try batch.append(allocator, try allocator.dupe(u8, trimmed));
+            if (batch.items.len >= z_infer.panini_sandhi.MAX_BATCH_SIZE) {
+                emitSandhiBatchJsonl(allocator, &model, batch.items, infer_opts, stdout) catch |err| {
+                    try writePaniniErrorEnvelope(stdout, kSchemaSandhiSplit, "infer_error", @errorName(err));
+                    return 1;
+                };
+                for (batch.items) |s| allocator.free(s);
+                batch.clearRetainingCapacity();
+            }
+        } else {
+            break;
+        }
+    }
+
+    if (batch.items.len > 0) {
+        emitSandhiBatchJsonl(allocator, &model, batch.items, infer_opts, stdout) catch |err| {
+            try writePaniniErrorEnvelope(stdout, kSchemaSandhiSplit, "infer_error", @errorName(err));
+            return 1;
+        };
+    }
+    return 0;
+}
+
 fn cmdPanini(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -2454,7 +2955,7 @@ fn cmdPanini(
     stderr: *std.Io.Writer,
 ) !void {
     if (args.len == 0) {
-        try stderr.print("Missing panini subcommand (expected morph, phon, or ctx)\n{s}", .{panini_usage});
+        try stderr.print("Missing panini subcommand (expected morph, phon, ctx, or sandhi)\n{s}", .{panini_usage});
         try stderr.flush();
         std.process.exit(2);
     }
@@ -2471,6 +2972,8 @@ fn cmdPanini(
         try runPaniniPhon(allocator, io, args[1..], stdout, stderr)
     else if (std.mem.eql(u8, subcmd, "ctx"))
         try runPaniniCtx(allocator, io, args[1..], stdout, stderr)
+    else if (std.mem.eql(u8, subcmd, "sandhi"))
+        try runPaniniSandhi(allocator, io, args[1..], stdout, stderr)
     else blk: {
         try stderr.print("Unknown panini subcommand: {s}\n{s}", .{ subcmd, panini_usage });
         break :blk 2;
@@ -2796,4 +3299,380 @@ test "W17-E Panini: end-to-end synthetic CLI runners and fail-closed exit codes"
         try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"schema_version\":\"panini-ctx-rank/v1\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"op_slots\":[13,0,6,1,0,0,0,0,0,0,0,0,0,0,2,0]") != null);
     }
+}
+
+test "W19-D: Qwen3-TTS batch JSONL parser preserves '+' stress and [emotion] tags" {
+    const allocator = std.testing.allocator;
+    const sample =
+        \\{"text": "[calm] Возвращ+аясь дом+ой, ц+арь ч+увствовал печ+аль.", "speaker": "owner_vedmalex", "lang": "russian", "out": "s01.wav"}
+        \\{"text": "[joy] Сл+ушай, +это же неверо+ятно!", "speaker": "dialogs_m", "language": "russian"}
+        \\[neutral] Пр+осто стр+ока б+ез JSON.
+    ;
+    var parsed = try parseQwen3BatchJsonl(allocator, sample);
+    defer {
+        for (parsed.items) |*it| it.deinit(allocator);
+        parsed.deinit(allocator);
+    }
+    try std.testing.expectEqual(@as(usize, 3), parsed.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, parsed.items[0].text, "[calm]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, parsed.items[0].text, "Возвращ+аясь") != null);
+    try std.testing.expectEqualStrings("owner_vedmalex", parsed.items[0].speaker.?);
+    try std.testing.expectEqualStrings("s01.wav", parsed.items[0].out_name.?);
+    try std.testing.expect(std.mem.indexOf(u8, parsed.items[1].text, "[joy]") != null);
+    try std.testing.expectEqualStrings("dialogs_m", parsed.items[1].speaker.?);
+    try std.testing.expect(std.mem.indexOf(u8, parsed.items[2].text, "стр+ока") != null);
+}
+
+fn cmdPhoneme(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    args: []const []const u8,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+) !void {
+    var model_path: ?[]const u8 = null;
+    var head_path: ?[]const u8 = null;
+    var audio_path: ?[]const u8 = null;
+    var n_threads: usize = 4;
+    var json_out: bool = false;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--model") and i + 1 < args.len) {
+            i += 1;
+            model_path = args[i];
+        } else if (std.mem.eql(u8, args[i], "--head") and i + 1 < args.len) {
+            i += 1;
+            head_path = args[i];
+        } else if (std.mem.eql(u8, args[i], "--audio") and i + 1 < args.len) {
+            i += 1;
+            audio_path = args[i];
+        } else if (std.mem.eql(u8, args[i], "--threads") and i + 1 < args.len) {
+            i += 1;
+            n_threads = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--json")) {
+            json_out = true;
+        }
+    }
+
+    const mp = model_path orelse {
+        try stderr.print("Usage: z-infer phoneme --model <qwen3_asr.gguf> --head <phoneme_ctc_head.safetensors> --audio <file.wav> [--threads N] [--json]\n", .{});
+        try stderr.flush();
+        std.process.exit(2);
+    };
+    const hp = head_path orelse {
+        try stderr.print("Missing --head <phoneme_ctc_head.safetensors>\n", .{});
+        try stderr.flush();
+        std.process.exit(2);
+    };
+    const ap = audio_path orelse {
+        try stderr.print("Missing --audio <file.wav>\n", .{});
+        try stderr.flush();
+        std.process.exit(2);
+    };
+
+    var asr = try z_infer.models.qwen3_asr.Qwen3AsrModel.initFromGguf(allocator, io, mp, n_threads);
+    defer asr.deinit();
+
+    var head = try z_infer.models.phoneme_ctc.PhonemeCtcHead.initFromSafetensors(allocator, io, hp);
+    defer head.deinit();
+
+    var wav = try z_infer.audio.readWavFile(allocator, io, ap);
+    defer wav.deinit(allocator);
+    const pcm_16k = if (wav.sample_rate == 16000)
+        wav.samples
+    else
+        try z_infer.audio.resampleTo16k(allocator, wav.samples, wav.sample_rate);
+    defer if (wav.sample_rate != 16000) allocator.free(pcm_16k);
+
+    var res = try head.inferFromPcm16k(allocator, &asr, pcm_16k);
+    defer res.deinit(allocator);
+
+    if (json_out) {
+        try stdout.print("{{\"ipa\":\"{s}\",\"frame_ms\":{d:.1},\"n_frames\":{d},\"n_spans\":{d},\"spans\":[", .{
+            res.ipa_text,
+            res.frame_ms,
+            res.n_frames,
+            res.spans.len,
+        });
+        for (res.spans, 0..) |sp, si| {
+            if (si > 0) try stdout.print(",", .{});
+            try stdout.print("{{\"sym\":\"{s}\",\"start_ms\":{d:.1},\"end_ms\":{d:.1},\"prob\":{d:.3}}}", .{
+                sp.symbol,
+                sp.start_ms,
+                sp.end_ms,
+                sp.avg_prob,
+            });
+        }
+        try stdout.print("]}}\n", .{});
+    } else {
+        try stdout.print("IPA: {s}\n", .{res.ipa_text});
+    }
+    try stdout.flush();
+}
+
+fn cmdModels(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    args: []const []const u8,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+) !void {
+    _ = stderr;
+    var dir_path: []const u8 = "models";
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if ((std.mem.eql(u8, args[i], "--dir") or std.mem.eql(u8, args[i], "-d")) and i + 1 < args.len) {
+            i += 1;
+            dir_path = args[i];
+        }
+    }
+
+    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch |err| {
+        try stdout.print("No models directory '{s}' ({s})\n", .{ dir_path, @errorName(err) });
+        try stdout.flush();
+        return;
+    };
+    defer dir.close(io);
+
+    try stdout.print("{s:<38} {s:<10} {s:<12} {s:<10} {s}\n", .{ "MODEL", "SIZE", "ARCH", "QUANT", "MODALITIES" });
+    try stdout.print("{s}\n", .{"----------------------------------------------------------------------------------------"});
+
+    var it = dir.iterate();
+    var count: usize = 0;
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        if (!std.mem.endsWith(u8, entry.name, ".gguf")) continue;
+
+        const full_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir_path, entry.name });
+        defer allocator.free(full_path);
+
+        const st = dir.statFile(io, entry.name, .{}) catch continue;
+        const size_gb = @as(f64, @floatFromInt(st.size)) / 1e9;
+
+        var g = z_infer.gguf.GenericGguf.openWithOptions(allocator, io, full_path, .{ .register_metal = false }) catch {
+            try stdout.print("{s:<38} {d:>6.2} GB  {s:<12} {s:<10} {s}\n", .{ entry.name, size_gb, "invalid", "-", "-" });
+            continue;
+        };
+        defer g.deinit();
+
+        const arch = g.getString("general.architecture") orelse "unknown";
+        const quant = g.getString("gemma4.quant_scheme") orelse "-";
+        const has_audio = (g.getU32Opt("gemma4.has_audio") orelse 0) != 0;
+        const has_vision = (g.getU32Opt("gemma4.has_vision") orelse 0) != 0;
+        var mod_buf: [64]u8 = undefined;
+        const mods = if (std.mem.eql(u8, arch, "gemma4"))
+            try std.fmt.bufPrint(&mod_buf, "text{s}{s}", .{
+                if (has_audio) "+audio" else "",
+                if (has_vision) "+vision/video" else "",
+            })
+        else
+            "default";
+
+        try stdout.print("{s:<38} {d:>6.2} GB  {s:<12} {s:<10} {s}\n", .{ entry.name, size_gb, arch, quant, mods });
+        count += 1;
+    }
+    if (count == 0) {
+        try stdout.print("(no .gguf models found in '{s}')\n", .{dir_path});
+    }
+    try stdout.flush();
+}
+
+fn cmdComplete(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    args: []const []const u8,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+) !void {
+    var model_path: ?[]const u8 = null;
+    var prompt: ?[]const u8 = null;
+    var max_tokens: usize = 256;
+    var max_seq: u32 = 2048;
+    var temp: f32 = 0.7;
+    var top_k: u32 = 40;
+    var top_p: f32 = 0.95;
+    var use_metal: bool = true;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if ((std.mem.eql(u8, args[i], "--model") or std.mem.eql(u8, args[i], "-m")) and i + 1 < args.len) {
+            i += 1;
+            model_path = args[i];
+        } else if ((std.mem.eql(u8, args[i], "--prompt") or std.mem.eql(u8, args[i], "-p")) and i + 1 < args.len) {
+            i += 1;
+            prompt = args[i];
+        } else if (std.mem.eql(u8, args[i], "--max-tokens") and i + 1 < args.len) {
+            i += 1;
+            max_tokens = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--ctx") and i + 1 < args.len) {
+            i += 1;
+            max_seq = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--temp") and i + 1 < args.len) {
+            i += 1;
+            temp = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, args[i], "--top-k") and i + 1 < args.len) {
+            i += 1;
+            top_k = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--top-p") and i + 1 < args.len) {
+            i += 1;
+            top_p = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, args[i], "--no-metal")) {
+            use_metal = false;
+        }
+    }
+
+    const mp = model_path orelse {
+        try stderr.writeAll("Usage: z-infer complete --model <path.gguf> --prompt <text> [--max-tokens 256 --temp 0.7 --no-metal]\n");
+        try stderr.flush();
+        std.process.exit(2);
+    };
+    const pr = prompt orelse {
+        try stderr.writeAll("Missing --prompt\n");
+        try stderr.flush();
+        std.process.exit(2);
+    };
+
+    var model = try z_infer.models.gemma4.Gemma4Model.load(allocator, io, mp, max_seq, use_metal);
+    defer model.deinit();
+
+    const prompt_ids = try model.tokenizer.encode(allocator, pr, true);
+    defer allocator.free(prompt_ids);
+
+    var logits: []const f32 = &.{};
+    for (prompt_ids, 0..) |tid, pos| {
+        logits = try model.forwardToken(tid, pos);
+    }
+
+    var rng = std.Random.DefaultPrng.init(42);
+    var generated: std.ArrayListUnmanaged(u32) = .empty;
+    defer generated.deinit(allocator);
+    var piece_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer piece_buf.deinit(allocator);
+
+    const sample_params = z_infer.models.gemma4.SampleParams{
+        .temperature = temp,
+        .top_k = top_k,
+        .top_p = top_p,
+    };
+
+    var step: usize = 0;
+    while (step < max_tokens) : (step += 1) {
+        const recent_start = if (generated.items.len > 64) generated.items.len - 64 else 0;
+        const next_id = z_infer.models.gemma4.Gemma4Model.sampleToken(logits, generated.items[recent_start..], sample_params, &rng);
+        if (model.tokenizer.isStopToken(next_id)) break;
+        try generated.append(allocator, next_id);
+
+        piece_buf.clearRetainingCapacity();
+        try model.tokenizer.decodeToken(allocator, next_id, true, &piece_buf);
+        try stdout.writeAll(piece_buf.items);
+        try stdout.flush();
+
+        if (model.cur_pos >= model.cfg.max_seq_len) break;
+        logits = try model.forwardToken(next_id, model.cur_pos);
+    }
+    try stdout.writeAll("\n");
+    try stdout.flush();
+}
+
+fn cmdChat(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    args: []const []const u8,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+) !void {
+    var model_path: ?[]const u8 = null;
+    var system_prompt: ?[]const u8 = null;
+    var user_prompt: ?[]const u8 = null;
+    var max_tokens: usize = 512;
+    var max_seq: u32 = 4096;
+    var temp: f32 = 0.7;
+    var thinking: bool = false;
+    var use_metal: bool = true;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if ((std.mem.eql(u8, args[i], "--model") or std.mem.eql(u8, args[i], "-m")) and i + 1 < args.len) {
+            i += 1;
+            model_path = args[i];
+        } else if ((std.mem.eql(u8, args[i], "--system") or std.mem.eql(u8, args[i], "-s")) and i + 1 < args.len) {
+            i += 1;
+            system_prompt = args[i];
+        } else if ((std.mem.eql(u8, args[i], "--prompt") or std.mem.eql(u8, args[i], "-p")) and i + 1 < args.len) {
+            i += 1;
+            user_prompt = args[i];
+        } else if (std.mem.eql(u8, args[i], "--max-tokens") and i + 1 < args.len) {
+            i += 1;
+            max_tokens = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--ctx") and i + 1 < args.len) {
+            i += 1;
+            max_seq = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--temp") and i + 1 < args.len) {
+            i += 1;
+            temp = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, args[i], "--thinking")) {
+            thinking = true;
+        } else if (std.mem.eql(u8, args[i], "--no-metal")) {
+            use_metal = false;
+        }
+    }
+
+    const mp = model_path orelse {
+        try stderr.writeAll("Usage: z-infer chat --model <path.gguf> --prompt <text> [--system <text> --thinking --max-tokens 512 --temp 0.7 --no-metal]\n");
+        try stderr.flush();
+        std.process.exit(2);
+    };
+    const up = user_prompt orelse {
+        try stderr.writeAll("Missing --prompt\n");
+        try stderr.flush();
+        std.process.exit(2);
+    };
+
+    var model = try z_infer.models.gemma4.Gemma4Model.load(allocator, io, mp, max_seq, use_metal);
+    defer model.deinit();
+
+    const msgs = [_]z_infer.gemma_tokenizer.ChatMessage{
+        .{ .role = .user, .content = up },
+    };
+    const formatted = try z_infer.gemma_tokenizer.GemmaTokenizer.formatChatPrompt(allocator, &msgs, system_prompt, thinking);
+    defer allocator.free(formatted);
+
+    const prompt_ids = try model.tokenizer.encode(allocator, formatted, true);
+    defer allocator.free(prompt_ids);
+
+    var logits: []const f32 = &.{};
+    for (prompt_ids, 0..) |tid, pos| {
+        logits = try model.forwardToken(tid, pos);
+    }
+
+    var rng = std.Random.DefaultPrng.init(42);
+    var generated: std.ArrayListUnmanaged(u32) = .empty;
+    defer generated.deinit(allocator);
+    var piece_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer piece_buf.deinit(allocator);
+
+    const sample_params = z_infer.models.gemma4.SampleParams{
+        .temperature = temp,
+        .top_k = 40,
+        .top_p = 0.95,
+    };
+
+    var step: usize = 0;
+    while (step < max_tokens) : (step += 1) {
+        const recent_start = if (generated.items.len > 64) generated.items.len - 64 else 0;
+        const next_id = z_infer.models.gemma4.Gemma4Model.sampleToken(logits, generated.items[recent_start..], sample_params, &rng);
+        if (model.tokenizer.isStopToken(next_id)) break;
+        try generated.append(allocator, next_id);
+
+        piece_buf.clearRetainingCapacity();
+        try model.tokenizer.decodeToken(allocator, next_id, true, &piece_buf);
+        try stdout.writeAll(piece_buf.items);
+        try stdout.flush();
+
+        if (model.cur_pos >= model.cfg.max_seq_len) break;
+        logits = try model.forwardToken(next_id, model.cur_pos);
+    }
+    try stdout.writeAll("\n");
+    try stdout.flush();
 }

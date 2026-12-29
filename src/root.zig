@@ -14,6 +14,7 @@ pub const core = struct {
     pub const causal_lm = @import("core/causal_lm.zig");
     pub const safetensors = @import("core/safetensors.zig");
     pub const hf_tokenizer = @import("core/hf_tokenizer.zig");
+    pub const gemma_tokenizer = @import("core/gemma_tokenizer.zig");
     pub const dac_decoder = @import("core/dac_decoder.zig");
     pub const quantize_safetensors = @import("core/quantize_safetensors.zig");
     pub const metal = @import("core/metal.zig");
@@ -21,6 +22,8 @@ pub const core = struct {
     pub const metal_gguf = @import("core/metal_gguf.zig");
     pub const metal_pocket = @import("core/metal_pocket.zig");
     pub const metal_openvoice = @import("core/metal_openvoice.zig");
+    pub const metal_qwen3_codec = @import("core/metal_qwen3_codec.zig");
+    pub const metal_qwen3_tts = @import("core/metal_qwen3_tts.zig");
     pub const metal_profile = @import("core/metal_profile.zig");
     pub const prune_safetensors = @import("core/prune_safetensors.zig");
     pub const tts_eval = @import("core/tts_eval.zig");
@@ -43,11 +46,13 @@ pub const models = struct {
     pub const whisper = @import("models/whisper.zig");
     pub const gigaam = @import("models/gigaam.zig");
     pub const qwen3_asr = @import("models/qwen3_asr.zig");
+    pub const phoneme_ctc = @import("models/phoneme_ctc.zig");
     pub const cohere_transcribe = @import("models/cohere_transcribe.zig");
     pub const smart_turn = @import("models/smart_turn.zig");
     pub const sava = @import("models/sava.zig");
     pub const ecapa_langid = @import("models/ecapa_langid.zig");
     pub const higgs_stt = @import("models/higgs_stt.zig");
+    pub const qwen3_codec_12hz = @import("models/qwen3_codec_12hz.zig");
     pub const qwen3_tts = @import("models/qwen3_tts.zig");
     pub const higgs_tts = @import("models/higgs_tts.zig");
     pub const higgs_tts_v3 = @import("models/higgs_tts_v3.zig");
@@ -63,6 +68,8 @@ pub const models = struct {
     pub const panini_morph = @import("models/panini_morph.zig");
     pub const panini_phon = @import("models/panini_phon.zig");
     pub const panini_ctx = @import("models/panini_ctx.zig");
+    pub const panini_sandhi = @import("models/panini_sandhi.zig");
+    pub const gemma4 = @import("models/gemma4.zig");
 };
 
 // Convenience top-level re-exports
@@ -77,6 +84,7 @@ pub const conformer = core.conformer;
 pub const causal_lm = core.causal_lm;
 pub const safetensors = core.safetensors;
 pub const hf_tokenizer = core.hf_tokenizer;
+pub const gemma_tokenizer = core.gemma_tokenizer;
 pub const dac_decoder = core.dac_decoder;
 pub const quantize_safetensors = core.quantize_safetensors;
 pub const metal = core.metal;
@@ -84,6 +92,8 @@ pub const metal_f5 = core.metal_f5;
 pub const metal_gguf = core.metal_gguf;
 pub const metal_pocket = core.metal_pocket;
 pub const metal_openvoice = core.metal_openvoice;
+pub const metal_qwen3_codec = core.metal_qwen3_codec;
+pub const metal_qwen3_tts = core.metal_qwen3_tts;
 pub const metal_profile = core.metal_profile;
 pub const prune_safetensors = core.prune_safetensors;
 pub const tts_eval = core.tts_eval;
@@ -105,6 +115,7 @@ pub const smart_turn = models.smart_turn;
 pub const sava = models.sava;
 pub const ecapa_langid = models.ecapa_langid;
 pub const higgs_stt = models.higgs_stt;
+pub const qwen3_codec_12hz = models.qwen3_codec_12hz;
 pub const qwen3_tts = models.qwen3_tts;
 pub const higgs_tts = models.higgs_tts;
 pub const higgs_tts_v3 = models.higgs_tts_v3;
@@ -120,6 +131,7 @@ pub const panini_common = models.panini_common;
 pub const panini_morph = models.panini_morph;
 pub const panini_phon = models.panini_phon;
 pub const panini_ctx = models.panini_ctx;
+pub const panini_sandhi = models.panini_sandhi;
 
 test {
     std.testing.refAllDecls(core.gguf);
@@ -133,6 +145,7 @@ test {
     std.testing.refAllDecls(core.causal_lm);
     std.testing.refAllDecls(core.safetensors);
     std.testing.refAllDecls(core.hf_tokenizer);
+    std.testing.refAllDecls(core.gemma_tokenizer);
     std.testing.refAllDecls(core.dac_decoder);
     std.testing.refAllDecls(core.quantize_safetensors);
     std.testing.refAllDecls(core.metal);
@@ -140,6 +153,8 @@ test {
     std.testing.refAllDecls(core.metal_gguf);
     std.testing.refAllDecls(core.metal_pocket);
     std.testing.refAllDecls(core.metal_openvoice);
+    std.testing.refAllDecls(core.metal_qwen3_codec);
+    std.testing.refAllDecls(core.metal_qwen3_tts);
     std.testing.refAllDecls(core.metal_profile);
     std.testing.refAllDecls(core.prune_safetensors);
     std.testing.refAllDecls(core.tts_eval);
@@ -161,6 +176,7 @@ test {
     std.testing.refAllDecls(models.sava);
     std.testing.refAllDecls(models.ecapa_langid);
     std.testing.refAllDecls(models.higgs_stt);
+    std.testing.refAllDecls(models.qwen3_codec_12hz);
     std.testing.refAllDecls(models.qwen3_tts);
     std.testing.refAllDecls(models.higgs_tts);
     std.testing.refAllDecls(models.higgs_tts_v3);
@@ -173,4 +189,6 @@ test {
     std.testing.refAllDecls(models.panini_morph);
     std.testing.refAllDecls(models.panini_phon);
     std.testing.refAllDecls(models.panini_ctx);
+    std.testing.refAllDecls(models.panini_sandhi);
+    std.testing.refAllDecls(models.gemma4);
 }

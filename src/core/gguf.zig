@@ -13,6 +13,15 @@ pub const GgmlType = enum(u32) {
     _,
 };
 
+pub const BlockQ4_0 = extern struct {
+    d: f16,
+    qs: [16]u8,
+
+    comptime {
+        std.debug.assert(@sizeOf(BlockQ4_0) == 18);
+    }
+};
+
 pub const BlockQ5_0 = extern struct {
     d: f16,
     qh: [4]u8,
@@ -40,7 +49,8 @@ pub const TensorView = struct {
     data: []const u8,
 
     pub fn numElements(self: TensorView) error{ Overflow, InvalidTensorShape }!usize {
-        if (self.n_dims == 0 or self.n_dims > 4) return error.InvalidTensorShape;
+        if (self.n_dims == 0) return 1;
+        if (self.n_dims > 4) return error.InvalidTensorShape;
         var n: usize = 1;
         var i: u32 = 0;
         while (i < self.n_dims) : (i += 1) {
@@ -56,6 +66,10 @@ pub const TensorView = struct {
         return switch (self.dtype) {
             .f32 => std.math.mul(usize, ne, 4),
             .f16 => std.math.mul(usize, ne, 2),
+            .q4_0 => blk: {
+                if (self.dims[0] % 32 != 0 or ne % 32 != 0) return error.InvalidTensorShape;
+                break :blk std.math.mul(usize, ne / 32, @sizeOf(BlockQ4_0));
+            },
             .q5_0 => blk: {
                 if (self.dims[0] % 32 != 0 or ne % 32 != 0) return error.InvalidTensorShape;
                 break :blk std.math.mul(usize, ne / 32, @sizeOf(BlockQ5_0));
@@ -75,6 +89,11 @@ pub const TensorView = struct {
 
     pub fn asF16Ptr(self: TensorView) [*]align(1) const f16 {
         std.debug.assert(self.dtype == .f16);
+        return @ptrCast(self.data.ptr);
+    }
+
+    pub fn asQ4_0Ptr(self: TensorView) [*]align(1) const BlockQ4_0 {
+        std.debug.assert(self.dtype == .q4_0);
         return @ptrCast(self.data.ptr);
     }
 
@@ -107,6 +126,49 @@ pub const TensorView = struct {
                 for (out, 0..ne) |*dst, i| dst.* = @floatCast(src[i]);
                 return out;
             },
+            .q4_0 => {
+                const nbytes = try self.byteSize();
+                if (self.data.len < nbytes) return error.TruncatedTensorData;
+                const out = try allocator.alloc(f32, ne);
+                const src = self.asQ4_0Ptr();
+                const n_blocks = ne / 32;
+                var b: usize = 0;
+                while (b < n_blocks) : (b += 1) {
+                    const blk = src[b];
+                    const d: f32 = @floatCast(blk.d);
+                    const base = b * 32;
+                    for (0..16) |j| {
+                        const lo: i32 = @as(i32, blk.qs[j] & 0x0F) - 8;
+                        const hi: i32 = @as(i32, blk.qs[j] >> 4) - 8;
+                        out[base + j] = @as(f32, @floatFromInt(lo)) * d;
+                        out[base + 16 + j] = @as(f32, @floatFromInt(hi)) * d;
+                    }
+                }
+                return out;
+            },
+            .q5_0 => {
+                const nbytes = try self.byteSize();
+                if (self.data.len < nbytes) return error.TruncatedTensorData;
+                const out = try allocator.alloc(f32, ne);
+                const src = self.asQ5_0Ptr();
+                const n_blocks = ne / 32;
+                var b: usize = 0;
+                while (b < n_blocks) : (b += 1) {
+                    const blk = src[b];
+                    const d: f32 = @floatCast(blk.d);
+                    const qh: u32 = std.mem.readInt(u32, &blk.qh, .little);
+                    const base = b * 32;
+                    for (0..16) |j| {
+                        const xh_0: i32 = @intCast(((qh >> @intCast(j)) & 1) << 4);
+                        const xh_1: i32 = @intCast(((qh >> @intCast(j + 16)) & 1) << 4);
+                        const lo: i32 = (@as(i32, blk.qs[j] & 0x0F) | xh_0) - 16;
+                        const hi: i32 = (@as(i32, blk.qs[j] >> 4) | xh_1) - 16;
+                        out[base + j] = @as(f32, @floatFromInt(lo)) * d;
+                        out[base + 16 + j] = @as(f32, @floatFromInt(hi)) * d;
+                    }
+                }
+                return out;
+            },
             .q8_0 => {
                 const nbytes = try self.byteSize();
                 if (self.data.len < nbytes) return error.TruncatedTensorData;
@@ -136,7 +198,25 @@ pub const MetaValue = union(enum) {
     f32: f32,
     bool: bool,
     string: []const u8,
+    string_array: []const []const u8,
+    u32_array: []const u32,
 };
+
+fn freeMetaValue(allocator: std.mem.Allocator, v: MetaValue) void {
+    switch (v) {
+        .string_array => |arr| if (arr.len > 0) allocator.free(arr),
+        .u32_array => |arr| if (arr.len > 0) allocator.free(arr),
+        else => {},
+    }
+}
+
+fn putMetadata(allocator: std.mem.Allocator, map: *std.StringHashMapUnmanaged(MetaValue), key: []const u8, val: MetaValue) !void {
+    const gop = try map.getOrPut(allocator, key);
+    if (gop.found_existing) {
+        freeMetaValue(allocator, gop.value_ptr.*);
+    }
+    gop.value_ptr.* = val;
+}
 
 pub const GenericGguf = struct {
     allocator: std.mem.Allocator,
@@ -146,6 +226,7 @@ pub const GenericGguf = struct {
     metadata: std.StringHashMapUnmanaged(MetaValue) = .{},
     tensors: std.StringHashMapUnmanaged(TensorView) = .{},
     tokens: [][]const u8 = &.{},
+    has_tokens_array: bool = false,
 
     pub const OpenOptions = struct {
         register_metal: bool = true,
@@ -197,13 +278,18 @@ pub const GenericGguf = struct {
         const n_kv = try r.readInt(u64);
 
         var metadata: std.StringHashMapUnmanaged(MetaValue) = .{};
-        errdefer metadata.deinit(allocator);
+        errdefer {
+            var it = metadata.valueIterator();
+            while (it.next()) |v| freeMetaValue(allocator, v.*);
+            metadata.deinit(allocator);
+        }
 
         var tensors: std.StringHashMapUnmanaged(TensorView) = .{};
         errdefer tensors.deinit(allocator);
 
         var tokens: [][]const u8 = &.{};
         errdefer if (tokens.len > 0) allocator.free(tokens);
+        var has_tokens_array = false;
 
         var alignment: usize = 32;
 
@@ -218,60 +304,79 @@ pub const GenericGguf = struct {
                     if (std.mem.eql(u8, key, "general.alignment") and val > 0 and std.math.isPowerOfTwo(val)) {
                         alignment = @intCast(val);
                     }
-                    try metadata.put(allocator, key, .{ .u32 = val });
+                    try putMetadata(allocator, &metadata, key, .{ .u32 = val });
                 },
                 5 => {
                     const val = try r.readInt(i32);
-                    try metadata.put(allocator, key, .{ .i32 = val });
+                    try putMetadata(allocator, &metadata, key, .{ .i32 = val });
                 },
                 6 => {
                     const val = try r.readF32();
-                    try metadata.put(allocator, key, .{ .f32 = val });
+                    try putMetadata(allocator, &metadata, key, .{ .f32 = val });
                 },
                 7 => {
                     const val = (try r.readInt(u8)) != 0;
-                    try metadata.put(allocator, key, .{ .bool = val });
+                    try putMetadata(allocator, &metadata, key, .{ .bool = val });
                 },
                 8 => {
                     const val = try r.readString();
-                    try metadata.put(allocator, key, .{ .string = val });
+                    try putMetadata(allocator, &metadata, key, .{ .string = val });
                 },
                 9 => {
-                    if (std.mem.eql(u8, key, "tokenizer.ggml.tokens")) {
-                        const et = try r.readInt(u32);
-                        const len = try r.readInt(u64);
-                        if (et == 8) {
-                            if (tokens.len > 0) {
-                                allocator.free(tokens);
-                                tokens = &.{};
-                            }
-                            const tok_len = std.math.cast(usize, len) orelse return error.Overflow;
-                            if (tok_len > 0) {
-                                tokens = try allocator.alloc([]const u8, tok_len);
-                                for (tokens) |*slot| {
-                                    slot.* = try r.readString();
-                                }
-                            }
-                        } else {
-                            const fixed_size: usize = switch (et) {
-                                0, 1, 7 => 1,
-                                2, 3 => 2,
-                                4, 5, 6 => 4,
-                                10, 11, 12 => 8,
-                                else => 0,
-                            };
-                            if (fixed_size > 0) {
-                                const skip_len = try std.math.mul(usize, std.math.cast(usize, len) orelse return error.Overflow, fixed_size);
-                                _ = try r.readBytes(skip_len);
-                            } else {
-                                var j: u64 = 0;
-                                while (j < len) : (j += 1) {
-                                    try r.skipValue(et);
-                                }
+                    const et = try r.readInt(u32);
+                    const len = try r.readInt(u64);
+                    if (std.mem.eql(u8, key, "tokenizer.ggml.tokens") and et == 8) {
+                        if (tokens.len > 0) {
+                            allocator.free(tokens);
+                            tokens = &.{};
+                        }
+                        const tok_len = std.math.cast(usize, len) orelse return error.Overflow;
+                        const min_bytes = try std.math.mul(usize, tok_len, 8);
+                        if (min_bytes > r.buf.len - r.pos) return error.UnexpectedEof;
+                        if (tok_len > 0) {
+                            tokens = try allocator.alloc([]const u8, tok_len);
+                            for (tokens) |*slot| {
+                                slot.* = try r.readString();
                             }
                         }
+                        has_tokens_array = true;
+                    } else if (et == 8) {
+                        const arr_len = std.math.cast(usize, len) orelse return error.Overflow;
+                        const min_bytes = try std.math.mul(usize, arr_len, 8);
+                        if (min_bytes > r.buf.len - r.pos) return error.UnexpectedEof;
+                        const arr: [][]const u8 = if (arr_len > 0) try allocator.alloc([]const u8, arr_len) else &.{};
+                        errdefer if (arr.len > 0) allocator.free(arr);
+                        for (arr) |*slot| {
+                            slot.* = try r.readString();
+                        }
+                        try putMetadata(allocator, &metadata, key, .{ .string_array = arr });
+                    } else if (et == 4) {
+                        const arr_len = std.math.cast(usize, len) orelse return error.Overflow;
+                        const total_bytes = try std.math.mul(usize, arr_len, 4);
+                        if (total_bytes > r.buf.len - r.pos) return error.UnexpectedEof;
+                        const arr: []u32 = if (arr_len > 0) try allocator.alloc(u32, arr_len) else &.{};
+                        errdefer if (arr.len > 0) allocator.free(arr);
+                        for (arr) |*slot| {
+                            slot.* = try r.readInt(u32);
+                        }
+                        try putMetadata(allocator, &metadata, key, .{ .u32_array = arr });
                     } else {
-                        try r.skipValue(vtype);
+                        const fixed_size: usize = switch (et) {
+                            0, 1, 7 => 1,
+                            2, 3 => 2,
+                            4, 5, 6 => 4,
+                            10, 11, 12 => 8,
+                            else => 0,
+                        };
+                        if (fixed_size > 0) {
+                            const skip_len = try std.math.mul(usize, std.math.cast(usize, len) orelse return error.Overflow, fixed_size);
+                            _ = try r.readBytes(skip_len);
+                        } else {
+                            var j: u64 = 0;
+                            while (j < len) : (j += 1) {
+                                try r.skipValue(et);
+                            }
+                        }
                     }
                 },
                 10 => {
@@ -279,7 +384,7 @@ pub const GenericGguf = struct {
                     if (std.mem.eql(u8, key, "general.alignment") and val > 0 and std.math.isPowerOfTwo(val)) {
                         alignment = std.math.cast(usize, val) orelse return error.Overflow;
                     }
-                    try metadata.put(allocator, key, .{ .u64 = val });
+                    try putMetadata(allocator, &metadata, key, .{ .u64 = val });
                 },
                 else => try r.skipValue(vtype),
             }
@@ -350,12 +455,16 @@ pub const GenericGguf = struct {
             .metadata = metadata,
             .tensors = tensors,
             .tokens = tokens,
+            .has_tokens_array = has_tokens_array,
         };
     }
 
     pub fn deinit(self: *GenericGguf) void {
         if (self.tokens.len > 0) self.allocator.free(self.tokens);
         self.tokens = &.{};
+        self.has_tokens_array = false;
+        var it = self.metadata.valueIterator();
+        while (it.next()) |v| freeMetaValue(self.allocator, v.*);
         self.metadata.deinit(self.allocator);
         self.tensors.deinit(self.allocator);
         if (self.owns_mmap) {
@@ -451,6 +560,29 @@ pub const GenericGguf = struct {
             .u64 => |x| x,
             else => null,
         };
+    }
+
+    pub fn getStringArray(self: *const GenericGguf, key: []const u8) ?[]const []const u8 {
+        if (self.metadata.get(key)) |v| {
+            return switch (v) {
+                .string_array => |arr| arr,
+                else => null,
+            };
+        }
+        if (self.has_tokens_array and std.mem.eql(u8, key, "tokenizer.ggml.tokens")) {
+            return self.tokens;
+        }
+        return null;
+    }
+
+    pub fn getU32Array(self: *const GenericGguf, key: []const u8) ?[]const u32 {
+        if (self.metadata.get(key)) |v| {
+            return switch (v) {
+                .u32_array => |arr| arr,
+                else => null,
+            };
+        }
+        return null;
     }
 
     pub fn getTensor(self: *const GenericGguf, name: []const u8) ?TensorView {
@@ -770,7 +902,7 @@ const Cursor = struct {
     pos: usize,
 
     fn readBytes(self: *Cursor, n: usize) ![]const u8 {
-        if (self.pos + n > self.buf.len) return error.UnexpectedEof;
+        if (n > self.buf.len - self.pos) return error.UnexpectedEof;
         const out = self.buf[self.pos .. self.pos + n];
         self.pos += n;
         return out;
@@ -796,7 +928,8 @@ const Cursor = struct {
 
     fn readString(self: *Cursor) ![]const u8 {
         const len = try self.readInt(u64);
-        return self.readBytes(@intCast(len));
+        const n = std.math.cast(usize, len) orelse return error.Overflow;
+        return self.readBytes(n);
     }
 
     fn skipValue(self: *Cursor, vtype: u32) !void {
@@ -834,6 +967,12 @@ test "TensorView.byteSize: valid dtypes, UnsupportedDtype, InvalidTensorShape, O
     const f32_tv = TensorView{ .name = "w", .n_dims = 2, .dims = .{ 4, 8, 1, 1 }, .dtype = .f32, .data = &.{} };
     try std.testing.expectEqual(@as(usize, 128), try f32_tv.byteSize());
 
+    const q4_tv = TensorView{ .name = "q4", .n_dims = 1, .dims = .{ 64, 1, 1, 1 }, .dtype = .q4_0, .data = &.{} };
+    try std.testing.expectEqual(@as(usize, 2 * @sizeOf(BlockQ4_0)), try q4_tv.byteSize());
+
+    const bad_q4 = TensorView{ .name = "bad_q4", .n_dims = 1, .dims = .{ 33, 1, 1, 1 }, .dtype = .q4_0, .data = &.{} };
+    try std.testing.expectError(error.InvalidTensorShape, bad_q4.byteSize());
+
     const q5_tv = TensorView{ .name = "q5", .n_dims = 1, .dims = .{ 64, 1, 1, 1 }, .dtype = .q5_0, .data = &.{} };
     try std.testing.expectEqual(@as(usize, 2 * @sizeOf(BlockQ5_0)), try q5_tv.byteSize());
 
@@ -846,7 +985,7 @@ test "TensorView.byteSize: valid dtypes, UnsupportedDtype, InvalidTensorShape, O
     const bad_q8 = TensorView{ .name = "bad_q", .n_dims = 1, .dims = .{ 33, 1, 1, 1 }, .dtype = .q8_0, .data = &.{} };
     try std.testing.expectError(error.InvalidTensorShape, bad_q8.byteSize());
 
-    const bad_dtype = TensorView{ .name = "u", .n_dims = 1, .dims = .{ 32, 1, 1, 1 }, .dtype = .q4_0, .data = &.{} };
+    const bad_dtype = TensorView{ .name = "u", .n_dims = 1, .dims = .{ 32, 1, 1, 1 }, .dtype = .q4_1, .data = &.{} };
     try std.testing.expectError(error.UnsupportedDtype, bad_dtype.byteSize());
 
     const overflow_tv = TensorView{ .name = "ov", .n_dims = 2, .dims = .{ std.math.maxInt(u64), 2, 1, 1 }, .dtype = .f32, .data = &.{} };
@@ -1160,4 +1299,167 @@ test "W17-A gguf: asF16Ptr, copyToF32 on q8_0, and GenericGguf optional getters"
     var trunc_q8 = tv_q8;
     trunc_q8.data = tv_q8.data[0 .. tv_q8.data.len - 1];
     try std.testing.expectError(error.TruncatedTensorData, trunc_q8.copyToF32(allocator));
+}
+
+test "W19-A1 gguf: BlockQ4_0 and BlockQ5_0 byteSize, asQ4_0Ptr, copyToF32, and shape guards" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectEqual(@as(usize, 18), @sizeOf(BlockQ4_0));
+
+    // dims[0] % 32 != 0 fails closed for q4_0 even if ne % 32 == 0
+    const bad_q4_ne0 = TensorView{ .name = "bad_q4_ne0", .n_dims = 2, .dims = .{ 16, 2, 1, 1 }, .dtype = .q4_0, .data = &.{} };
+    try std.testing.expectError(error.InvalidTensorShape, bad_q4_ne0.byteSize());
+
+    // Build a Q4_0 block covering all 16 nibble values (0..15 -> -8..+7) in both lo and hi halves
+    var blk_q4 = BlockQ4_0{
+        .d = @floatCast(@as(f32, 0.25)),
+        .qs = undefined,
+    };
+    for (0..16) |j| {
+        const lo: u8 = @intCast(j); // 0..15 -> -8..+7
+        const hi: u8 = @intCast(15 - j); // 15..0 -> +7..-8
+        blk_q4.qs[j] = lo | (hi << 4);
+    }
+
+    const q4_bytes = std.mem.asBytes(&blk_q4);
+    const tv_q4 = TensorView{
+        .name = "w_q4",
+        .n_dims = 1,
+        .dims = .{ 32, 1, 1, 1 },
+        .dtype = .q4_0,
+        .data = q4_bytes,
+    };
+    try std.testing.expectEqual(@as(usize, 18), try tv_q4.byteSize());
+    try std.testing.expectEqual(blk_q4.qs[7], tv_q4.asQ4_0Ptr()[0].qs[7]);
+
+    const deq_q4 = try tv_q4.copyToF32(allocator);
+    defer allocator.free(deq_q4);
+    try std.testing.expectEqual(@as(usize, 32), deq_q4.len);
+    for (0..16) |j| {
+        const exp_lo: f32 = @as(f32, @floatFromInt(@as(i32, @intCast(j)) - 8)) * 0.25;
+        const exp_hi: f32 = @as(f32, @floatFromInt(@as(i32, @intCast(15 - j)) - 8)) * 0.25;
+        try std.testing.expectApproxEqAbs(exp_lo, deq_q4[j], 1e-6);
+        try std.testing.expectApproxEqAbs(exp_hi, deq_q4[16 + j], 1e-6);
+    }
+
+    var trunc_q4 = tv_q4;
+    trunc_q4.data = q4_bytes[0 .. q4_bytes.len - 1];
+    try std.testing.expectError(error.TruncatedTensorData, trunc_q4.copyToF32(allocator));
+
+    // Build a Q5_0 block covering all 32 values (-16..+15) and verify copyToF32
+    var blk_q5 = BlockQ5_0{
+        .d = @floatCast(@as(f32, 0.5)),
+        .qh = .{ 0, 0, 0, 0 },
+        .qs = @splat(0),
+    };
+    var qh_u32: u32 = 0;
+    for (0..16) |j| {
+        const v0: u32 = @intCast(j); // 0..15 -> -16..-1
+        const v1: u32 = @intCast(j + 16); // 16..31 -> 0..+15
+        blk_q5.qs[j] = @intCast((v0 & 0x0F) | ((v1 & 0x0F) << 4));
+        if ((v0 & 0x10) != 0) qh_u32 |= (@as(u32, 1) << @intCast(j));
+        if ((v1 & 0x10) != 0) qh_u32 |= (@as(u32, 1) << @intCast(j + 16));
+    }
+    std.mem.writeInt(u32, &blk_q5.qh, qh_u32, .little);
+
+    const q5_bytes = std.mem.asBytes(&blk_q5);
+    const tv_q5 = TensorView{
+        .name = "w_q5",
+        .n_dims = 1,
+        .dims = .{ 32, 1, 1, 1 },
+        .dtype = .q5_0,
+        .data = q5_bytes,
+    };
+    const deq_q5 = try tv_q5.copyToF32(allocator);
+    defer allocator.free(deq_q5);
+    for (0..32) |i| {
+        const exp: f32 = @as(f32, @floatFromInt(@as(i32, @intCast(i)) - 16)) * 0.5;
+        try std.testing.expectApproxEqAbs(exp, deq_q5[i], 1e-6);
+    }
+
+    var trunc_q5 = tv_q5;
+    trunc_q5.data = q5_bytes[0 .. q5_bytes.len - 1];
+    try std.testing.expectError(error.TruncatedTensorData, trunc_q5.copyToF32(allocator));
+}
+
+test "W19-A1 gguf: getStringArray and getU32Array parsing, unaligned LE decode, and 0 leaks" {
+    const allocator = std.testing.allocator;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(allocator);
+
+    // Header: magic, version=3, n_tensors=0, n_kv=6
+    try buf.appendSlice(allocator, "GGUF");
+    try appendInt(&buf, allocator, u32, 3);
+    try appendInt(&buf, allocator, u64, 0);
+    try appendInt(&buf, allocator, u64, 6);
+
+    // KV 0: 1-byte string key to force subsequent u32_array to an unaligned byte offset
+    try appendString(&buf, allocator, "a");
+    try appendInt(&buf, allocator, u32, 8);
+    try appendString(&buf, allocator, "x");
+
+    // KV 1: string_array (merges)
+    try appendString(&buf, allocator, "tokenizer.ggml.merges");
+    try appendInt(&buf, allocator, u32, 9);
+    try appendInt(&buf, allocator, u32, 8);
+    try appendInt(&buf, allocator, u64, 3);
+    try appendString(&buf, allocator, "a b");
+    try appendString(&buf, allocator, "c d");
+    try appendString(&buf, allocator, "п р");
+
+    // KV 2: u32_array (unaligned offset in buffer)
+    try appendString(&buf, allocator, "qwen3_tts.speakers.ids");
+    try appendInt(&buf, allocator, u32, 9);
+    try appendInt(&buf, allocator, u32, 4);
+    try appendInt(&buf, allocator, u64, 4);
+    try appendInt(&buf, allocator, u32, 3001);
+    try appendInt(&buf, allocator, u32, 3002);
+    try appendInt(&buf, allocator, u32, 0xDEADBEEF);
+    try appendInt(&buf, allocator, u32, 42);
+
+    // KV 3: empty string_array
+    try appendString(&buf, allocator, "empty.strings");
+    try appendInt(&buf, allocator, u32, 9);
+    try appendInt(&buf, allocator, u32, 8);
+    try appendInt(&buf, allocator, u64, 0);
+
+    // KV 4: empty u32_array
+    try appendString(&buf, allocator, "empty.u32s");
+    try appendInt(&buf, allocator, u32, 9);
+    try appendInt(&buf, allocator, u32, 4);
+    try appendInt(&buf, allocator, u64, 0);
+
+    // KV 5: duplicate key overwriting u32_array -> must not leak old slice
+    try appendString(&buf, allocator, "qwen3_tts.speakers.ids");
+    try appendInt(&buf, allocator, u32, 9);
+    try appendInt(&buf, allocator, u32, 4);
+    try appendInt(&buf, allocator, u64, 2);
+    try appendInt(&buf, allocator, u32, 2069);
+    try appendInt(&buf, allocator, u32, 3007);
+
+    const aligned = std.mem.alignForward(usize, buf.items.len, 32);
+    try buf.appendNTimes(allocator, 0, aligned - buf.items.len);
+
+    var g = try GenericGguf.initFromBytes(allocator, buf.items);
+    defer g.deinit();
+
+    const merges = g.getStringArray("tokenizer.ggml.merges").?;
+    try std.testing.expectEqual(@as(usize, 3), merges.len);
+    try std.testing.expectEqualStrings("a b", merges[0]);
+    try std.testing.expectEqualStrings("c d", merges[1]);
+    try std.testing.expectEqualStrings("п р", merges[2]);
+
+    const spk_ids = g.getU32Array("qwen3_tts.speakers.ids").?;
+    try std.testing.expectEqualSlices(u32, &[_]u32{ 2069, 3007 }, spk_ids);
+
+    try std.testing.expectEqual(@as(usize, 0), g.getStringArray("empty.strings").?.len);
+    try std.testing.expectEqual(@as(usize, 0), g.getU32Array("empty.u32s").?.len);
+
+    // Type mismatch & missing keys return null
+    try std.testing.expect(g.getStringArray("qwen3_tts.speakers.ids") == null);
+    try std.testing.expect(g.getU32Array("tokenizer.ggml.merges") == null);
+    try std.testing.expect(g.getStringArray("missing") == null);
+    try std.testing.expect(g.getU32Array("missing") == null);
+
+    // Truncated GGUF mid-array must fail closed with 0 leaks
+    try std.testing.expectError(error.UnexpectedEof, GenericGguf.initFromBytes(allocator, buf.items[0..80]));
 }

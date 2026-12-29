@@ -2,7 +2,7 @@
 //!
 //! Uses `std.DynLib` to bind `libobjc.A.dylib`, `Foundation.framework`, and `Metal.framework`
 //! directly on macOS arm64/x86_64 without `linkLibC`.
-//! Provides zero-copy unified-memory compute dispatch for `Q8_0`, `Q5_0`, and `F16` weights.
+//! Provides zero-copy unified-memory compute dispatch for `Q8_0`, `Q5_0`, `Q4_0`, and `F16` weights.
 //! On non-macOS targets, compiles cleanly and `global()` returns `null`.
 
 const std = @import("std");
@@ -184,6 +184,7 @@ pub const CohereDecLayerDesc = struct {
 pub const WeightKind = enum {
     q8_0,
     q5_0,
+    q4_0,
     f16,
 };
 
@@ -197,9 +198,16 @@ pub const WeightDesc = struct {
         return switch (self.kind) {
             .q8_0 => self.out_dim * (self.in_dim / 32) * @sizeOf(gguf.BlockQ8_0),
             .q5_0 => self.out_dim * (self.in_dim / 32) * @sizeOf(gguf.BlockQ5_0),
+            .q4_0 => self.out_dim * (self.in_dim / 32) * @sizeOf(gguf.BlockQ4_0),
             .f16 => self.out_dim * self.in_dim * @sizeOf(f16),
         };
     }
+};
+
+pub const WeightBufferHandle = struct {
+    buf: *anyopaque,
+    offset: usize,
+    owned_temp: bool,
 };
 
 pub const CohereEncConfig = struct {
@@ -701,6 +709,110 @@ const msl_source: [:0]const u8 =
     \\    store_sg_epilogue_64x64(acc, smem, y, bias, m0, n0, sg, tid, M, N, params.has_bias);
     \\}
     \\
+    \\kernel void gguf_q4_0_gemm_sg(
+    \\    device const uchar* weights [[buffer(0)]],
+    \\    device const float* x       [[buffer(1)]],
+    \\    device float*       y       [[buffer(2)]],
+    \\    device const float* bias    [[buffer(3)]],
+    \\    constant GgufMatMulParams& params [[buffer(4)]],
+    \\    uint2 tgid [[threadgroup_position_in_grid]],
+    \\    uint  tid  [[thread_index_in_threadgroup]]
+    \\) {
+    \\    uint n0 = tgid.x * BN;
+    \\    uint m0 = tgid.y * BM;
+    \\    uint M = params.n_tokens;
+    \\    uint N = params.out_dim;
+    \\    uint K = params.in_dim;
+    \\    if (n0 >= N || m0 >= M) return;
+    \\
+    \\    threadgroup float smem[SMEM_FLOATS];
+    \\    threadgroup half* sa = (threadgroup half*)smem;
+    \\    threadgroup half* sb = sa + BM * S_STRIDE;
+    \\
+    \\    uint sg = tid >> 5u;
+    \\    uint sg_m = (sg >> 1u) * 16u;
+    \\    uint sg_n = (sg & 1u) * 32u;
+    \\
+    \\    simdgroup_float8x8 acc[2][4];
+    \\    #pragma unroll
+    \\    for (uint mi = 0u; mi < 2u; ++mi) {
+    \\        #pragma unroll
+    \\        for (uint ni = 0u; ni < 4u; ++ni) {
+    \\            acc[mi][ni] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    \\        }
+    \\    }
+    \\
+    \\    uint n_blocks = K >> 5u;
+    \\    ulong row_bytes = ulong(n_blocks) * 18ul;
+    \\    ulong in_dim = ulong(K);
+    \\
+    \\    uint r64 = tid >> 2u;
+    \\    uint sub = tid & 3u;
+    \\    uint col_off = sub * 8u;
+    \\    uint j0 = sub * 4u;
+    \\
+    \\    uint gm_load = m0 + r64;
+    \\    bool m_valid = (gm_load < M);
+    \\    device const float* x_row = x + ulong(gm_load) * in_dim + ulong(col_off);
+    \\    threadgroup half4* sa_dst4 = (threadgroup half4*)(sa + r64 * S_STRIDE + col_off);
+    \\
+    \\    uint gn_load = n0 + r64;
+    \\    bool n_valid = (gn_load < N);
+    \\    device const uchar* w_row = weights + ulong(gn_load) * row_bytes;
+    \\    threadgroup half* sb_row = sb + r64 * S_STRIDE;
+    \\
+    \\    for (uint blk = 0u; blk < n_blocks; ++blk) {
+    \\        if (m_valid) {
+    \\            device const float4* src4 = (device const float4*)(x_row + ulong(blk) * 32ul);
+    \\            sa_dst4[0] = half4(src4[0]);
+    \\            sa_dst4[1] = half4(src4[1]);
+    \\        } else {
+    \\            sa_dst4[0] = half4(0.0h);
+    \\            sa_dst4[1] = half4(0.0h);
+    \\        }
+    \\
+    \\        if (n_valid) {
+    \\            device const uchar* bp = w_row + ulong(blk) * 18ul;
+    \\            half d = load_f16_half(bp);
+    \\            device const uchar* qs = bp + 2u;
+    \\            #pragma unroll
+    \\            for (uint dj = 0u; dj < 4u; ++dj) {
+    \\                uint j = j0 + dj;
+    \\                uchar packed = qs[j];
+    \\                sb_row[j]       = half(int(uint(packed) & 0x0Fu) - 8) * d;
+    \\                sb_row[j + 16u] = half(int(uint(packed) >> 4u) - 8) * d;
+    \\            }
+    \\        } else {
+    \\            #pragma unroll
+    \\            for (uint dj = 0u; dj < 4u; ++dj) {
+    \\                uint j = j0 + dj;
+    \\                sb_row[j] = 0.0h;
+    \\                sb_row[j + 16u] = 0.0h;
+    \\            }
+    \\        }
+    \\
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\
+    \\        #pragma unroll
+    \\        for (uint ki = 0u; ki < BK; ki += 8u) {
+    \\            simdgroup_half8x8 ma0, ma1;
+    \\            simdgroup_load(ma0, sa + (sg_m + 0u) * S_STRIDE + ki, S_STRIDE, ulong2(0u, 0u), false);
+    \\            simdgroup_load(ma1, sa + (sg_m + 8u) * S_STRIDE + ki, S_STRIDE, ulong2(0u, 0u), false);
+    \\            #pragma unroll
+    \\            for (uint ni = 0u; ni < 4u; ++ni) {
+    \\                simdgroup_half8x8 mb;
+    \\                simdgroup_load(mb, sb + (sg_n + ni * 8u) * S_STRIDE + ki, S_STRIDE, ulong2(0u, 0u), true);
+    \\                simdgroup_multiply_accumulate(acc[0][ni], ma0, mb, acc[0][ni]);
+    \\                simdgroup_multiply_accumulate(acc[1][ni], ma1, mb, acc[1][ni]);
+    \\            }
+    \\        }
+    \\
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    }
+    \\
+    \\    store_sg_epilogue_64x64(acc, smem, y, bias, m0, n0, sg, tid, M, N, params.has_bias);
+    \\}
+    \\
     \\kernel void gguf_f16_gemm_sg(
     \\    device const uchar* weights [[buffer(0)]],
     \\    device const float* x       [[buffer(1)]],
@@ -908,6 +1020,351 @@ const msl_source: [:0]const u8 =
     \\    }
     \\}
     \\
+    \\kernel void gguf_q4_0_matvec(
+    \\    device const uchar* weights [[buffer(0)]],
+    \\    device const float* x       [[buffer(1)]],
+    \\    device float*       y       [[buffer(2)]],
+    \\    device const float* bias    [[buffer(3)]],
+    \\    constant GgufMatMulParams& params [[buffer(4)]],
+    \\    uint2 tgid [[threadgroup_position_in_grid]],
+    \\    uint  tid  [[thread_index_in_threadgroup]]
+    \\) {
+    \\    uint sg = tid >> 5u;
+    \\    uint lane = tid & 31u;
+    \\    uint r = tgid.x * 8u + sg;
+    \\    uint t = tgid.y;
+    \\    if (r >= params.out_dim || t >= params.n_tokens) return;
+    \\
+    \\    ulong in_dim = ulong(params.in_dim);
+    \\    ulong out_dim = ulong(params.out_dim);
+    \\    uint n_blocks = params.in_dim >> 5u;
+    \\    ulong row_bytes = ulong(n_blocks) * 18ul;
+    \\    device const uchar* row_w = weights + ulong(r) * row_bytes;
+    \\    device const float* x_row = x + ulong(t) * in_dim;
+    \\
+    \\    uint sub = lane & 3u;
+    \\    uint b0  = lane >> 2u;
+    \\    uint j0  = sub * 4u;
+    \\
+    \\    float acc = 0.0f;
+    \\    for (uint b = b0; b < n_blocks; b += 8u) {
+    \\        device const uchar* bp = row_w + ulong(b) * 18ul;
+    \\        float d = load_f16_unaligned(bp);
+    \\        device const uchar* qs = bp + 2u + j0;
+    \\        uchar q0 = qs[0];
+    \\        uchar q1 = qs[1];
+    \\        uchar q2 = qs[2];
+    \\        uchar q3 = qs[3];
+    \\        float4 w_lo = float4(
+    \\            float(int(uint(q0) & 0x0Fu) - 8),
+    \\            float(int(uint(q1) & 0x0Fu) - 8),
+    \\            float(int(uint(q2) & 0x0Fu) - 8),
+    \\            float(int(uint(q3) & 0x0Fu) - 8)
+    \\        );
+    \\        float4 w_hi = float4(
+    \\            float(int(uint(q0) >> 4u) - 8),
+    \\            float(int(uint(q1) >> 4u) - 8),
+    \\            float(int(uint(q2) >> 4u) - 8),
+    \\            float(int(uint(q3) >> 4u) - 8)
+    \\        );
+    \\        ulong xb = ulong(b) * 32ul + ulong(j0);
+    \\        float4 x_lo = float4(*(device const packed_float4*)(x_row + xb));
+    \\        float4 x_hi = float4(*(device const packed_float4*)(x_row + xb + 16ul));
+    \\        acc = fma(d, dot(w_lo, x_lo) + dot(w_hi, x_hi), acc);
+    \\    }
+    \\
+    \\    float total = simd_sum(acc);
+    \\    if (lane == 0u) {
+    \\        float bval = (params.has_bias != 0u) ? bias[r] : 0.0f;
+    \\        y[ulong(t) * out_dim + ulong(r)] = total + bval;
+    \\    }
+    \\}
+    \\
+    \\// =========================================================================
+    \\// Register-Reuse Batched MatVec for B=1..8 (reads each weight block ONCE!)
+    \\// 8 simdgroups (256 threads) = 8 output rows per threadgroup, grid.y = 1.
+    \\// Uses 8 scalar FP32 accumulators (zero register spilling / zero BM=64 pad).
+    \\// =========================================================================
+    \\kernel void gguf_q8_0_matvec_b(
+    \\    device const uchar* weights [[buffer(0)]],
+    \\    device const float* x       [[buffer(1)]],
+    \\    device float*       y       [[buffer(2)]],
+    \\    device const float* bias    [[buffer(3)]],
+    \\    constant GgufMatMulParams& params [[buffer(4)]],
+    \\    uint2 tgid [[threadgroup_position_in_grid]],
+    \\    uint  tid  [[thread_index_in_threadgroup]]
+    \\) {
+    \\    uint sg = tid >> 5u;
+    \\    uint lane = tid & 31u;
+    \\    uint r = tgid.x * 8u + sg;
+    \\    uint B = params.n_tokens;
+    \\    if (r >= params.out_dim || B == 0u) return;
+    \\
+    \\    ulong in_dim = ulong(params.in_dim);
+    \\    ulong out_dim = ulong(params.out_dim);
+    \\    uint n_blocks = params.in_dim >> 5u;
+    \\    ulong row_bytes = ulong(n_blocks) * 34ul;
+    \\    device const uchar* row_w = weights + ulong(r) * row_bytes;
+    \\    float bval = (params.has_bias != 0u) ? bias[r] : 0.0f;
+    \\
+    \\    uint sub = lane & 3u;
+    \\    uint b0  = lane >> 2u;
+    \\    uint elem_off = sub * 8u;
+    \\
+    \\    for (uint t0 = 0u; t0 < B; t0 += 8u) {
+    \\        uint cur_b = min(8u, B - t0);
+    \\        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    \\        float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
+    \\        device const float* x_base = x + ulong(t0) * in_dim;
+    \\
+    \\        for (uint b = b0; b < n_blocks; b += 8u) {
+    \\            device const uchar* bp = row_w + ulong(b) * 34ul;
+    \\            float d = load_f16_unaligned(bp);
+    \\            packed_char4 q0 = *(device const packed_char4*)(bp + 2u + elem_off);
+    \\            packed_char4 q1 = *(device const packed_char4*)(bp + 6u + elem_off);
+    \\            float4 w0 = float4(q0) * d;
+    \\            float4 w1 = float4(q1) * d;
+    \\            ulong xb = ulong(b) * 32ul + ulong(elem_off);
+    \\
+    \\            if (cur_b > 0u) {
+    \\                device const float* xp = x_base + xb;
+    \\                acc0 += dot(w0, float4(*(device const packed_float4*)(xp))) + dot(w1, float4(*(device const packed_float4*)(xp + 4ul)));
+    \\            }
+    \\            if (cur_b > 1u) {
+    \\                device const float* xp = x_base + in_dim + xb;
+    \\                acc1 += dot(w0, float4(*(device const packed_float4*)(xp))) + dot(w1, float4(*(device const packed_float4*)(xp + 4ul)));
+    \\            }
+    \\            if (cur_b > 2u) {
+    \\                device const float* xp = x_base + 2ul * in_dim + xb;
+    \\                acc2 += dot(w0, float4(*(device const packed_float4*)(xp))) + dot(w1, float4(*(device const packed_float4*)(xp + 4ul)));
+    \\            }
+    \\            if (cur_b > 3u) {
+    \\                device const float* xp = x_base + 3ul * in_dim + xb;
+    \\                acc3 += dot(w0, float4(*(device const packed_float4*)(xp))) + dot(w1, float4(*(device const packed_float4*)(xp + 4ul)));
+    \\            }
+    \\            if (cur_b > 4u) {
+    \\                device const float* xp = x_base + 4ul * in_dim + xb;
+    \\                acc4 += dot(w0, float4(*(device const packed_float4*)(xp))) + dot(w1, float4(*(device const packed_float4*)(xp + 4ul)));
+    \\            }
+    \\            if (cur_b > 5u) {
+    \\                device const float* xp = x_base + 5ul * in_dim + xb;
+    \\                acc5 += dot(w0, float4(*(device const packed_float4*)(xp))) + dot(w1, float4(*(device const packed_float4*)(xp + 4ul)));
+    \\            }
+    \\            if (cur_b > 6u) {
+    \\                device const float* xp = x_base + 6ul * in_dim + xb;
+    \\                acc6 += dot(w0, float4(*(device const packed_float4*)(xp))) + dot(w1, float4(*(device const packed_float4*)(xp + 4ul)));
+    \\            }
+    \\            if (cur_b > 7u) {
+    \\                device const float* xp = x_base + 7ul * in_dim + xb;
+    \\                acc7 += dot(w0, float4(*(device const packed_float4*)(xp))) + dot(w1, float4(*(device const packed_float4*)(xp + 4ul)));
+    \\            }
+    \\        }
+    \\
+    \\        if (cur_b > 0u) { float tot = simd_sum(acc0); if (lane == 0u) y[ulong(t0 + 0u) * out_dim + ulong(r)] = tot + bval; }
+    \\        if (cur_b > 1u) { float tot = simd_sum(acc1); if (lane == 0u) y[ulong(t0 + 1u) * out_dim + ulong(r)] = tot + bval; }
+    \\        if (cur_b > 2u) { float tot = simd_sum(acc2); if (lane == 0u) y[ulong(t0 + 2u) * out_dim + ulong(r)] = tot + bval; }
+    \\        if (cur_b > 3u) { float tot = simd_sum(acc3); if (lane == 0u) y[ulong(t0 + 3u) * out_dim + ulong(r)] = tot + bval; }
+    \\        if (cur_b > 4u) { float tot = simd_sum(acc4); if (lane == 0u) y[ulong(t0 + 4u) * out_dim + ulong(r)] = tot + bval; }
+    \\        if (cur_b > 5u) { float tot = simd_sum(acc5); if (lane == 0u) y[ulong(t0 + 5u) * out_dim + ulong(r)] = tot + bval; }
+    \\        if (cur_b > 6u) { float tot = simd_sum(acc6); if (lane == 0u) y[ulong(t0 + 6u) * out_dim + ulong(r)] = tot + bval; }
+    \\        if (cur_b > 7u) { float tot = simd_sum(acc7); if (lane == 0u) y[ulong(t0 + 7u) * out_dim + ulong(r)] = tot + bval; }
+    \\    }
+    \\}
+    \\
+    \\kernel void gguf_q5_0_matvec_b(
+    \\    device const uchar* weights [[buffer(0)]],
+    \\    device const float* x       [[buffer(1)]],
+    \\    device float*       y       [[buffer(2)]],
+    \\    device const float* bias    [[buffer(3)]],
+    \\    constant GgufMatMulParams& params [[buffer(4)]],
+    \\    uint2 tgid [[threadgroup_position_in_grid]],
+    \\    uint  tid  [[thread_index_in_threadgroup]]
+    \\) {
+    \\    uint sg = tid >> 5u;
+    \\    uint lane = tid & 31u;
+    \\    uint r = tgid.x * 8u + sg;
+    \\    uint B = params.n_tokens;
+    \\    if (r >= params.out_dim || B == 0u) return;
+    \\
+    \\    ulong in_dim = ulong(params.in_dim);
+    \\    ulong out_dim = ulong(params.out_dim);
+    \\    uint n_blocks = params.in_dim >> 5u;
+    \\    ulong row_bytes = ulong(n_blocks) * 22ul;
+    \\    device const uchar* row_w = weights + ulong(r) * row_bytes;
+    \\    float bval = (params.has_bias != 0u) ? bias[r] : 0.0f;
+    \\
+    \\    uint sub = lane & 3u;
+    \\    uint b0  = lane >> 2u;
+    \\    uint j0  = sub * 4u;
+    \\
+    \\    for (uint t0 = 0u; t0 < B; t0 += 8u) {
+    \\        uint cur_b = min(8u, B - t0);
+    \\        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    \\        float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
+    \\        device const float* x_base = x + ulong(t0) * in_dim;
+    \\
+    \\        for (uint b = b0; b < n_blocks; b += 8u) {
+    \\            device const uchar* bp = row_w + ulong(b) * 22ul;
+    \\            float d = load_f16_unaligned(bp);
+    \\            uint qh = uint(bp[2]) | (uint(bp[3]) << 8u) | (uint(bp[4]) << 16u) | (uint(bp[5]) << 24u);
+    \\            device const uchar* qs = bp + 6u + j0;
+    \\            uchar p0 = qs[0], p1 = qs[1], p2 = qs[2], p3 = qs[3];
+    \\            uint j1 = j0 + 1u, j2 = j0 + 2u, j3 = j0 + 3u;
+    \\            float4 w_lo = float4(
+    \\                float(int((uint(p0) & 0x0Fu) | (((qh >> j0) & 1u) << 4u)) - 16),
+    \\                float(int((uint(p1) & 0x0Fu) | (((qh >> j1) & 1u) << 4u)) - 16),
+    \\                float(int((uint(p2) & 0x0Fu) | (((qh >> j2) & 1u) << 4u)) - 16),
+    \\                float(int((uint(p3) & 0x0Fu) | (((qh >> j3) & 1u) << 4u)) - 16)
+    \\            ) * d;
+    \\            float4 w_hi = float4(
+    \\                float(int((uint(p0) >> 4u) | (((qh >> (j0 + 16u)) & 1u) << 4u)) - 16),
+    \\                float(int((uint(p1) >> 4u) | (((qh >> (j1 + 16u)) & 1u) << 4u)) - 16),
+    \\                float(int((uint(p2) >> 4u) | (((qh >> (j2 + 16u)) & 1u) << 4u)) - 16),
+    \\                float(int((uint(p3) >> 4u) | (((qh >> (j3 + 16u)) & 1u) << 4u)) - 16)
+    \\            ) * d;
+    \\            ulong xb = ulong(b) * 32ul + ulong(j0);
+    \\
+    \\            if (cur_b > 0u) {
+    \\                device const float* xp = x_base + xb;
+    \\                acc0 += dot(w_lo, float4(*(device const packed_float4*)(xp))) + dot(w_hi, float4(*(device const packed_float4*)(xp + 16ul)));
+    \\            }
+    \\            if (cur_b > 1u) {
+    \\                device const float* xp = x_base + in_dim + xb;
+    \\                acc1 += dot(w_lo, float4(*(device const packed_float4*)(xp))) + dot(w_hi, float4(*(device const packed_float4*)(xp + 16ul)));
+    \\            }
+    \\            if (cur_b > 2u) {
+    \\                device const float* xp = x_base + 2ul * in_dim + xb;
+    \\                acc2 += dot(w_lo, float4(*(device const packed_float4*)(xp))) + dot(w_hi, float4(*(device const packed_float4*)(xp + 16ul)));
+    \\            }
+    \\            if (cur_b > 3u) {
+    \\                device const float* xp = x_base + 3ul * in_dim + xb;
+    \\                acc3 += dot(w_lo, float4(*(device const packed_float4*)(xp))) + dot(w_hi, float4(*(device const packed_float4*)(xp + 16ul)));
+    \\            }
+    \\            if (cur_b > 4u) {
+    \\                device const float* xp = x_base + 4ul * in_dim + xb;
+    \\                acc4 += dot(w_lo, float4(*(device const packed_float4*)(xp))) + dot(w_hi, float4(*(device const packed_float4*)(xp + 16ul)));
+    \\            }
+    \\            if (cur_b > 5u) {
+    \\                device const float* xp = x_base + 5ul * in_dim + xb;
+    \\                acc5 += dot(w_lo, float4(*(device const packed_float4*)(xp))) + dot(w_hi, float4(*(device const packed_float4*)(xp + 16ul)));
+    \\            }
+    \\            if (cur_b > 6u) {
+    \\                device const float* xp = x_base + 6ul * in_dim + xb;
+    \\                acc6 += dot(w_lo, float4(*(device const packed_float4*)(xp))) + dot(w_hi, float4(*(device const packed_float4*)(xp + 16ul)));
+    \\            }
+    \\            if (cur_b > 7u) {
+    \\                device const float* xp = x_base + 7ul * in_dim + xb;
+    \\                acc7 += dot(w_lo, float4(*(device const packed_float4*)(xp))) + dot(w_hi, float4(*(device const packed_float4*)(xp + 16ul)));
+    \\            }
+    \\        }
+    \\
+    \\        if (cur_b > 0u) { float tot = simd_sum(acc0); if (lane == 0u) y[ulong(t0 + 0u) * out_dim + ulong(r)] = tot + bval; }
+    \\        if (cur_b > 1u) { float tot = simd_sum(acc1); if (lane == 0u) y[ulong(t0 + 1u) * out_dim + ulong(r)] = tot + bval; }
+    \\        if (cur_b > 2u) { float tot = simd_sum(acc2); if (lane == 0u) y[ulong(t0 + 2u) * out_dim + ulong(r)] = tot + bval; }
+    \\        if (cur_b > 3u) { float tot = simd_sum(acc3); if (lane == 0u) y[ulong(t0 + 3u) * out_dim + ulong(r)] = tot + bval; }
+    \\        if (cur_b > 4u) { float tot = simd_sum(acc4); if (lane == 0u) y[ulong(t0 + 4u) * out_dim + ulong(r)] = tot + bval; }
+    \\        if (cur_b > 5u) { float tot = simd_sum(acc5); if (lane == 0u) y[ulong(t0 + 5u) * out_dim + ulong(r)] = tot + bval; }
+    \\        if (cur_b > 6u) { float tot = simd_sum(acc6); if (lane == 0u) y[ulong(t0 + 6u) * out_dim + ulong(r)] = tot + bval; }
+    \\        if (cur_b > 7u) { float tot = simd_sum(acc7); if (lane == 0u) y[ulong(t0 + 7u) * out_dim + ulong(r)] = tot + bval; }
+    \\    }
+    \\}
+    \\
+    \\kernel void gguf_q4_0_matvec_b(
+    \\    device const uchar* weights [[buffer(0)]],
+    \\    device const float* x       [[buffer(1)]],
+    \\    device float*       y       [[buffer(2)]],
+    \\    device const float* bias    [[buffer(3)]],
+    \\    constant GgufMatMulParams& params [[buffer(4)]],
+    \\    uint2 tgid [[threadgroup_position_in_grid]],
+    \\    uint  tid  [[thread_index_in_threadgroup]]
+    \\) {
+    \\    uint sg = tid >> 5u;
+    \\    uint lane = tid & 31u;
+    \\    uint r = tgid.x * 8u + sg;
+    \\    uint B = params.n_tokens;
+    \\    if (r >= params.out_dim || B == 0u) return;
+    \\
+    \\    ulong in_dim = ulong(params.in_dim);
+    \\    ulong out_dim = ulong(params.out_dim);
+    \\    uint n_blocks = params.in_dim >> 5u;
+    \\    ulong row_bytes = ulong(n_blocks) * 18ul;
+    \\    device const uchar* row_w = weights + ulong(r) * row_bytes;
+    \\    float bval = (params.has_bias != 0u) ? bias[r] : 0.0f;
+    \\
+    \\    uint sub = lane & 3u;
+    \\    uint b0  = lane >> 2u;
+    \\    uint j0  = sub * 4u;
+    \\
+    \\    for (uint t0 = 0u; t0 < B; t0 += 8u) {
+    \\        uint cur_b = min(8u, B - t0);
+    \\        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    \\        float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
+    \\        device const float* x_base = x + ulong(t0) * in_dim;
+    \\
+    \\        for (uint b = b0; b < n_blocks; b += 8u) {
+    \\            device const uchar* bp = row_w + ulong(b) * 18ul;
+    \\            float d = load_f16_unaligned(bp);
+    \\            device const uchar* qs = bp + 2u + j0;
+    \\            uchar q0 = qs[0], q1 = qs[1], q2 = qs[2], q3 = qs[3];
+    \\            float4 w_lo = float4(
+    \\                float(int(uint(q0) & 0x0Fu) - 8),
+    \\                float(int(uint(q1) & 0x0Fu) - 8),
+    \\                float(int(uint(q2) & 0x0Fu) - 8),
+    \\                float(int(uint(q3) & 0x0Fu) - 8)
+    \\            ) * d;
+    \\            float4 w_hi = float4(
+    \\                float(int(uint(q0) >> 4u) - 8),
+    \\                float(int(uint(q1) >> 4u) - 8),
+    \\                float(int(uint(q2) >> 4u) - 8),
+    \\                float(int(uint(q3) >> 4u) - 8)
+    \\            ) * d;
+    \\            ulong xb = ulong(b) * 32ul + ulong(j0);
+    \\
+    \\            if (cur_b > 0u) {
+    \\                device const float* xp = x_base + xb;
+    \\                acc0 += dot(w_lo, float4(*(device const packed_float4*)(xp))) + dot(w_hi, float4(*(device const packed_float4*)(xp + 16ul)));
+    \\            }
+    \\            if (cur_b > 1u) {
+    \\                device const float* xp = x_base + in_dim + xb;
+    \\                acc1 += dot(w_lo, float4(*(device const packed_float4*)(xp))) + dot(w_hi, float4(*(device const packed_float4*)(xp + 16ul)));
+    \\            }
+    \\            if (cur_b > 2u) {
+    \\                device const float* xp = x_base + 2ul * in_dim + xb;
+    \\                acc2 += dot(w_lo, float4(*(device const packed_float4*)(xp))) + dot(w_hi, float4(*(device const packed_float4*)(xp + 16ul)));
+    \\            }
+    \\            if (cur_b > 3u) {
+    \\                device const float* xp = x_base + 3ul * in_dim + xb;
+    \\                acc3 += dot(w_lo, float4(*(device const packed_float4*)(xp))) + dot(w_hi, float4(*(device const packed_float4*)(xp + 16ul)));
+    \\            }
+    \\            if (cur_b > 4u) {
+    \\                device const float* xp = x_base + 4ul * in_dim + xb;
+    \\                acc4 += dot(w_lo, float4(*(device const packed_float4*)(xp))) + dot(w_hi, float4(*(device const packed_float4*)(xp + 16ul)));
+    \\            }
+    \\            if (cur_b > 5u) {
+    \\                device const float* xp = x_base + 5ul * in_dim + xb;
+    \\                acc5 += dot(w_lo, float4(*(device const packed_float4*)(xp))) + dot(w_hi, float4(*(device const packed_float4*)(xp + 16ul)));
+    \\            }
+    \\            if (cur_b > 6u) {
+    \\                device const float* xp = x_base + 6ul * in_dim + xb;
+    \\                acc6 += dot(w_lo, float4(*(device const packed_float4*)(xp))) + dot(w_hi, float4(*(device const packed_float4*)(xp + 16ul)));
+    \\            }
+    \\            if (cur_b > 7u) {
+    \\                device const float* xp = x_base + 7ul * in_dim + xb;
+    \\                acc7 += dot(w_lo, float4(*(device const packed_float4*)(xp))) + dot(w_hi, float4(*(device const packed_float4*)(xp + 16ul)));
+    \\            }
+    \\        }
+    \\
+    \\        if (cur_b > 0u) { float tot = simd_sum(acc0); if (lane == 0u) y[ulong(t0 + 0u) * out_dim + ulong(r)] = tot + bval; }
+    \\        if (cur_b > 1u) { float tot = simd_sum(acc1); if (lane == 0u) y[ulong(t0 + 1u) * out_dim + ulong(r)] = tot + bval; }
+    \\        if (cur_b > 2u) { float tot = simd_sum(acc2); if (lane == 0u) y[ulong(t0 + 2u) * out_dim + ulong(r)] = tot + bval; }
+    \\        if (cur_b > 3u) { float tot = simd_sum(acc3); if (lane == 0u) y[ulong(t0 + 3u) * out_dim + ulong(r)] = tot + bval; }
+    \\        if (cur_b > 4u) { float tot = simd_sum(acc4); if (lane == 0u) y[ulong(t0 + 4u) * out_dim + ulong(r)] = tot + bval; }
+    \\        if (cur_b > 5u) { float tot = simd_sum(acc5); if (lane == 0u) y[ulong(t0 + 5u) * out_dim + ulong(r)] = tot + bval; }
+    \\        if (cur_b > 6u) { float tot = simd_sum(acc6); if (lane == 0u) y[ulong(t0 + 6u) * out_dim + ulong(r)] = tot + bval; }
+    \\        if (cur_b > 7u) { float tot = simd_sum(acc7); if (lane == 0u) y[ulong(t0 + 7u) * out_dim + ulong(r)] = tot + bval; }
+    \\    }
+    \\}
+    \\
     \\kernel void gguf_f16_matvec(
     \\    device const uchar* weights [[buffer(0)]],
     \\    device const float* x       [[buffer(1)]],
@@ -1065,6 +1522,19 @@ const msl_source: [:0]const u8 =
     \\    if (gid >= p.n) return;
     \\    float g = gate[gid];
     \\    gate[gid] = (g / (1.0f + exp(-g))) * up[gid];
+    \\}
+    \\
+    \\kernel void gguf_geglu_inplace(
+    \\    device float*       gate [[buffer(0)]],
+    \\    device const float* up   [[buffer(1)]],
+    \\    constant ElemScaleParams& p [[buffer(2)]],
+    \\    uint gid [[thread_position_in_grid]]
+    \\) {
+    \\    if (gid >= p.n) return;
+    \\    float g = gate[gid];
+    \\    float a = clamp(0.7978845608f * (g + 0.044715f * g * g * g), -15.0f, 15.0f);
+    \\    float gelu = 0.5f * g * (1.0f + tanh(a));
+    \\    gate[gid] = gelu * up[gid];
     \\}
     \\
     \\kernel void gguf_gelu_exact_inplace(
@@ -1842,6 +2312,8 @@ const ObjCRuntime = struct {
     mtlCreateSystemDefaultDevice: CreateSystemDefaultDeviceFn,
 
     sel_release: Sel,
+    sel_alloc: Sel,
+    sel_initWithBytesLengthEncoding: Sel,
     sel_stringWithUTF8String: Sel,
     sel_newCommandQueue: Sel,
     sel_newLibraryWithSource: Sel,
@@ -1890,6 +2362,8 @@ const ObjCRuntime = struct {
             .autoreleasePoolPop = pool_pop,
             .mtlCreateSystemDefaultDevice = create_dev,
             .sel_release = sel_reg("release"),
+            .sel_alloc = sel_reg("alloc"),
+            .sel_initWithBytesLengthEncoding = sel_reg("initWithBytes:length:encoding:"),
             .sel_stringWithUTF8String = sel_reg("stringWithUTF8String:"),
             .sel_newCommandQueue = sel_reg("newCommandQueue"),
             .sel_newLibraryWithSource = sel_reg("newLibraryWithSource:options:error:"),
@@ -1979,13 +2453,19 @@ const MetalGgufMacos = struct {
     library: *anyopaque,
     pipeline_q8_0_gemm: *anyopaque,
     pipeline_q5_0_gemm: *anyopaque,
+    pipeline_q4_0_gemm: *anyopaque,
     pipeline_f16_gemm: *anyopaque,
     pipeline_q8_0_mv: *anyopaque,
     pipeline_q5_0_mv: *anyopaque,
+    pipeline_q4_0_mv: *anyopaque,
+    pipeline_q8_0_mv_b: *anyopaque,
+    pipeline_q5_0_mv_b: *anyopaque,
+    pipeline_q4_0_mv_b: *anyopaque,
     pipeline_f16_mv: *anyopaque,
     pipeline_rmsnorm: *anyopaque,
     pipeline_layernorm: *anyopaque,
     pipeline_swiglu: *anyopaque,
+    pipeline_geglu: *anyopaque,
     pipeline_gelu: *anyopaque,
     pipeline_axpy: *anyopaque,
     pipeline_qknorm_rope: *anyopaque,
@@ -2000,7 +2480,7 @@ const MetalGgufMacos = struct {
     pipeline_rope_ragged: *anyopaque,
     pipeline_bidir_attn_ragged: *anyopaque,
 
-    lock: SpinLock = .{},
+    spin_lock: SpinLock = .{},
 
     // Reusable shared scratch buffers for x, y, bias, and fused encoder workspace/params
     x_buf: ?*anyopaque = null,
@@ -2061,6 +2541,9 @@ const MetalGgufMacos = struct {
         const pipeline_q5_0_gemm = makePipeline(&objc, device, library, "gguf_q5_0_gemm_sg") orelse return null;
         errdefer objc.release(pipeline_q5_0_gemm);
 
+        const pipeline_q4_0_gemm = makePipeline(&objc, device, library, "gguf_q4_0_gemm_sg") orelse return null;
+        errdefer objc.release(pipeline_q4_0_gemm);
+
         const pipeline_f16_gemm = makePipeline(&objc, device, library, "gguf_f16_gemm_sg") orelse return null;
         errdefer objc.release(pipeline_f16_gemm);
 
@@ -2069,6 +2552,18 @@ const MetalGgufMacos = struct {
 
         const pipeline_q5_0_mv = makePipeline(&objc, device, library, "gguf_q5_0_matvec") orelse return null;
         errdefer objc.release(pipeline_q5_0_mv);
+
+        const pipeline_q4_0_mv = makePipeline(&objc, device, library, "gguf_q4_0_matvec") orelse return null;
+        errdefer objc.release(pipeline_q4_0_mv);
+
+        const pipeline_q8_0_mv_b = makePipeline(&objc, device, library, "gguf_q8_0_matvec_b") orelse return null;
+        errdefer objc.release(pipeline_q8_0_mv_b);
+
+        const pipeline_q5_0_mv_b = makePipeline(&objc, device, library, "gguf_q5_0_matvec_b") orelse return null;
+        errdefer objc.release(pipeline_q5_0_mv_b);
+
+        const pipeline_q4_0_mv_b = makePipeline(&objc, device, library, "gguf_q4_0_matvec_b") orelse return null;
+        errdefer objc.release(pipeline_q4_0_mv_b);
 
         const pipeline_f16_mv = makePipeline(&objc, device, library, "gguf_f16_matvec") orelse return null;
         errdefer objc.release(pipeline_f16_mv);
@@ -2081,6 +2576,8 @@ const MetalGgufMacos = struct {
 
         const pipeline_swiglu = makePipeline(&objc, device, library, "gguf_swiglu_inplace") orelse return null;
         errdefer objc.release(pipeline_swiglu);
+        const pipeline_geglu = makePipeline(&objc, device, library, "gguf_geglu_inplace") orelse return null;
+        errdefer objc.release(pipeline_geglu);
 
         const pipeline_gelu = makePipeline(&objc, device, library, "gguf_gelu_exact_inplace") orelse return null;
         errdefer objc.release(pipeline_gelu);
@@ -2128,13 +2625,19 @@ const MetalGgufMacos = struct {
             .library = library,
             .pipeline_q8_0_gemm = pipeline_q8_0_gemm,
             .pipeline_q5_0_gemm = pipeline_q5_0_gemm,
+            .pipeline_q4_0_gemm = pipeline_q4_0_gemm,
             .pipeline_f16_gemm = pipeline_f16_gemm,
             .pipeline_q8_0_mv = pipeline_q8_0_mv,
             .pipeline_q5_0_mv = pipeline_q5_0_mv,
+            .pipeline_q4_0_mv = pipeline_q4_0_mv,
+            .pipeline_q8_0_mv_b = pipeline_q8_0_mv_b,
+            .pipeline_q5_0_mv_b = pipeline_q5_0_mv_b,
+            .pipeline_q4_0_mv_b = pipeline_q4_0_mv_b,
             .pipeline_f16_mv = pipeline_f16_mv,
             .pipeline_rmsnorm = pipeline_rmsnorm,
             .pipeline_layernorm = pipeline_layernorm,
             .pipeline_swiglu = pipeline_swiglu,
+            .pipeline_geglu = pipeline_geglu,
             .pipeline_gelu = pipeline_gelu,
             .pipeline_axpy = pipeline_axpy,
             .pipeline_qknorm_rope = pipeline_qknorm_rope,
@@ -2149,6 +2652,135 @@ const MetalGgufMacos = struct {
             .pipeline_rope_ragged = pipeline_rope_ragged,
             .pipeline_bidir_attn_ragged = pipeline_bidir_attn_ragged,
         };
+    }
+
+    pub fn lock(self: *MetalGgufMacos) void {
+        self.spin_lock.lock();
+    }
+
+    pub fn unlock(self: *MetalGgufMacos) void {
+        self.spin_lock.unlock();
+    }
+
+    pub fn getDevice(self: *const MetalGgufMacos) ?*anyopaque {
+        return self.device;
+    }
+
+    pub fn getCommandQueue(self: *const MetalGgufMacos) ?*anyopaque {
+        return self.command_queue;
+    }
+
+    pub fn getCoreLibrary(self: *const MetalGgufMacos) ?*anyopaque {
+        return self.library;
+    }
+
+    pub fn releaseObject(self: *const MetalGgufMacos, obj: *anyopaque) void {
+        self.objc.release(obj);
+    }
+
+    pub fn autoreleasePoolPush(self: *const MetalGgufMacos) ?*anyopaque {
+        return self.objc.autoreleasePoolPush();
+    }
+
+    pub fn autoreleasePoolPop(self: *const MetalGgufMacos, pool: ?*anyopaque) void {
+        if (pool) |p| self.objc.autoreleasePoolPop(p);
+    }
+
+    pub fn compileLibraryFromSource(self: *const MetalGgufMacos, source: []const u8) ?*anyopaque {
+        if (source.len == 0) return null;
+        const pool = self.objc.autoreleasePoolPush();
+        defer self.objc.autoreleasePoolPop(pool);
+
+        const alloc_ns = self.objc.msgSendId(self.objc.nsstring_class, self.objc.sel_alloc) orelse return null;
+        const initFn: *const fn (ObjCRuntime.Id, ObjCRuntime.Sel, *const anyopaque, usize, usize) callconv(.c) ?ObjCRuntime.Id =
+            @ptrCast(@alignCast(self.objc.objc_msgSend));
+        // NSUTF8StringEncoding = 4
+        const src_ns = initFn(alloc_ns, self.objc.sel_initWithBytesLengthEncoding, source.ptr, source.len, 4) orelse return null;
+        defer self.objc.release(src_ns);
+
+        var err_obj: ?*anyopaque = null;
+        const newLibFn: *const fn (*anyopaque, ObjCRuntime.Sel, *anyopaque, ?*anyopaque, *?*anyopaque) callconv(.c) ?*anyopaque =
+            @ptrCast(@alignCast(self.objc.objc_msgSend));
+        return newLibFn(self.device, self.objc.sel_newLibraryWithSource, src_ns, null, &err_obj);
+    }
+
+    pub fn makeComputePipeline(self: *const MetalGgufMacos, lib: *anyopaque, name: [:0]const u8) ?*anyopaque {
+        const pool = self.objc.autoreleasePoolPush();
+        defer self.objc.autoreleasePoolPop(pool);
+        return makePipeline(&self.objc, self.device, lib, name.ptr);
+    }
+
+    pub fn newBufferShared(self: *const MetalGgufMacos, len: usize) ?*anyopaque {
+        return self.createSharedBuffer(len);
+    }
+
+    /// Acquire a Metal buffer + byte offset for `w` backed by a registered mmap region
+    /// or a temporary shared copy.
+    ///
+    /// SAFETY CONTRACT:
+    /// - Caller MUST hold `self.lock()` across acquisition and until the GPU command buffer
+    ///   using the returned handle has completed (or until `releaseObject` if `owned_temp`).
+    /// - If `owned_temp == true`, caller MUST release `buf` via `self.releaseObject(handle.buf)`
+    ///   after GPU work completes.
+    /// - NEVER cache the returned `MTLBuffer` outside the lifetime of the owning `GenericGguf`
+    ///   (and never across `unregisterRegion` / `munmap`).
+    pub fn acquireWeightBufferLocked(self: *MetalGgufMacos, w: WeightDesc) ?WeightBufferHandle {
+        if ((w.kind == .q8_0 or w.kind == .q5_0 or w.kind == .q4_0) and (w.in_dim % 32 != 0)) return null;
+        const wb = self.acquireWeightBuffer(w.ptr, w.byteSize()) orelse return null;
+        return .{
+            .buf = wb.buf,
+            .offset = wb.offset,
+            .owned_temp = wb.owned_temp,
+        };
+    }
+
+    pub fn newCommandBuffer(self: *const MetalGgufMacos) ?*anyopaque {
+        return self.objc.msgSendId(self.command_queue, self.objc.sel_commandBuffer);
+    }
+
+    pub fn newComputeEncoder(self: *const MetalGgufMacos, cmd_buf: *anyopaque) ?*anyopaque {
+        return self.objc.msgSendId(cmd_buf, self.objc.sel_computeCommandEncoder);
+    }
+
+    pub fn setComputePipeline(self: *const MetalGgufMacos, encoder: *anyopaque, pipeline: *anyopaque) void {
+        self.objc.msgSendVoidId(encoder, self.objc.sel_setComputePipelineState, pipeline);
+    }
+
+    pub fn setEncoderBuffer(self: *const MetalGgufMacos, encoder: *anyopaque, buf: *anyopaque, offset: usize, index: usize) void {
+        self.setBuf(encoder, buf, offset, index);
+    }
+
+    pub fn setEncoderBytes(self: *const MetalGgufMacos, encoder: *anyopaque, ptr: *const anyopaque, len: usize, index: usize) void {
+        self.setBytes(encoder, ptr, len, index);
+    }
+
+    pub fn dispatchEncoderThreadgroups(
+        self: *const MetalGgufMacos,
+        encoder: *anyopaque,
+        grid_w: usize,
+        grid_h: usize,
+        grid_d: usize,
+        tg_w: usize,
+        tg_h: usize,
+        tg_d: usize,
+    ) void {
+        self.dispatchTG(
+            encoder,
+            .{ .width = grid_w, .height = grid_h, .depth = grid_d },
+            .{ .width = tg_w, .height = tg_h, .depth = tg_d },
+        );
+    }
+
+    pub fn endComputeEncoding(self: *const MetalGgufMacos, encoder: *anyopaque) void {
+        self.objc.msgSendVoid(encoder, self.objc.sel_endEncoding);
+    }
+
+    pub fn commitCommandBuffer(self: *const MetalGgufMacos, cmd_buf: *anyopaque) void {
+        self.objc.msgSendVoid(cmd_buf, self.objc.sel_commit);
+    }
+
+    pub fn waitUntilCompleted(self: *const MetalGgufMacos, cmd_buf: *anyopaque) void {
+        self.objc.msgSendVoid(cmd_buf, self.objc.sel_waitUntilCompleted);
     }
 
     fn createSharedBuffer(self: *const MetalGgufMacos, len: usize) ?*anyopaque {
@@ -2169,8 +2801,9 @@ const MetalGgufMacos = struct {
         return f(self.device, self.objc.sel_newBufferWithBytesNoCopy, ptr, len, MTLResourceStorageModeShared, null);
     }
 
-    fn bufferContents(self: *const MetalGgufMacos, buf: *anyopaque) ?*anyopaque {
-        return self.objc.msgSendId(buf, self.objc.sel_contents);
+    pub fn bufferContents(self: *const MetalGgufMacos, buf: *anyopaque) ?[*]u8 {
+        const raw = self.objc.msgSendId(buf, self.objc.sel_contents) orelse return null;
+        return @ptrCast(raw);
     }
 
     fn ensureScratch(self: *MetalGgufMacos, buf_slot: *?*anyopaque, cap_slot: *usize, needed_bytes: usize) ?*anyopaque {
@@ -2201,8 +2834,8 @@ const MetalGgufMacos = struct {
         // Align up to page boundary (file-backed mmap maps the trailing partial page as zero-filled)
         const aligned_len = std.mem.alignForward(usize, byte_len, PAGE_SIZE);
 
-        self.lock.lock();
-        defer self.lock.unlock();
+        self.spin_lock.lock();
+        defer self.spin_lock.unlock();
 
         const pool = self.objc.autoreleasePoolPush();
         defer self.objc.autoreleasePoolPop(pool);
@@ -2249,8 +2882,8 @@ const MetalGgufMacos = struct {
         const addr = @intFromPtr(base_ptr);
         const end = addr + std.mem.alignForward(usize, byte_len, PAGE_SIZE);
 
-        self.lock.lock();
-        defer self.lock.unlock();
+        self.spin_lock.lock();
+        defer self.spin_lock.unlock();
 
         const pool = self.objc.autoreleasePoolPush();
         defer self.objc.autoreleasePoolPop(pool);
@@ -2348,6 +2981,8 @@ const MetalGgufMacos = struct {
         self: *MetalGgufMacos,
         pipeline_gemm: *anyopaque,
         pipeline_mv: *anyopaque,
+        pipeline_mv_b: ?*anyopaque,
+        force_mv_b: bool,
         w_ptr: *const anyopaque,
         w_bytes: usize,
         y: []f32,
@@ -2367,8 +3002,8 @@ const MetalGgufMacos = struct {
             if (b.len < out_dim) return false;
         }
 
-        self.lock.lock();
-        defer self.lock.unlock();
+        self.spin_lock.lock();
+        defer self.spin_lock.unlock();
 
         const pool = self.objc.autoreleasePoolPush();
         defer self.objc.autoreleasePoolPop(pool);
@@ -2386,18 +3021,19 @@ const MetalGgufMacos = struct {
 
         const x_dst_raw = self.bufferContents(x_buf) orelse return false;
         const y_src_raw = self.bufferContents(y_buf) orelse return false;
-        @memcpy(@as([*]u8, @ptrCast(x_dst_raw))[0..x_bytes], std.mem.sliceAsBytes(x[0..x_elems]));
+        @memcpy(x_dst_raw[0..x_bytes], std.mem.sliceAsBytes(x[0..x_elems]));
 
         if (bias) |b| {
             const b_dst_raw = self.bufferContents(bias_buf) orelse return false;
-            @memcpy(@as([*]u8, @ptrCast(b_dst_raw))[0..bias_bytes], std.mem.sliceAsBytes(b[0..out_dim]));
+            @memcpy(b_dst_raw[0..bias_bytes], std.mem.sliceAsBytes(b[0..out_dim]));
         }
 
         const cmd_buf = self.objc.msgSendId(self.command_queue, self.objc.sel_commandBuffer) orelse return false;
         const encoder = self.objc.msgSendId(cmd_buf, self.objc.sel_computeCommandEncoder) orelse return false;
 
-        const use_gemm = (n_tokens >= 8);
-        const pipeline = if (use_gemm) pipeline_gemm else pipeline_mv;
+        const use_mv_b = (pipeline_mv_b != null) and (force_mv_b or (n_tokens >= 2 and n_tokens <= 8));
+        const use_gemm = !use_mv_b and ((pipeline_mv_b != null and n_tokens > 8) or (pipeline_mv_b == null and n_tokens >= 8));
+        const pipeline = if (use_mv_b) pipeline_mv_b.? else if (use_gemm) pipeline_gemm else pipeline_mv;
         self.objc.msgSendVoidId(encoder, self.objc.sel_setComputePipelineState, pipeline);
 
         const setBufFn: *const fn (*anyopaque, ObjCRuntime.Sel, *anyopaque, usize, usize) callconv(.c) void =
@@ -2419,7 +3055,14 @@ const MetalGgufMacos = struct {
 
         const dispatchFn: *const fn (*anyopaque, ObjCRuntime.Sel, MTLSize, MTLSize) callconv(.c) void =
             @ptrCast(@alignCast(self.objc.objc_msgSend));
-        if (use_gemm) {
+        if (use_mv_b) {
+            dispatchFn(
+                encoder,
+                self.objc.sel_dispatchThreadgroups,
+                .{ .width = (out_dim + 7) / 8, .height = 1, .depth = 1 },
+                .{ .width = 256, .height = 1, .depth = 1 },
+            );
+        } else if (use_gemm) {
             dispatchFn(
                 encoder,
                 self.objc.sel_dispatchThreadgroups,
@@ -2439,7 +3082,7 @@ const MetalGgufMacos = struct {
         self.objc.msgSendVoid(cmd_buf, self.objc.sel_commit);
         self.objc.msgSendVoid(cmd_buf, self.objc.sel_waitUntilCompleted);
 
-        @memcpy(std.mem.sliceAsBytes(y[0..y_elems]), @as([*]const u8, @ptrCast(y_src_raw))[0..y_bytes]);
+        @memcpy(std.mem.sliceAsBytes(y[0..y_elems]), y_src_raw[0..y_bytes]);
         return true;
     }
 
@@ -2455,7 +3098,7 @@ const MetalGgufMacos = struct {
     ) bool {
         if (in_dim % 32 != 0) return false;
         const w_bytes = out_dim * (in_dim / 32) * @sizeOf(gguf.BlockQ8_0);
-        return self.dispatchMatMul(self.pipeline_q8_0_gemm, self.pipeline_q8_0_mv, @ptrCast(w), w_bytes, y, x, out_dim, in_dim, n_tokens, bias);
+        return self.dispatchMatMul(self.pipeline_q8_0_gemm, self.pipeline_q8_0_mv, self.pipeline_q8_0_mv_b, false, @ptrCast(w), w_bytes, y, x, out_dim, in_dim, n_tokens, bias);
     }
 
     pub fn matMulQ5_0(
@@ -2470,7 +3113,22 @@ const MetalGgufMacos = struct {
     ) bool {
         if (in_dim % 32 != 0) return false;
         const w_bytes = out_dim * (in_dim / 32) * @sizeOf(gguf.BlockQ5_0);
-        return self.dispatchMatMul(self.pipeline_q5_0_gemm, self.pipeline_q5_0_mv, @ptrCast(w), w_bytes, y, x, out_dim, in_dim, n_tokens, bias);
+        return self.dispatchMatMul(self.pipeline_q5_0_gemm, self.pipeline_q5_0_mv, self.pipeline_q5_0_mv_b, false, @ptrCast(w), w_bytes, y, x, out_dim, in_dim, n_tokens, bias);
+    }
+
+    pub fn matMulQ4_0(
+        self: *MetalGgufMacos,
+        y: []f32,
+        w: [*]align(1) const gguf.BlockQ4_0,
+        x: []const f32,
+        out_dim: usize,
+        in_dim: usize,
+        n_tokens: usize,
+        bias: ?[]const f32,
+    ) bool {
+        if (in_dim % 32 != 0) return false;
+        const w_bytes = out_dim * (in_dim / 32) * @sizeOf(gguf.BlockQ4_0);
+        return self.dispatchMatMul(self.pipeline_q4_0_gemm, self.pipeline_q4_0_mv, self.pipeline_q4_0_mv_b, false, @ptrCast(w), w_bytes, y, x, out_dim, in_dim, n_tokens, bias);
     }
 
     pub fn matMulF16(
@@ -2484,7 +3142,97 @@ const MetalGgufMacos = struct {
         bias: ?[]const f32,
     ) bool {
         const w_bytes = out_dim * in_dim * @sizeOf(f16);
-        return self.dispatchMatMul(self.pipeline_f16_gemm, self.pipeline_f16_mv, @ptrCast(w), w_bytes, y, x, out_dim, in_dim, n_tokens, bias);
+        return self.dispatchMatMul(self.pipeline_f16_gemm, self.pipeline_f16_mv, null, false, @ptrCast(w), w_bytes, y, x, out_dim, in_dim, n_tokens, bias);
+    }
+
+    /// Fused 1-pass Metal GPU GeGLU MLP: y = down(gelu_tanh(gate(x)) * up(x)) in a single CommandBuffer.
+    pub fn runGemma4Mlp(
+        self: *MetalGgufMacos,
+        gate_w: WeightDesc,
+        up_w: WeightDesc,
+        down_w: WeightDesc,
+        x: []const f32,
+        y: []f32,
+    ) bool {
+        const h_dim = gate_w.in_dim;
+        const inter_dim = gate_w.out_dim;
+        if (x.len != h_dim or y.len != h_dim or up_w.out_dim != inter_dim or down_w.in_dim != inter_dim) return false;
+
+        self.spin_lock.lock();
+        defer self.spin_lock.unlock();
+
+        const pool = self.objc.autoreleasePoolPush();
+        defer self.objc.autoreleasePoolPop(pool);
+
+        const h_bytes = ParamPacker.align256(h_dim * @sizeOf(f32));
+        const inter_bytes = ParamPacker.align256(inter_dim * @sizeOf(f32));
+        const off_x: usize = 0;
+        const off_gate: usize = off_x + h_bytes;
+        const off_up: usize = off_gate + inter_bytes;
+        const off_y: usize = off_up + inter_bytes;
+        const ws_total = off_y + h_bytes;
+
+        const ws_buf = self.ensureScratch(&self.workspace_buf, &self.workspace_cap, ws_total) orelse return false;
+        const ws_raw = self.bufferContents(ws_buf) orelse return false;
+        const ws_bytes: [*]u8 = @ptrCast(ws_raw);
+        @memcpy(ws_bytes[off_x .. off_x + h_dim * @sizeOf(f32)], std.mem.sliceAsBytes(x));
+
+        var temp_bufs_arr: [16]?*anyopaque = @splat(null);
+        var temp_bufs: []?*anyopaque = &temp_bufs_arr;
+        var temp_count: usize = 0;
+        defer {
+            for (temp_bufs[0..temp_count]) |tb| {
+                if (tb) |b| self.objc.release(b);
+            }
+        }
+
+        const cmd_buf = self.objc.msgSendId(self.command_queue, self.objc.sel_commandBuffer) orelse return false;
+        const enc = self.objc.msgSendId(cmd_buf, self.objc.sel_computeCommandEncoder) orelse return false;
+
+        if (!self.encodeWeightMatMul(enc, gate_w, ws_buf, off_x, off_gate, ws_buf, 0, false, 1, &temp_bufs, &temp_count) or
+            !self.encodeWeightMatMul(enc, up_w, ws_buf, off_x, off_up, ws_buf, 0, false, 1, &temp_bufs, &temp_count))
+        {
+            self.objc.msgSendVoid(enc, self.objc.sel_endEncoding);
+            return false;
+        }
+
+        const geglu_p = ElemScaleParams{ .n = @intCast(inter_dim), .scale = 1.0 };
+        self.objc.msgSendVoidId(enc, self.objc.sel_setComputePipelineState, self.pipeline_geglu);
+        self.setBuf(enc, ws_buf, off_gate, 0);
+        self.setBuf(enc, ws_buf, off_up, 1);
+        self.setBytes(enc, &geglu_p, @sizeOf(ElemScaleParams), 2);
+        self.dispatchTG(enc, .{ .width = (inter_dim + 255) / 256, .height = 1, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+
+        if (!self.encodeWeightMatMul(enc, down_w, ws_buf, off_gate, off_y, ws_buf, 0, false, 1, &temp_bufs, &temp_count)) {
+            self.objc.msgSendVoid(enc, self.objc.sel_endEncoding);
+            return false;
+        }
+
+        self.objc.msgSendVoid(enc, self.objc.sel_endEncoding);
+        self.objc.msgSendVoid(cmd_buf, self.objc.sel_commit);
+        self.objc.msgSendVoid(cmd_buf, self.objc.sel_waitUntilCompleted);
+
+        @memcpy(std.mem.sliceAsBytes(y), ws_bytes[off_y .. off_y + h_dim * @sizeOf(f32)]);
+        return true;
+    }
+
+    /// Explicitly dispatch register-reuse `gguf_q{4,5,8}_0_matvec_b` for `B = 1..8` (or chunked B > 8).
+    pub fn matVecBatch(
+        self: *MetalGgufMacos,
+        w: WeightDesc,
+        y: []f32,
+        x: []const f32,
+        batch_size: usize,
+        bias: ?[]const f32,
+    ) bool {
+        if (w.in_dim % 32 != 0) return false;
+        const pipe = switch (w.kind) {
+            .q8_0 => self.pipeline_q8_0_mv_b,
+            .q5_0 => self.pipeline_q5_0_mv_b,
+            .q4_0 => self.pipeline_q4_0_mv_b,
+            .f16 => return false,
+        };
+        return self.dispatchMatMul(pipe, pipe, pipe, true, w.ptr, w.byteSize(), y, x, w.out_dim, w.in_dim, batch_size, bias);
     }
 
     inline fn setBuf(self: *const MetalGgufMacos, encoder: *anyopaque, buf: *anyopaque, offset: usize, index: usize) void {
@@ -2519,7 +3267,7 @@ const MetalGgufMacos = struct {
         temps: *[]?*anyopaque,
         temp_count: *usize,
     ) bool {
-        if ((w.kind == .q8_0 or w.kind == .q5_0) and (w.in_dim % 32 != 0)) return false;
+        if ((w.kind == .q8_0 or w.kind == .q5_0 or w.kind == .q4_0) and (w.in_dim % 32 != 0)) return false;
         const w_buf = self.acquireWeightBuffer(w.ptr, w.byteSize()) orelse return false;
         if (w_buf.owned_temp) {
             if (temp_count.* >= temps.len) {
@@ -2529,10 +3277,13 @@ const MetalGgufMacos = struct {
             temps.*[temp_count.*] = w_buf.buf;
             temp_count.* += 1;
         }
-        const use_gemm = (n_tokens >= 8);
+        const is_quant = (w.kind != .f16);
+        const use_mv_b = is_quant and (n_tokens >= 2 and n_tokens <= 8);
+        const use_gemm = if (is_quant) (n_tokens > 8) else (n_tokens >= 8);
         const pipeline = switch (w.kind) {
-            .q8_0 => if (use_gemm) self.pipeline_q8_0_gemm else self.pipeline_q8_0_mv,
-            .q5_0 => if (use_gemm) self.pipeline_q5_0_gemm else self.pipeline_q5_0_mv,
+            .q8_0 => if (use_mv_b) self.pipeline_q8_0_mv_b else if (use_gemm) self.pipeline_q8_0_gemm else self.pipeline_q8_0_mv,
+            .q5_0 => if (use_mv_b) self.pipeline_q5_0_mv_b else if (use_gemm) self.pipeline_q5_0_gemm else self.pipeline_q5_0_mv,
+            .q4_0 => if (use_mv_b) self.pipeline_q4_0_mv_b else if (use_gemm) self.pipeline_q4_0_gemm else self.pipeline_q4_0_mv,
             .f16 => if (use_gemm) self.pipeline_f16_gemm else self.pipeline_f16_mv,
         };
         self.objc.msgSendVoidId(encoder, self.objc.sel_setComputePipelineState, pipeline);
@@ -2547,7 +3298,13 @@ const MetalGgufMacos = struct {
             .has_bias = if (has_bias) 1 else 0,
         };
         self.setBytes(encoder, &mp, @sizeOf(GgufMatMulParams), 4);
-        if (use_gemm) {
+        if (use_mv_b) {
+            self.dispatchTG(
+                encoder,
+                .{ .width = (w.out_dim + 7) / 8, .height = 1, .depth = 1 },
+                .{ .width = 256, .height = 1, .depth = 1 },
+            );
+        } else if (use_gemm) {
             self.dispatchTG(
                 encoder,
                 .{ .width = (w.out_dim + 63) / 64, .height = (n_tokens + 63) / 64, .depth = 1 },
@@ -2611,8 +3368,8 @@ const MetalGgufMacos = struct {
         const td = t_len * cfg.d_model;
         if (x.len < td) return false;
 
-        self.lock.lock();
-        defer self.lock.unlock();
+        self.spin_lock.lock();
+        defer self.spin_lock.unlock();
 
         const pool = self.objc.autoreleasePoolPush();
         defer self.objc.autoreleasePoolPop(pool);
@@ -2953,8 +3710,8 @@ const MetalGgufMacos = struct {
         const tout = t_len * cfg.out_dim;
         if (x_in.len < td or out_embs.len < tout) return false;
 
-        self.lock.lock();
-        defer self.lock.unlock();
+        self.spin_lock.lock();
+        defer self.spin_lock.unlock();
 
         const pool = self.objc.autoreleasePoolPush();
         defer self.objc.autoreleasePoolPop(pool);
@@ -3171,8 +3928,8 @@ const MetalGgufMacos = struct {
         if (final_norm_w.len < cfg.d_model or final_norm_b.len < cfg.d_model) return false;
         if (rope_cos.len < rope_need or rope_sin.len < rope_need) return false;
 
-        self.lock.lock();
-        defer self.lock.unlock();
+        self.spin_lock.lock();
+        defer self.spin_lock.unlock();
 
         const pool = self.objc.autoreleasePoolPush();
         defer self.objc.autoreleasePoolPop(pool);
@@ -3403,8 +4160,8 @@ const MetalGgufMacos = struct {
         const out_elems = w3 * ds_hidden * h3;
         if (mel_in.len < n_mels * t0 or flat_out.len < out_elems) return false;
 
-        self.lock.lock();
-        defer self.lock.unlock();
+        self.spin_lock.lock();
+        defer self.spin_lock.unlock();
 
         const pool = self.objc.autoreleasePoolPush();
         defer self.objc.autoreleasePoolPop(pool);
@@ -3521,8 +4278,8 @@ const MetalGgufMacos = struct {
     pub fn argmaxF32(self: *MetalGgufMacos, logits: []const f32) ?u32 {
         if (logits.len == 0 or logits.len > std.math.maxInt(u32)) return null;
 
-        self.lock.lock();
-        defer self.lock.unlock();
+        self.spin_lock.lock();
+        defer self.spin_lock.unlock();
 
         const pool = self.objc.autoreleasePoolPush();
         defer self.objc.autoreleasePoolPop(pool);
@@ -3584,8 +4341,8 @@ const MetalGgufMacos = struct {
         v_cache_buf: ?*anyopaque = null,
 
         pub fn deinit(self: *CausalLmDecodeCtxImpl) void {
-            self.gpu.lock.lock();
-            defer self.gpu.lock.unlock();
+            self.gpu.spin_lock.lock();
+            defer self.gpu.spin_lock.unlock();
             const pool = self.gpu.objc.autoreleasePoolPush();
             defer self.gpu.objc.autoreleasePoolPop(pool);
             if (self.params_buf) |b| self.gpu.objc.release(b);
@@ -3614,8 +4371,8 @@ const MetalGgufMacos = struct {
         const rope_need = cfg.max_seq_len * (cfg.head_dim / 2);
         if (rope_cos.len < rope_need or rope_sin.len < rope_need) return null;
 
-        self.lock.lock();
-        defer self.lock.unlock();
+        self.spin_lock.lock();
+        defer self.spin_lock.unlock();
 
         const pool = self.objc.autoreleasePoolPush();
         defer self.objc.autoreleasePoolPop(pool);
@@ -3700,8 +4457,8 @@ const MetalGgufMacos = struct {
         const k_buf = ctx.k_cache_buf orelse return false;
         const v_buf = ctx.v_cache_buf orelse return false;
 
-        self.lock.lock();
-        defer self.lock.unlock();
+        self.spin_lock.lock();
+        defer self.spin_lock.unlock();
 
         const k_raw = self.bufferContents(k_buf) orelse return false;
         const v_raw = self.bufferContents(v_buf) orelse return false;
@@ -3736,8 +4493,8 @@ const MetalGgufMacos = struct {
         const k_buf = ctx.k_cache_buf orelse return false;
         const v_buf = ctx.v_cache_buf orelse return false;
 
-        self.lock.lock();
-        defer self.lock.unlock();
+        self.spin_lock.lock();
+        defer self.spin_lock.unlock();
 
         const k_raw = self.bufferContents(k_buf) orelse return false;
         const v_raw = self.bufferContents(v_buf) orelse return false;
@@ -3773,8 +4530,8 @@ const MetalGgufMacos = struct {
         const k_cache_buf = ctx.k_cache_buf orelse return null;
         const v_cache_buf = ctx.v_cache_buf orelse return null;
 
-        self.lock.lock();
-        defer self.lock.unlock();
+        self.spin_lock.lock();
+        defer self.spin_lock.unlock();
 
         const pool = self.objc.autoreleasePoolPush();
         defer self.objc.autoreleasePoolPop(pool);
@@ -3999,8 +4756,8 @@ const MetalGgufMacos = struct {
         cross_v_cap: usize = 0,
 
         pub fn deinit(self: *CohereDecodeCtxImpl) void {
-            self.gpu.lock.lock();
-            defer self.gpu.lock.unlock();
+            self.gpu.spin_lock.lock();
+            defer self.gpu.spin_lock.unlock();
             const pool = self.gpu.objc.autoreleasePoolPush();
             defer self.gpu.objc.autoreleasePoolPop(pool);
             if (self.params_buf) |b| self.gpu.objc.release(b);
@@ -4037,8 +4794,8 @@ const MetalGgufMacos = struct {
         const rope_need = cfg.max_seq_len * (cfg.head_dim / 2);
         if (rope_cos.len < rope_need or rope_sin.len < rope_need) return null;
 
-        self.lock.lock();
-        defer self.lock.unlock();
+        self.spin_lock.lock();
+        defer self.spin_lock.unlock();
 
         const pool = self.objc.autoreleasePoolPush();
         defer self.objc.autoreleasePoolPop(pool);
@@ -4130,8 +4887,8 @@ const MetalGgufMacos = struct {
         if (cross_k.len < need_elems or cross_v.len < need_elems) return false;
         const need_bytes = need_elems * @sizeOf(f32);
 
-        self.lock.lock();
-        defer self.lock.unlock();
+        self.spin_lock.lock();
+        defer self.spin_lock.unlock();
 
         const pool = self.objc.autoreleasePoolPush();
         defer self.objc.autoreleasePoolPop(pool);
@@ -4164,8 +4921,8 @@ const MetalGgufMacos = struct {
         const cross_k_buf = ctx.cross_k_buf orelse return null;
         const cross_v_buf = ctx.cross_v_buf orelse return null;
 
-        self.lock.lock();
-        defer self.lock.unlock();
+        self.spin_lock.lock();
+        defer self.spin_lock.unlock();
 
         const pool = self.objc.autoreleasePoolPush();
         defer self.objc.autoreleasePoolPop(pool);
@@ -4448,8 +5205,8 @@ const MetalGgufMacos = struct {
             if (l.mlp_2_b) |b| if (b.len < l.mlp_2.out_dim) return false;
         }
 
-        self.lock.lock();
-        defer self.lock.unlock();
+        self.spin_lock.lock();
+        defer self.spin_lock.unlock();
 
         const pool = self.objc.autoreleasePoolPush();
         defer self.objc.autoreleasePoolPop(pool);
@@ -4680,8 +5437,8 @@ const MetalGgufMacos = struct {
         cross_v_cap: usize = 0,
 
         pub fn deinit(self: *WhisperDecodeCtxImpl) void {
-            self.gpu.lock.lock();
-            defer self.gpu.lock.unlock();
+            self.gpu.spin_lock.lock();
+            defer self.gpu.spin_lock.unlock();
             const pool = self.gpu.objc.autoreleasePoolPush();
             defer self.gpu.objc.autoreleasePoolPop(pool);
             if (self.params_buf) |b| self.gpu.objc.release(b);
@@ -4720,8 +5477,8 @@ const MetalGgufMacos = struct {
             if (l.mlp_ln_w.len < cfg.d_model or l.mlp_ln_b.len < cfg.d_model) return null;
         }
 
-        self.lock.lock();
-        defer self.lock.unlock();
+        self.spin_lock.lock();
+        defer self.spin_lock.unlock();
 
         const pool = self.objc.autoreleasePoolPush();
         defer self.objc.autoreleasePoolPop(pool);
@@ -4832,8 +5589,8 @@ const MetalGgufMacos = struct {
         const need_elems = cfg.n_layers * cfg.n_heads * t_enc * cfg.head_dim;
         const need_bytes = need_elems * @sizeOf(f32);
 
-        self.lock.lock();
-        defer self.lock.unlock();
+        self.spin_lock.lock();
+        defer self.spin_lock.unlock();
 
         const pool = self.objc.autoreleasePoolPush();
         defer self.objc.autoreleasePoolPop(pool);
@@ -4884,8 +5641,8 @@ const MetalGgufMacos = struct {
         const cross_k_buf = ctx.cross_k_buf orelse return false;
         const cross_v_buf = ctx.cross_v_buf orelse return false;
 
-        self.lock.lock();
-        defer self.lock.unlock();
+        self.spin_lock.lock();
+        defer self.spin_lock.unlock();
 
         const pool = self.objc.autoreleasePoolPush();
         defer self.objc.autoreleasePoolPop(pool);
@@ -5166,7 +5923,7 @@ const MetalGgufMacos = struct {
                 l.ffn_gate, l.ffn_up, l.ffn_down,
             };
             for (weights) |w| {
-                if ((w.kind == .q8_0 or w.kind == .q5_0) and (w.in_dim % 32 != 0)) return false;
+                if ((w.kind == .q8_0 or w.kind == .q5_0 or w.kind == .q4_0) and (w.in_dim % 32 != 0)) return false;
             }
         }
 
@@ -5219,8 +5976,8 @@ const MetalGgufMacos = struct {
         }
 
         // --- Acquire lock and execute 1-pass CommandBuffer ---
-        self.lock.lock();
-        defer self.lock.unlock();
+        self.spin_lock.lock();
+        defer self.spin_lock.unlock();
 
         const pool = self.objc.autoreleasePoolPush();
         defer self.objc.autoreleasePoolPop(pool);
@@ -5396,6 +6153,51 @@ const MetalGgufStub = struct {
         pub fn deinit(_: *WhisperDecodeCtxImpl) void {}
     };
 
+    pub fn lock(_: *MetalGgufStub) void {}
+    pub fn unlock(_: *MetalGgufStub) void {}
+    pub fn getDevice(_: *const MetalGgufStub) ?*anyopaque {
+        return null;
+    }
+    pub fn getCommandQueue(_: *const MetalGgufStub) ?*anyopaque {
+        return null;
+    }
+    pub fn getCoreLibrary(_: *const MetalGgufStub) ?*anyopaque {
+        return null;
+    }
+    pub fn acquireWeightBufferLocked(_: *MetalGgufStub, _: WeightDesc) ?WeightBufferHandle {
+        return null;
+    }
+    pub fn releaseObject(_: *const MetalGgufStub, _: *anyopaque) void {}
+    pub fn autoreleasePoolPush(_: *const MetalGgufStub) ?*anyopaque {
+        return null;
+    }
+    pub fn autoreleasePoolPop(_: *const MetalGgufStub, _: ?*anyopaque) void {}
+    pub fn compileLibraryFromSource(_: *const MetalGgufStub, _: []const u8) ?*anyopaque {
+        return null;
+    }
+    pub fn makeComputePipeline(_: *const MetalGgufStub, _: *anyopaque, _: [:0]const u8) ?*anyopaque {
+        return null;
+    }
+    pub fn newBufferShared(_: *const MetalGgufStub, _: usize) ?*anyopaque {
+        return null;
+    }
+    pub fn bufferContents(_: *const MetalGgufStub, _: *anyopaque) ?[*]u8 {
+        return null;
+    }
+    pub fn newCommandBuffer(_: *const MetalGgufStub) ?*anyopaque {
+        return null;
+    }
+    pub fn newComputeEncoder(_: *const MetalGgufStub, _: *anyopaque) ?*anyopaque {
+        return null;
+    }
+    pub fn setComputePipeline(_: *const MetalGgufStub, _: *anyopaque, _: *anyopaque) void {}
+    pub fn setEncoderBuffer(_: *const MetalGgufStub, _: *anyopaque, _: *anyopaque, _: usize, _: usize) void {}
+    pub fn setEncoderBytes(_: *const MetalGgufStub, _: *anyopaque, _: *const anyopaque, _: usize, _: usize) void {}
+    pub fn dispatchEncoderThreadgroups(_: *const MetalGgufStub, _: *anyopaque, _: usize, _: usize, _: usize, _: usize, _: usize, _: usize) void {}
+    pub fn endComputeEncoding(_: *const MetalGgufStub, _: *anyopaque) void {}
+    pub fn commitCommandBuffer(_: *const MetalGgufStub, _: *anyopaque) void {}
+    pub fn waitUntilCompleted(_: *const MetalGgufStub, _: *anyopaque) void {}
+
     pub fn registerRegion(_: *MetalGgufStub, _: *const anyopaque, _: usize) void {}
     pub fn unregisterRegion(_: *MetalGgufStub, _: *const anyopaque, _: usize) void {}
 
@@ -5407,7 +6209,15 @@ const MetalGgufStub = struct {
         return false;
     }
 
+    pub fn matMulQ4_0(_: *MetalGgufStub, _: []f32, _: [*]align(1) const gguf.BlockQ4_0, _: []const f32, _: usize, _: usize, _: usize, _: ?[]const f32) bool {
+        return false;
+    }
+
     pub fn matMulF16(_: *MetalGgufStub, _: []f32, _: [*]align(1) const f16, _: []const f32, _: usize, _: usize, _: usize, _: ?[]const f32) bool {
+        return false;
+    }
+
+    pub fn matVecBatch(_: *MetalGgufStub, _: WeightDesc, _: []f32, _: []const f32, _: usize, _: ?[]const f32) bool {
         return false;
     }
 
@@ -5972,7 +6782,7 @@ const PaniniTestWeight = struct {
                 }
                 return .{ .kind = .f16, .f16_buf = buf, .out_dim = out_dim, .in_dim = in_dim };
             },
-            .q5_0 => unreachable,
+            .q5_0, .q4_0 => unreachable,
         }
     }
 
@@ -5995,7 +6805,7 @@ const PaniniTestWeight = struct {
                 .out_dim = self.out_dim,
                 .in_dim = self.in_dim,
             },
-            .q5_0 => unreachable,
+            .q5_0, .q4_0 => unreachable,
         };
     }
 
@@ -6021,7 +6831,7 @@ const PaniniTestWeight = struct {
                 0,
                 self.out_dim,
             ),
-            .q5_0 => unreachable,
+            .q5_0, .q4_0 => unreachable,
         }
     }
 };
@@ -6693,4 +7503,221 @@ test "metal_gguf: unregistered heap weight reuse does not hit stale weight_cache
         try std.testing.expect(nrmse < 2e-3);
         try std.testing.expect(cos_sim >= 0.99999);
     }
+}
+
+test "W19-A1 metal_gguf: Q4_0 matmul GPU vs CPU parity (B=1, 4, 7, 8, 9, 16, 25, 71; ±bias)" {
+    if (builtin.os.tag != .macos or isCpuForcedByEnv()) return;
+    const gpu = global() orelse return error.MetalInitFailed;
+
+    const allocator = std.testing.allocator;
+    const out_dim: usize = 101;
+    const in_dim: usize = 160;
+    const n_blocks = in_dim / 32;
+
+    const w = try allocator.alloc(gguf.BlockQ4_0, out_dim * n_blocks);
+    defer allocator.free(w);
+
+    for (0..out_dim) |r| {
+        for (0..n_blocks) |b| {
+            var blk = gguf.BlockQ4_0{
+                .d = @floatCast(0.025 * @as(f32, @floatFromInt(((r * 5 + b * 11) % 9) + 1))),
+                .qs = undefined,
+            };
+            for (0..16) |j| {
+                blk.qs[j] = @truncate((r * 19 + b * 31 + j * 13 + 7) & 0xFF);
+            }
+            w[r * n_blocks + b] = blk;
+        }
+    }
+
+    const bias = try allocator.alloc(f32, out_dim);
+    defer allocator.free(bias);
+    for (bias, 0..) |*bv, r| {
+        bv.* = @as(f32, @floatFromInt(@as(i32, @intCast(r)) - 20)) * 0.04;
+    }
+
+    for ([_]usize{ 1, 4, 7, 8, 9, 16, 25, 71 }) |n_tokens| {
+        const x = try allocator.alloc(f32, n_tokens * in_dim);
+        defer allocator.free(x);
+        for (x, 0..) |*xv, i| {
+            xv.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 23 + 11) % 97)) - 48)) * 0.025;
+        }
+
+        const y_cpu = try allocator.alloc(f32, n_tokens * out_dim);
+        defer allocator.free(y_cpu);
+        const y_gpu = try allocator.alloc(f32, n_tokens * out_dim);
+        defer allocator.free(y_gpu);
+
+        for ([_]?[]const f32{ null, bias }) |opt_bias| {
+            kernels.matMulQ4_0F32Range(y_cpu, out_dim, w.ptr, x, n_tokens, in_dim, 0, out_dim);
+            if (opt_bias) |b| {
+                for (0..n_tokens) |t| {
+                    kernels.addBiasInPlace(y_cpu[t * out_dim ..][0..out_dim], b);
+                }
+            }
+
+            try std.testing.expect(gpu.matMulQ4_0(y_gpu, w.ptr, x, out_dim, in_dim, n_tokens, opt_bias));
+
+            var sum_sq_err: f64 = 0.0;
+            var dot_cg: f64 = 0.0;
+            var norm_c: f64 = 0.0;
+            var norm_g: f64 = 0.0;
+            var max_abs_diff: f32 = 0.0;
+            for (y_cpu, y_gpu) |c, g| {
+                const d_abs = @abs(c - g);
+                if (d_abs > max_abs_diff) max_abs_diff = d_abs;
+                const diff = @as(f64, c) - @as(f64, g);
+                sum_sq_err += diff * diff;
+                dot_cg += @as(f64, c) * @as(f64, g);
+                norm_c += @as(f64, c) * @as(f64, c);
+                norm_g += @as(f64, g) * @as(f64, g);
+            }
+            const nrmse = @sqrt(sum_sq_err / (norm_c + 1e-12));
+            const cos_sim = dot_cg / (@sqrt(norm_c * norm_g) + 1e-12);
+            if (n_tokens <= 8) {
+                try std.testing.expect(max_abs_diff < 1e-3);
+            }
+            try std.testing.expect(nrmse < 2e-3);
+            try std.testing.expect(cos_sim >= 0.99999);
+        }
+    }
+}
+
+test "W19-A1 metal_gguf: matvec_b register-reuse parity (Q4_0, Q5_0, Q8_0; B=1, 4, 8; ±bias)" {
+    if (builtin.os.tag != .macos or isCpuForcedByEnv()) return;
+    const gpu = global() orelse return error.MetalInitFailed;
+
+    const allocator = std.testing.allocator;
+    const out_dim: usize = 73; // non-multiple of 8
+    const in_dim: usize = 288; // 9 blocks (exercises tail block beyond 8-block stride)
+    const n_blocks = in_dim / 32;
+
+    const w_q4 = try allocator.alloc(gguf.BlockQ4_0, out_dim * n_blocks);
+    defer allocator.free(w_q4);
+    const w_q5 = try allocator.alloc(gguf.BlockQ5_0, out_dim * n_blocks);
+    defer allocator.free(w_q5);
+    const w_q8 = try allocator.alloc(gguf.BlockQ8_0, out_dim * n_blocks);
+    defer allocator.free(w_q8);
+
+    for (0..out_dim) |r| {
+        for (0..n_blocks) |b| {
+            const idx = r * n_blocks + b;
+            const scale: f16 = @floatCast(0.015 * @as(f32, @floatFromInt(((r * 7 + b * 13) % 9) + 1)));
+            w_q4[idx] = .{ .d = scale, .qs = undefined };
+            w_q5[idx] = .{ .d = scale, .qh = @bitCast(@as(u32, @truncate((r * 0x9E3779B1) ^ (b * 0x85EBCA6B)))), .qs = undefined };
+            w_q8[idx] = .{ .d = scale, .qs = undefined };
+            for (0..16) |j| {
+                const byte: u8 = @truncate((r * 17 + b * 29 + j * 11 + 3) & 0xFF);
+                w_q4[idx].qs[j] = byte;
+                w_q5[idx].qs[j] = byte ^ 0x5A;
+            }
+            for (0..32) |k| {
+                const v: i32 = @as(i32, @intCast((r * 13 + b * 23 + k * 7) % 201)) - 100;
+                w_q8[idx].qs[k] = @intCast(v);
+            }
+        }
+    }
+
+    const bias = try allocator.alloc(f32, out_dim);
+    defer allocator.free(bias);
+    for (bias, 0..) |*bv, r| {
+        bv.* = @as(f32, @floatFromInt(@as(i32, @intCast(r)) - 36)) * 0.03;
+    }
+
+    for ([_]usize{ 1, 4, 8 }) |batch_size| {
+        const x = try allocator.alloc(f32, batch_size * in_dim);
+        defer allocator.free(x);
+        for (x, 0..) |*xv, i| {
+            xv.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 31 + 17) % 89)) - 44)) * 0.02;
+        }
+
+        const y_cpu = try allocator.alloc(f32, batch_size * out_dim);
+        defer allocator.free(y_cpu);
+        const y_gpu = try allocator.alloc(f32, batch_size * out_dim);
+        defer allocator.free(y_gpu);
+
+        for ([_]?[]const f32{ null, bias }) |opt_bias| {
+            // Q4_0 matvec_b
+            kernels.matMulQ4_0F32Range(y_cpu, out_dim, w_q4.ptr, x, batch_size, in_dim, 0, out_dim);
+            if (opt_bias) |b| for (0..batch_size) |t| kernels.addBiasInPlace(y_cpu[t * out_dim ..][0..out_dim], b);
+            const desc_q4 = WeightDesc{ .kind = .q4_0, .ptr = @ptrCast(w_q4.ptr), .out_dim = out_dim, .in_dim = in_dim };
+            try std.testing.expect(gpu.matVecBatch(desc_q4, y_gpu, x, batch_size, opt_bias));
+            for (y_cpu, y_gpu) |c, g| try std.testing.expect(@abs(c - g) < 1e-3);
+
+            // Q5_0 matvec_b
+            kernels.matMulQ5_0F32Range(y_cpu, out_dim, w_q5.ptr, x, batch_size, in_dim, 0, out_dim);
+            if (opt_bias) |b| for (0..batch_size) |t| kernels.addBiasInPlace(y_cpu[t * out_dim ..][0..out_dim], b);
+            const desc_q5 = WeightDesc{ .kind = .q5_0, .ptr = @ptrCast(w_q5.ptr), .out_dim = out_dim, .in_dim = in_dim };
+            try std.testing.expect(gpu.matVecBatch(desc_q5, y_gpu, x, batch_size, opt_bias));
+            for (y_cpu, y_gpu) |c, g| try std.testing.expect(@abs(c - g) < 1e-3);
+
+            // Q8_0 matvec_b
+            kernels.matMulQ8_0F32Range(w_q8.ptr, x.ptr, y_cpu.ptr, batch_size, n_blocks, out_dim, 0, out_dim);
+            if (opt_bias) |b| for (0..batch_size) |t| kernels.addBiasInPlace(y_cpu[t * out_dim ..][0..out_dim], b);
+            const desc_q8 = WeightDesc{ .kind = .q8_0, .ptr = @ptrCast(w_q8.ptr), .out_dim = out_dim, .in_dim = in_dim };
+            try std.testing.expect(gpu.matVecBatch(desc_q8, y_gpu, x, batch_size, opt_bias));
+            for (y_cpu, y_gpu) |c, g| try std.testing.expect(@abs(c - g) < 1e-3);
+        }
+    }
+}
+
+test "W19-A1 metal_gguf: pub Metal bridge smoke test" {
+    if (builtin.os.tag != .macos or isCpuForcedByEnv()) return;
+    const gpu = global() orelse return error.MetalInitFailed;
+
+    try std.testing.expect(gpu.getDevice() != null);
+    try std.testing.expect(gpu.getCommandQueue() != null);
+    const core_lib = gpu.getCoreLibrary() orelse return error.MissingCoreLibrary;
+
+    // Verify core library exposes gguf_q4_0_matvec_b pipeline
+    const mv_b_pipe = gpu.makeComputePipeline(core_lib, "gguf_q4_0_matvec_b") orelse return error.PipelineFailed;
+    defer gpu.releaseObject(mv_b_pipe);
+
+    // Verify compileLibraryFromSource with non-NUL-terminated slice
+    const src_full =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\kernel void w19_add_one(device float* a [[buffer(0)]], uint gid [[thread_position_in_grid]]) {
+        \\    if (gid < 4u) a[gid] += 1.0f;
+        \\}
+        \\TRAILING_GARBAGE
+    ;
+    const cut = std.mem.indexOf(u8, src_full, "TRAILING_GARBAGE").?;
+    const lib = gpu.compileLibraryFromSource(src_full[0..cut]) orelse return error.CompileFailed;
+    defer gpu.releaseObject(lib);
+    const pipe = gpu.makeComputePipeline(lib, "w19_add_one") orelse return error.PipelineFailed;
+    defer gpu.releaseObject(pipe);
+
+    // Run simple kernel using bridge helpers under lock + autorelease pool
+    const buf = gpu.newBufferShared(4 * @sizeOf(f32)) orelse return error.BufferFailed;
+    defer gpu.releaseObject(buf);
+    const ptr = gpu.bufferContents(buf) orelse return error.BufferContentsFailed;
+    const floats: [*]f32 = @ptrCast(@alignCast(ptr));
+    floats[0] = 1.0;
+    floats[1] = 2.0;
+    floats[2] = 3.0;
+    floats[3] = 4.0;
+
+    gpu.lock();
+    defer gpu.unlock();
+    const pool = gpu.autoreleasePoolPush();
+    defer gpu.autoreleasePoolPop(pool);
+
+    var dummy_w: [1]gguf.BlockQ4_0 = .{.{ .d = 1.0, .qs = @splat(0x88) }};
+    const w_handle = gpu.acquireWeightBufferLocked(.{ .kind = .q4_0, .ptr = @ptrCast(&dummy_w), .out_dim = 1, .in_dim = 32 }) orelse return error.AcquireFailed;
+    defer if (w_handle.owned_temp) gpu.releaseObject(w_handle.buf);
+
+    const cb = gpu.newCommandBuffer() orelse return error.CmdBufFailed;
+    const enc = gpu.newComputeEncoder(cb) orelse return error.EncoderFailed;
+    gpu.setComputePipeline(enc, pipe);
+    gpu.setEncoderBuffer(enc, buf, 0, 0);
+    gpu.dispatchEncoderThreadgroups(enc, 1, 1, 1, 4, 1, 1);
+    gpu.endComputeEncoding(enc);
+    gpu.commitCommandBuffer(cb);
+    gpu.waitUntilCompleted(cb);
+
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), floats[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 3.0), floats[1], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 4.0), floats[2], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 5.0), floats[3], 1e-6);
 }
