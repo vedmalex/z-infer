@@ -8,6 +8,7 @@ const audio = @import("../core/audio.zig");
 const gguf = @import("../core/gguf.zig");
 const gemma_tok = @import("../core/gemma_tokenizer.zig");
 const gemma4 = @import("../models/gemma4.zig");
+const embeddinggemma = @import("../models/embeddinggemma.zig");
 const embeddinggemma2 = @import("../models/embeddinggemma2.zig");
 const higgs_tts_v3 = @import("../models/higgs_tts_v3.zig");
 const chunking = @import("chunking.zig");
@@ -1960,15 +1961,34 @@ pub const HttpServer = struct {
 
         const mpath = self.resolveModelPath(r.model) catch return;
         defer self.allocator.free(mpath);
-        var model = embeddinggemma2.EmbeddingGemma2Model.load(self.allocator, self.io, mpath) catch {
-            self.sendJsonError(req, .bad_request, "MODEL_LOAD_FAILED", "failed to load embedding model", false, origin_hdr);
-            return;
-        };
-        defer model.deinit();
 
-        const emb = model.embedText(self.allocator, r.input, r.dimensions) catch {
-            self.sendJsonError(req, .internal_server_error, "EMBED_FAILED", "embedding failed", false, origin_hdr);
-            return;
+        const emb: []f32 = blk: {
+            if (embeddinggemma2.EmbeddingGemma2Model.load(self.allocator, self.io, mpath)) |m2_val| {
+                var m2 = m2_val;
+                defer m2.deinit();
+                break :blk m2.embedText(self.allocator, r.input, r.dimensions) catch {
+                    self.sendJsonError(req, .internal_server_error, "EMBED_FAILED", "embedding v2 failed", false, origin_hdr);
+                    return;
+                };
+            } else |_| {
+                const m1 = embeddinggemma.GemmaEngine.init(self.allocator, self.io, mpath, 0) catch {
+                    self.sendJsonError(req, .bad_request, "MODEL_LOAD_FAILED", "failed to load embedding model (v1/v2)", false, origin_hdr);
+                    return;
+                };
+                defer m1.deinit();
+                const res = m1.embedText(r.input, null) catch {
+                    self.sendJsonError(req, .internal_server_error, "EMBED_FAILED", "embedding v1 failed", false, origin_hdr);
+                    return;
+                };
+                const dims = @min(@max(r.dimensions, 1), 768);
+                const out = self.allocator.alloc(f32, dims) catch return;
+                if (dims == 256) {
+                    @memcpy(out, &res.vec256);
+                } else {
+                    @memcpy(out, res.vec768[0..dims]);
+                }
+                break :blk out;
+            }
         };
         defer self.allocator.free(emb);
 
