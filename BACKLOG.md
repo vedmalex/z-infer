@@ -62,3 +62,35 @@
 - [x] `W17-C`: `src/models/panini_common.zig` + `src/models/panini_morph.zig` (`PaniniMorphModel` `inferSlp1`/`inferIpa`/`inferBatch`, KV-cached beam decoder, bounded `dec_arena`)
 - [x] `W17-D`: `src/models/panini_phon.zig` (`PaniniPhonModel` `128d`/`256d`, `embedBatch`) + `src/models/panini_ctx.zig` (`PaniniCtxModel` `rankPosition`/`rankVerse`)
 - [x] `W17-E`: `src/root.zig` + `src/main.zig` (CLI `z-infer panini morph|phon|ctx`, real-weights parity `0.00e+00` CPU vs `ashtadhyaya`, Perf Audit `9.67×–10.67×` Metal GPU batch speedup, `1.20 ms` 4T на `432k × 128` `i8`, `DA_VERIFY R2 PASS`)
+
+## Wave 19 (P1) — Native `Qwen3-TTS-12Hz` (`0.6B` / `1.7B`) Metal GPU + Continuous Batching (`B=1..8`)
+- [x] `src/core/gguf.zig` + `src/core/kernels.zig` + `src/core/metal_gguf.zig` (`Q4_0`/`Q5_0`, `simdgroup_half8x8` MMA)
+- [x] `src/core/hf_tokenizer.zig` + `src/models/qwen3_codec_12hz.zig` + `src/core/metal_qwen3_codec.zig` (`cos = 1.000000` vs PyTorch)
+- [x] `src/core/metal_qwen3_tts.zig` + `src/models/qwen3_tts.zig` + `src/dst/qwen3_batch_sim.zig` (`120 seeds, 0 violations`)
+- [x] Продакшн GGUF: `models/qwen3_tts_17b_s2_q5_cp4.gguf` (`2.71×–3.60× RT` на M1 `B=8`) и `qwen3_tts_06b_s2_q5_cp4.gguf` (`5.12× RT`)
+- [x] Прототип синхронного дубляжа: `scripts/dub_lecture.py` + `docs/DUBBING_GUIDE.md` (`--speaker`, `--mode mix|track-only|both`)
+
+## Wave 20 (P1) — Phoneme CTC v2 (`25 Hz`) + Нативный `z-infer dub` + Чекпоинт `mahanidhi`
+- [x] `src/models/phoneme_ctc.zig` — 68-классовая IPA CTC-голова (`z-infer-phoneme-ctc/v2`, `2× upsampling 25 Hz`, pre-transposed `@Vector(8, f32)` SIMD) поверх `qwen3_asr.zig` + CLI `z-infer phoneme` (`3.7× RT` на M1)
+- [x] Персональный ASR-чекпоинт `mahanidhi` (`Qwen3-ASR-0.6B`: `47.34% → 24.66% WER`, `1.7B`: `43.09% → 23.01% WER`) + `scripts/export_qwen3_asr_gguf.py` → `models/qwen3_asr_{06,17}b_mahanidhi_q5.gguf`
+- [x] **Wave 20c:** Эвристическое якорное DP-выравнивание слов к 40-мс `PhonemeSpan[]` (`alignWordsToSpans` в `phoneme_ctc.zig`, учёт внутренних пауз и чисел `100%`) + фикс дублирования `parent.ipa` в `diarize_align.zig`
+- [ ] Нативный `z-infer dub` / `POST /v1/audio/dub` — синхронный дубляж внутри `z-infer` (`--speaker`, `--mode mix|track-only|both` для YouTube Multi-Language Audio) + голос `mahanidhi_swami` для `Qwen3-TTS-1.7B`
+
+## Wave 21 (P2) — Потоковый синхронный перевод в реальном времени (`cakshu-shabda` ↔ `z-infer serve`)
+- [ ] WebSocket-эндпоинт `/v1/stream/translate` в `z-infer serve` (вход: PCM 16 kHz чанки из `/Users/vedmalex/work/cakshu-shabda` → выход: PCM 24 kHz чанки переведённой речи + субтитры с задержкой ~2.5–4 с)
+- [ ] Конвейер: `Silero VAD` (нарезка по микропаузам 2–4 с) → `Qwen3-ASR` (включая чекпоинт `mahanidhi`) → контекстный перевод фразы → `Qwen3-TTS --stream` (80–160 мс чанки)
+- [ ] Выбор голоса для каждого лектора (`owner_vedmalex`, `mahanidhi_swami`, ...) и режим вывода: наложение на приглушённый оригинал (`mix`) или чистая отдельная дорожка (`track-only`, в т.ч. для YouTube Multi-Language Audio)
+
+## Wave 22 (P1) — Google Gemma 4 (`E2B` / `E4B`) + `FunctionGemma 270M` + 1-Pass Metal GPU Decode
+- [x] `scripts/export_gemma4_gguf.py` — конвертер HF safetensors → GGUF v3 (`q5_mix`: `embed_tokens=Q8_0`, 2D=`Q5_0`, `PLE=Q4_0`, 1D=`F32`, докачка `--http1.1 -C -`, модульные флаги `--text-only`/`--no-audio`/`--no-vision`)
+- [x] `src/core/gemma_tokenizer.zig` — SentencePiece-BPE (`▁`, `<0xXX>`, спецтокены, streaming `decodeToken`, chat template)
+- [x] `src/models/gemma4.zig` + `src/core/metal_gguf.zig` (`runGemma4DecodeStep`, `gguf_geglu_inplace`, `gguf_gemma4_qkv_rope_kv`, `gguf_gemma4_decode_attn`) + `src/core/gguf.zig` (0D-скаляры)
+- [x] CLI `z-infer models`, `z-infer complete`, `z-infer chat`
+- [x] Готовые GGUF (`models/` + Google Drive `Мой диск/z-infer-models/`): `gemma4_e4b_it_q5mix.gguf` (5.47 GB), `gemma4_e2b_it_q5mix.gguf` (3.45 GB), `functiongemma_270m_it_q5mix.gguf` (0.20 GB)
+
+## Wave 23 (P1) — `EmbeddingGemma 2` + `Typed Decision` + OpenAI HTTP API (`z-infer serve`)
+- [x] `src/models/embeddinggemma2.zig` — `EmbeddingGemma2Model` (bidirectional Gemma 4 encoder, Matryoshka `768/512/256/128d`) + `TypedDecisionModel` (`choice` / `bool` / `score`)
+- [x] CLI `z-infer embed2`, `z-infer decide` + авто-детект в `z-infer models`
+- [x] `src/server/http.zig` — OpenAI-совместимые эндпоинты `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/decide`
+- [x] Готовые GGUF (`models/` + Google Drive): `embeddinggemma2_q5mix.gguf` (0.58 GB), `embeddinggemma2_typed_decision_q5mix.gguf` (0.20 GB)
+- [x] Документация: `README.md` (для человека) и `docs/AGENT_GUIDE.md` (для ИИ-агентов)

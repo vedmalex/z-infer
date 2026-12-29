@@ -20,7 +20,9 @@
 | [workflows/wave-coding.md](workflows/wave-coding.md) | Обязательный волновой цикл и Plan Gate |
 | [workflows/GUARDS.md](workflows/GUARDS.md), [workflows/ENTITIES.md](workflows/ENTITIES.md) | Гарды и переиспользуемые SM-сущности |
 | [DEVLOG.md](DEVLOG.md) | Журнал волн: baseline, коммиты, тесты, вердикты |
-| [BACKLOG.md](BACKLOG.md) | Единый бэклог и дорожная карта моделей (Wave 1–4) |
+| [BACKLOG.md](BACKLOG.md) | Единый бэклог и дорожная карта моделей (Wave 1–23) |
+| [README.md](README.md) | Пользовательская документация (CLI, HTTP API, модели, экспорт) |
+| [docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md) | Руководство для ИИ-агентов и downstream-приложений (JSON-контракты, Zig API, выбор моделей) |
 | [RISK_REGISTER.md](RISK_REGISTER.md) | Единый реестр рисков, замечаний вне пути и перенесённого бэклога |
 
 ## 2. Multi-Agent Wave Workflow, Rules 1–9 и Plan Gate
@@ -48,7 +50,7 @@
 | **Планировщик / Архитектор** | `workflow-author`, `adversarial-critic-util` | Разработка | `vedmalex` / `gemini-4-neon` | `docs/WAVE<N>_PLAN.md`, декомпозиция, зависимости, критерии приёмки. |
 | **Исследователь** | `research` | Разработка | `vedmalex` / `gemini-4-neon` | Read-only контекст и **Context Pack** с якорями `file:line-range`. |
 | **Реализатор (Tracks)** | по области | Разработка | `vedmalex` / `gemini-4-neon` | Треки `W<N>-A/B` по RED → GREEN + parity/DST в рамках локов. |
-| **Оптимизатор (Perf Audit)** | `performance-optimization-util` (`ZIG_CHECKLIST.md`), `inference-optimisation` | Оптимизация | `vedmalex` / `gemini-4-neon` (`thought_level: high`) | Профилирование и аудит горячих путей (SIMD `@Vector`, аллокации, кэш-локальность, отсутствие регрессий) после parity-тестов. |
+| **Оптимизатор (Perf & Training Audit)** | `performance-optimization-util` (`ZIG_CHECKLIST.md`), `inference-optimisation`, `training-optimisation` | Оптимизация | `vedmalex` / `gemini-4-neon` (`thought_level: high`) | Профилирование и аудит горячих путей инференса (SIMD `@Vector`, Metal, кэш-локальность) + обязательная оптимизация любых Colab-ноутбуков и training-скриптов по `training-optimisation` (скорость L4 + сохранность CU). |
 | **DA/LV (Critic & Verifier)** | `adversarial-critic-util`, `adversarial-verify-util`, `logic-verification` | Независимый инстанс | `pi` / `openrouter/~deepseek/deepseek-flash-latest` (`thinking: high`) | Независимый аудит планов (`Critic R1`) и кода против `HEAD` (`DA_VERIFY`), контрпримеры, инварианты, «зубастость» тестов (`PASS`/`CONCERNS`/`FAIL`). |
 
 ## 4. Инженерные принципы, Zig 0.17.1 и Quality Gates
@@ -63,6 +65,7 @@
 - **Parity-first и оптимизации (Optimization-by-Design):** строго по `skills/performance-optimization-util/SKILL.md` + `ZIG_CHECKLIST.md`:
   - Условия оптимизации закладываются **сразу в разработку** каждой волны: 0 runtime `@sin`/`@cos` в горячих циклах (`comptime` twiddle/FIR таблицы), SIMD-дружественный layout (`[T, C_pad]` + `@Vector(4/8, f32)` с несколькими независимыми аккумуляторами), sparse-прогон для разреженных фильтров (Mel), stack scratch-буферы без per-frame аллокаций, `O(1)` lock-path в `ModelManager`.
   - Сначала parity-тест против референсной модели (`cos >= 0.999`), затем обязательный Perf Audit на `vedmalex / gemini-4-neon (thought_level: high)` с замером в `ReleaseFast`.
+  - **Обязательная оптимизация обучения (`training-optimisation`):** при создании или изменении любых Colab-ноутбуков и скриптов обучения (включая связанный `tts-ipa-pipeline`) обязательно применять [`skills/training-optimisation/SKILL.md`](skills/training-optimisation/SKILL.md) (TF32/BF16, прекэш на SSD, 0 Drive внутри шага, по-эпохное атомарное сохранение + `resume` с `weights_only=False`, живые превью, Matcha-style прогресс с `s/step`/`ETA` + неблокирующий `WORK_DIR/train.log` на Drive каждые 60 с и в `finally:`, `max-wall-minutes` + `AUTO_SHUTDOWN = True`).
 - **Ресурсы (Rule 7):** все временные каталоги сборок/бенчмарков — только в `$TMPDIR/z_infer_target/<track>` с очисткой; **не запускать** `zig build test` и `zig build release` одновременно (беречь swap на macOS).
 - **Quality Gates:**
   - `zig build test` (поддерживает `-Dtest-filter=<substr>`) — 0 fail.
