@@ -190,6 +190,7 @@ pub const Gemma4Model = struct {
     rope_sin_full: [256]f32,
 
     pool: ?*kernels.ThreadPool,
+    gpu_dec: ?metal_gguf.Gemma4DecodeCtx,
     use_metal: bool,
 
     pub fn load(allocator: Allocator, io: std.Io, path: []const u8, max_seq_override: ?u32, use_metal: bool) !Gemma4Model {
@@ -351,6 +352,59 @@ pub const Gemma4Model = struct {
             break :blk p;
         };
 
+        const gpu_dec: ?metal_gguf.Gemma4DecodeCtx = blk: {
+            if (!use_metal) break :blk null;
+            const gpu = metal_gguf.global() orelse break :blk null;
+            const lm_w = toWeightDesc(&embed_tokens) orelse break :blk null;
+            const pmp_w: ?metal_gguf.WeightDesc = if (ple_model_proj) |*pmp| toWeightDesc(pmp) else null;
+            var descs: [64]metal_gguf.Gemma4LayerDesc = undefined;
+            for (0..cfg.num_layers) |l| {
+                const lw = layers[l];
+                descs[l] = .{
+                    .input_ln = lw.input_ln,
+                    .post_attn_ln = lw.post_attn_ln,
+                    .pre_ffn_ln = lw.pre_ffn_ln,
+                    .post_ffn_ln = lw.post_ffn_ln,
+                    .post_ple_ln = lw.post_ple_ln,
+                    .q_norm = lw.q_norm,
+                    .k_norm = lw.k_norm,
+                    .layer_scalar = lw.layer_scalar,
+                    .q_proj = toWeightDesc(&lw.q_proj) orelse break :blk null,
+                    .k_proj = toWeightDesc(&lw.k_proj) orelse break :blk null,
+                    .v_proj = toWeightDesc(&lw.v_proj) orelse break :blk null,
+                    .o_proj = toWeightDesc(&lw.o_proj) orelse break :blk null,
+                    .gate_proj = toWeightDesc(&lw.gate_proj) orelse break :blk null,
+                    .up_proj = toWeightDesc(&lw.up_proj) orelse break :blk null,
+                    .down_proj = toWeightDesc(&lw.down_proj) orelse break :blk null,
+                    .ple_gate = if (lw.ple_gate) |*pg| toWeightDesc(pg) else null,
+                    .ple_proj = if (lw.ple_proj) |*pp| toWeightDesc(pp) else null,
+                };
+            }
+            const gcfg = metal_gguf.Gemma4GpuConfig{
+                .hidden_size = cfg.hidden_size,
+                .num_layers = cfg.num_layers,
+                .num_heads = cfg.num_heads,
+                .num_kv_heads = cfg.num_kv_heads,
+                .head_dim = cfg.head_dim,
+                .global_head_dim = cfg.global_head_dim,
+                .intermediate_size = cfg.intermediate_size,
+                .use_double_wide_mlp = cfg.use_double_wide_mlp,
+                .num_kv_shared_layers = cfg.num_kv_shared_layers,
+                .ple_dim = cfg.ple_dim,
+                .vocab_size = cfg.vocab_size,
+                .sliding_window = cfg.sliding_window,
+                .max_seq_len = cfg.max_seq_len,
+                .rms_norm_eps = cfg.rms_norm_eps,
+                .rope_theta_sliding = cfg.rope_theta_sliding,
+                .rope_theta_full = cfg.rope_theta_full,
+                .partial_rotary_factor_full = cfg.partial_rotary_factor_full,
+                .has_ple = has_ple,
+                .layer_is_full = cfg.layer_is_full,
+                .kv_source_layer = cfg.kv_source_layer,
+            };
+            break :blk gpu.initGemma4DecodeCtx(gcfg, descs[0..cfg.num_layers], final_norm, ple_proj_norm, pmp_w, lm_w);
+        };
+
         return .{
             .allocator = allocator,
             .file = file,
@@ -389,11 +443,15 @@ pub const Gemma4Model = struct {
             .rope_cos_full = @splat(1.0),
             .rope_sin_full = @splat(0.0),
             .pool = pool,
+            .gpu_dec = gpu_dec,
             .use_metal = use_metal,
         };
     }
 
     pub fn deinit(self: *Gemma4Model) void {
+        if (self.gpu_dec) |*gd| {
+            if (metal_gguf.global()) |gpu| gpu.deinitGemma4DecodeCtx(gd);
+        }
         if (self.pool) |p| {
             p.deinit();
             self.allocator.destroy(p);
@@ -443,6 +501,23 @@ pub const Gemma4Model = struct {
         dequantRow(&self.embed_tokens, token_id, self.h_buf[0..H]);
         const emb_scale: f32 = @sqrt(@as(f32, @floatFromInt(H)));
         for (self.h_buf[0..H]) |*v| v.* *= emb_scale;
+
+        // Fast 1-pass Metal GPU decode path (entire model in 1 CommandBuffer!)
+        if (self.gpu_dec) |*gd| {
+            if (metal_gguf.global()) |gpu| {
+                const ple_opt: ?[]const f32 = if (self.has_ple) blk: {
+                    const ple_total = n_layers * ple_d;
+                    dequantRow(&self.embed_ple.?, token_id, self.ple_tok_buf[0..ple_total]);
+                    const ple_tok_scale: f32 = @sqrt(@as(f32, @floatFromInt(ple_d)));
+                    for (self.ple_tok_buf[0..ple_total]) |*v| v.* *= ple_tok_scale;
+                    break :blk self.ple_tok_buf[0..ple_total];
+                } else null;
+                if (gpu.runGemma4DecodeStep(gd, pos, self.h_buf[0..H], ple_opt, self.logits_buf[0..self.cfg.vocab_size])) {
+                    self.cur_pos = pos + 1;
+                    return self.logits_buf[0..self.cfg.vocab_size];
+                }
+            }
+        }
 
         // 2. Per-Layer Embeddings (PLE) — Gemma 4 only
         const norm_offset: f32 = if (self.has_ple) 0.0 else 1.0;

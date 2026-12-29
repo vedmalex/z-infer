@@ -1537,6 +1537,152 @@ const msl_source: [:0]const u8 =
     \\    gate[gid] = gelu * up[gid];
     \\}
     \\
+    \\kernel void gguf_scale_inplace(
+    \\    device float* x [[buffer(0)]],
+    \\    constant ElemScaleParams& p [[buffer(1)]],
+    \\    uint gid [[thread_position_in_grid]]
+    \\) {
+    \\    if (gid >= p.n) return;
+    \\    x[gid] *= p.scale;
+    \\}
+    \\
+    \\struct Gemma4QkvParams {
+    \\    uint n_heads;
+    \\    uint n_kv_heads;
+    \\    uint head_dim;
+    \\    uint rotary_dim;
+    \\    uint pos;
+    \\    uint max_seq_len;
+    \\    uint write_kv;
+    \\    uint has_q_norm;
+    \\    uint has_k_norm;
+    \\    uint has_v_norm;
+    \\    float eps;
+    \\    float rope_theta;
+    \\};
+    \\
+    \\kernel void gguf_gemma4_qkv_rope_kv(
+    \\    device float* q [[buffer(0)]],
+    \\    device float* k [[buffer(1)]],
+    \\    device float* v [[buffer(2)]],
+    \\    device const float* q_norm [[buffer(3)]],
+    \\    device const float* k_norm [[buffer(4)]],
+    \\    device float* k_cache [[buffer(5)]],
+    \\    device float* v_cache [[buffer(6)]],
+    \\    constant Gemma4QkvParams& p [[buffer(7)]],
+    \\    uint tgid [[threadgroup_position_in_grid]],
+    \\    uint lane [[thread_index_in_threadgroup]]
+    \\) {
+    \\    uint hd = p.head_dim;
+    \\    uint half_r = p.rotary_dim / 2;
+    \\    if (tgid < p.n_heads) {
+    \\        device float* qh = q + tgid * hd;
+    \\        if (p.has_q_norm != 0) {
+    \\            float ss = 0.0f;
+    \\            for (uint i = lane; i < hd; i += 32) ss += qh[i] * qh[i];
+    \\            ss = simd_sum(ss);
+    \\            float inv = rsqrt(ss / float(hd) + p.eps);
+    \\            for (uint i = lane; i < hd; i += 32) qh[i] = qh[i] * inv * q_norm[i];
+    \\        }
+    \\        for (uint i = lane; i < half_r; i += 32) {
+    \\            float freq = 1.0f / pow(p.rope_theta, float(2 * i) / float(p.rotary_dim));
+    \\            float ang = float(p.pos) * freq;
+    \\            float c = cos(ang), s = sin(ang);
+    \\            float x0 = qh[i], x1 = qh[i + half_r];
+    \\            qh[i] = x0 * c - x1 * s;
+    \\            qh[i + half_r] = x0 * s + x1 * c;
+    \\        }
+    \\    } else if (p.write_kv != 0) {
+    \\        uint kvh = tgid - p.n_heads;
+    \\        if (kvh >= p.n_kv_heads) return;
+    \\        device float* kh = k + kvh * hd;
+    \\        device float* vh = v + kvh * hd;
+    \\        if (p.has_k_norm != 0) {
+    \\            float ss = 0.0f;
+    \\            for (uint i = lane; i < hd; i += 32) ss += kh[i] * kh[i];
+    \\            ss = simd_sum(ss);
+    \\            float inv = rsqrt(ss / float(hd) + p.eps);
+    \\            for (uint i = lane; i < hd; i += 32) kh[i] = kh[i] * inv * k_norm[i];
+    \\        }
+    \\        for (uint i = lane; i < half_r; i += 32) {
+    \\            float freq = 1.0f / pow(p.rope_theta, float(2 * i) / float(p.rotary_dim));
+    \\            float ang = float(p.pos) * freq;
+    \\            float c = cos(ang), s = sin(ang);
+    \\            float x0 = kh[i], x1 = kh[i + half_r];
+    \\            kh[i] = x0 * c - x1 * s;
+    \\            kh[i + half_r] = x0 * s + x1 * c;
+    \\        }
+    \\        if (p.has_v_norm != 0) {
+    \\            float ss = 0.0f;
+    \\            for (uint i = lane; i < hd; i += 32) ss += vh[i] * vh[i];
+    \\            ss = simd_sum(ss);
+    \\            float inv = rsqrt(ss / float(hd) + p.eps);
+    \\            for (uint i = lane; i < hd; i += 32) vh[i] *= inv;
+    \\        }
+    \\        uint dst_off = (kvh * p.max_seq_len + p.pos) * hd;
+    \\        for (uint i = lane; i < hd; i += 32) {
+    \\            k_cache[dst_off + i] = kh[i];
+    \\            v_cache[dst_off + i] = vh[i];
+    \\        }
+    \\    }
+    \\}
+    \\
+    \\struct Gemma4AttnParams {
+    \\    uint n_heads;
+    \\    uint n_kv_heads;
+    \\    uint head_dim;
+    \\    uint start_pos;
+    \\    uint end_pos;
+    \\    uint max_seq_len;
+    \\    float scale;
+    \\};
+    \\
+    \\kernel void gguf_gemma4_decode_attn(
+    \\    device const float* q [[buffer(0)]],
+    \\    device const float* k_cache [[buffer(1)]],
+    \\    device const float* v_cache [[buffer(2)]],
+    \\    device float* out [[buffer(3)]],
+    \\    constant Gemma4AttnParams& p [[buffer(4)]],
+    \\    uint head [[threadgroup_position_in_grid]],
+    \\    uint lane [[thread_index_in_threadgroup]]
+    \\) {
+    \\    if (head >= p.n_heads) return;
+    \\    uint hd = p.head_dim;
+    \\    uint kvh = head / (p.n_heads / p.n_kv_heads);
+    \\    device const float* qh = q + head * hd;
+    \\    device const float* kb = k_cache + kvh * p.max_seq_len * hd;
+    \\    device const float* vb = v_cache + kvh * p.max_seq_len * hd;
+    \\    device float* oh = out + head * hd;
+    \\
+    \\    float acc[16];
+    \\    uint n_per = (hd + 31) / 32;
+    \\    for (uint j = 0; j < n_per; ++j) acc[j] = 0.0f;
+    \\    float max_s = -1e30f;
+    \\    float sum_e = 0.0f;
+    \\
+    \\    for (uint t = p.start_pos; t < p.end_pos; ++t) {
+    \\        device const float* kh = kb + t * hd;
+    \\        float dot = 0.0f;
+    \\        for (uint i = lane; i < hd; i += 32) dot += qh[i] * kh[i];
+    \\        float s = simd_sum(dot) * p.scale;
+    \\        float new_max = max(max_s, s);
+    \\        float corr = exp(max_s - new_max);
+    \\        float w = exp(s - new_max);
+    \\        sum_e = sum_e * corr + w;
+    \\        max_s = new_max;
+    \\        device const float* vh = vb + t * hd;
+    \\        for (uint j = 0; j < n_per; ++j) {
+    \\            uint idx = lane + j * 32;
+    \\            if (idx < hd) acc[j] = acc[j] * corr + w * vh[idx];
+    \\        }
+    \\    }
+    \\    float inv_sum = 1.0f / sum_e;
+    \\    for (uint j = 0; j < n_per; ++j) {
+    \\        uint idx = lane + j * 32;
+    \\        if (idx < hd) oh[idx] = acc[j] * inv_sum;
+    \\    }
+    \\}
+    \\
     \\kernel void gguf_gelu_exact_inplace(
     \\    device float* x [[buffer(0)]],
     \\    constant ElemScaleParams& p [[buffer(1)]],
@@ -2466,6 +2612,9 @@ const MetalGgufMacos = struct {
     pipeline_layernorm: *anyopaque,
     pipeline_swiglu: *anyopaque,
     pipeline_geglu: *anyopaque,
+    pipeline_scale: *anyopaque,
+    pipeline_gemma4_qkv: *anyopaque,
+    pipeline_gemma4_attn: *anyopaque,
     pipeline_gelu: *anyopaque,
     pipeline_axpy: *anyopaque,
     pipeline_qknorm_rope: *anyopaque,
@@ -2578,6 +2727,12 @@ const MetalGgufMacos = struct {
         errdefer objc.release(pipeline_swiglu);
         const pipeline_geglu = makePipeline(&objc, device, library, "gguf_geglu_inplace") orelse return null;
         errdefer objc.release(pipeline_geglu);
+        const pipeline_scale = makePipeline(&objc, device, library, "gguf_scale_inplace") orelse return null;
+        errdefer objc.release(pipeline_scale);
+        const pipeline_gemma4_qkv = makePipeline(&objc, device, library, "gguf_gemma4_qkv_rope_kv") orelse return null;
+        errdefer objc.release(pipeline_gemma4_qkv);
+        const pipeline_gemma4_attn = makePipeline(&objc, device, library, "gguf_gemma4_decode_attn") orelse return null;
+        errdefer objc.release(pipeline_gemma4_attn);
 
         const pipeline_gelu = makePipeline(&objc, device, library, "gguf_gelu_exact_inplace") orelse return null;
         errdefer objc.release(pipeline_gelu);
@@ -2638,6 +2793,9 @@ const MetalGgufMacos = struct {
             .pipeline_layernorm = pipeline_layernorm,
             .pipeline_swiglu = pipeline_swiglu,
             .pipeline_geglu = pipeline_geglu,
+            .pipeline_scale = pipeline_scale,
+            .pipeline_gemma4_qkv = pipeline_gemma4_qkv,
+            .pipeline_gemma4_attn = pipeline_gemma4_attn,
             .pipeline_gelu = pipeline_gelu,
             .pipeline_axpy = pipeline_axpy,
             .pipeline_qknorm_rope = pipeline_qknorm_rope,
@@ -4355,6 +4513,482 @@ const MetalGgufMacos = struct {
     };
 
     /// Allocate persistent GPU KV-cache and upload 1D norm/RoPE parameters ONCE for CausalLm decode.
+    pub const Gemma4LayerOff = struct {
+        o_input_ln: usize,
+        o_post_attn_ln: usize,
+        o_pre_ffn_ln: usize,
+        o_post_ffn_ln: usize,
+        o_post_ple_ln: usize,
+        o_q_norm: usize,
+        o_k_norm: usize,
+        has_q_norm: bool,
+        has_k_norm: bool,
+        layer_scalar: f32,
+        q_proj: WeightDesc,
+        k_proj: WeightDesc,
+        v_proj: WeightDesc,
+        o_proj: WeightDesc,
+        gate_proj: WeightDesc,
+        up_proj: WeightDesc,
+        down_proj: WeightDesc,
+        ple_gate: ?WeightDesc,
+        ple_proj: ?WeightDesc,
+    };
+
+    pub const Gemma4DecodeCtxImpl = struct {
+        cfg: Gemma4GpuConfig,
+        params_buf: ?*anyopaque = null,
+        k_cache_bufs: [64]?*anyopaque = @splat(null),
+        v_cache_bufs: [64]?*anyopaque = @splat(null),
+        n_kv_layers: usize = 0,
+        o_final_norm: usize = 0,
+        o_ple_proj_norm: usize = 0,
+        ple_model_proj: ?WeightDesc = null,
+        lm_head: WeightDesc = undefined,
+        layers: [64]Gemma4LayerOff = undefined,
+    };
+
+    pub fn initGemma4DecodeCtx(
+        self: *MetalGgufMacos,
+        cfg: Gemma4GpuConfig,
+        layer_descs: []const Gemma4LayerDesc,
+        final_norm: []const f32,
+        ple_proj_norm: ?[]const f32,
+        ple_model_proj: ?WeightDesc,
+        lm_head: WeightDesc,
+    ) ?Gemma4DecodeCtxImpl {
+        if (cfg.num_layers == 0 or cfg.num_layers > 64 or layer_descs.len != cfg.num_layers) return null;
+        self.spin_lock.lock();
+        defer self.spin_lock.unlock();
+
+        const pool = self.objc.autoreleasePoolPush();
+        defer self.objc.autoreleasePoolPop(pool);
+
+        const norm_offset: f32 = if (cfg.has_ple) 0.0 else 1.0;
+
+        var total_bytes: usize = 256;
+        total_bytes += ParamPacker.align256(final_norm.len * @sizeOf(f32));
+        if (ple_proj_norm) |pn| total_bytes += ParamPacker.align256(pn.len * @sizeOf(f32));
+        for (layer_descs) |ld| {
+            total_bytes += ParamPacker.align256(ld.input_ln.len * @sizeOf(f32));
+            total_bytes += ParamPacker.align256(ld.post_attn_ln.len * @sizeOf(f32));
+            total_bytes += ParamPacker.align256(ld.pre_ffn_ln.len * @sizeOf(f32));
+            total_bytes += ParamPacker.align256(ld.post_ffn_ln.len * @sizeOf(f32));
+            if (ld.post_ple_ln) |p| total_bytes += ParamPacker.align256(p.len * @sizeOf(f32));
+            if (ld.q_norm) |q| total_bytes += ParamPacker.align256(q.len * @sizeOf(f32));
+            if (ld.k_norm) |k| total_bytes += ParamPacker.align256(k.len * @sizeOf(f32));
+        }
+
+        const params_buf = self.newBufferShared(total_bytes) orelse return null;
+        const p_raw = self.bufferContents(params_buf) orelse {
+            self.objc.release(params_buf);
+            return null;
+        };
+        const p_bytes: [*]u8 = @ptrCast(p_raw);
+        var p_off: usize = 256;
+
+        const packNorm = struct {
+            fn f(dst: [*]u8, off: *usize, src: []const f32, add: f32) usize {
+                const start = off.*;
+                const out: [*]f32 = @ptrCast(@alignCast(dst + start));
+                for (src, 0..) |v, i| out[i] = v + add;
+                off.* += ParamPacker.align256(src.len * @sizeOf(f32));
+                return start;
+            }
+        }.f;
+
+        var ctx = Gemma4DecodeCtxImpl{
+            .cfg = cfg,
+            .params_buf = params_buf,
+            .ple_model_proj = ple_model_proj,
+            .lm_head = lm_head,
+        };
+        ctx.o_final_norm = packNorm(p_bytes, &p_off, final_norm, norm_offset);
+        if (ple_proj_norm) |pn| {
+            ctx.o_ple_proj_norm = packNorm(p_bytes, &p_off, pn, norm_offset);
+        }
+
+        for (layer_descs, 0..) |ld, l| {
+            ctx.layers[l] = .{
+                .o_input_ln = packNorm(p_bytes, &p_off, ld.input_ln, norm_offset),
+                .o_post_attn_ln = packNorm(p_bytes, &p_off, ld.post_attn_ln, norm_offset),
+                .o_pre_ffn_ln = packNorm(p_bytes, &p_off, ld.pre_ffn_ln, norm_offset),
+                .o_post_ffn_ln = packNorm(p_bytes, &p_off, ld.post_ffn_ln, norm_offset),
+                .o_post_ple_ln = if (ld.post_ple_ln) |p| packNorm(p_bytes, &p_off, p, norm_offset) else 0,
+                .o_q_norm = if (ld.q_norm) |q| packNorm(p_bytes, &p_off, q, norm_offset) else 0,
+                .o_k_norm = if (ld.k_norm) |k| packNorm(p_bytes, &p_off, k, norm_offset) else 0,
+                .has_q_norm = ld.q_norm != null,
+                .has_k_norm = ld.k_norm != null,
+                .layer_scalar = ld.layer_scalar,
+                .q_proj = ld.q_proj,
+                .k_proj = ld.k_proj,
+                .v_proj = ld.v_proj,
+                .o_proj = ld.o_proj,
+                .gate_proj = ld.gate_proj,
+                .up_proj = ld.up_proj,
+                .down_proj = ld.down_proj,
+                .ple_gate = ld.ple_gate,
+                .ple_proj = ld.ple_proj,
+            };
+        }
+
+        const first_shared = cfg.num_layers -| cfg.num_kv_shared_layers;
+        ctx.n_kv_layers = first_shared;
+        for (0..first_shared) |l| {
+            const hd = if (cfg.layer_is_full[l]) cfg.global_head_dim else cfg.head_dim;
+            const kv_bytes = cfg.num_kv_heads * cfg.max_seq_len * hd * @sizeOf(f32);
+            const kb = self.newBufferShared(kv_bytes) orelse {
+                self.deinitGemma4DecodeCtx(&ctx);
+                return null;
+            };
+            const vb = self.newBufferShared(kv_bytes) orelse {
+                self.objc.release(kb);
+                self.deinitGemma4DecodeCtx(&ctx);
+                return null;
+            };
+            ctx.k_cache_bufs[l] = kb;
+            ctx.v_cache_bufs[l] = vb;
+        }
+        return ctx;
+    }
+
+    pub fn deinitGemma4DecodeCtx(self: *MetalGgufMacos, ctx: *Gemma4DecodeCtxImpl) void {
+        if (ctx.params_buf) |b| self.objc.release(b);
+        ctx.params_buf = null;
+        for (0..ctx.n_kv_layers) |l| {
+            if (ctx.k_cache_bufs[l]) |b| self.objc.release(b);
+            if (ctx.v_cache_bufs[l]) |b| self.objc.release(b);
+            ctx.k_cache_bufs[l] = null;
+            ctx.v_cache_bufs[l] = null;
+        }
+    }
+
+    /// Execute full 1-pass Gemma 4 / Gemma 3 decode step in a SINGLE Metal CommandBuffer.
+    pub fn runGemma4DecodeStep(
+        self: *MetalGgufMacos,
+        ctx: *const Gemma4DecodeCtxImpl,
+        pos: usize,
+        h_emb: []const f32,
+        ple_tok_in: ?[]const f32,
+        logits_out: []f32,
+    ) bool {
+        const cfg = ctx.cfg;
+        if (pos >= cfg.max_seq_len or h_emb.len != cfg.hidden_size or logits_out.len != cfg.vocab_size) return false;
+        const params_buf = ctx.params_buf orelse return false;
+
+        self.spin_lock.lock();
+        defer self.spin_lock.unlock();
+
+        const pool = self.objc.autoreleasePoolPush();
+        defer self.objc.autoreleasePoolPop(pool);
+
+        const H = cfg.hidden_size;
+        const max_hd = @max(cfg.head_dim, cfg.global_head_dim);
+        const max_mlp = if (cfg.use_double_wide_mlp) cfg.intermediate_size * 2 else cfg.intermediate_size;
+        const ple_total = if (cfg.has_ple) cfg.num_layers * cfg.ple_dim else 1;
+
+        const h_bytes = ParamPacker.align256(H * @sizeOf(f32));
+        const q_bytes = ParamPacker.align256(cfg.num_heads * max_hd * @sizeOf(f32));
+        const kv_bytes = ParamPacker.align256(cfg.num_kv_heads * max_hd * @sizeOf(f32));
+        const mlp_bytes = ParamPacker.align256(max_mlp * @sizeOf(f32));
+        const ple_bytes = ParamPacker.align256(ple_total * @sizeOf(f32));
+        const ple_d_bytes = ParamPacker.align256(@max(cfg.ple_dim, 1) * @sizeOf(f32));
+        const logits_bytes = ParamPacker.align256(cfg.vocab_size * @sizeOf(f32));
+
+        const off_h: usize = 0;
+        const off_norm: usize = off_h + h_bytes;
+        const off_q: usize = off_norm + h_bytes;
+        const off_k: usize = off_q + q_bytes;
+        const off_v: usize = off_k + kv_bytes;
+        const off_attn: usize = off_v + kv_bytes;
+        const off_o: usize = off_attn + q_bytes;
+        const off_gate: usize = off_o + h_bytes;
+        const off_up: usize = off_gate + mlp_bytes;
+        const off_ple_tok: usize = off_up + mlp_bytes;
+        const off_ple_mod: usize = off_ple_tok + ple_bytes;
+        const off_ple_gate: usize = off_ple_mod + ple_bytes;
+        const off_logits: usize = off_ple_gate + ple_d_bytes;
+        const ws_total = off_logits + logits_bytes;
+
+        const ws_buf = self.ensureScratch(&self.workspace_buf, &self.workspace_cap, ws_total) orelse return false;
+        const ws_raw = self.bufferContents(ws_buf) orelse return false;
+        const ws_bytes: [*]u8 = @ptrCast(ws_raw);
+
+        @memcpy(ws_bytes[off_h .. off_h + H * @sizeOf(f32)], std.mem.sliceAsBytes(h_emb));
+        if (cfg.has_ple) {
+            const pt = ple_tok_in orelse return false;
+            @memcpy(ws_bytes[off_ple_tok .. off_ple_tok + ple_total * @sizeOf(f32)], std.mem.sliceAsBytes(pt));
+        }
+
+        var temp_bufs_arr: [1024]?*anyopaque = @splat(null);
+        var temp_bufs: []?*anyopaque = &temp_bufs_arr;
+        var temp_count: usize = 0;
+        defer {
+            for (temp_bufs[0..temp_count]) |tb| {
+                if (tb) |b| self.objc.release(b);
+            }
+        }
+
+        const cmd_buf = self.objc.msgSendId(self.command_queue, self.objc.sel_commandBuffer) orelse return false;
+        const enc = self.objc.msgSendId(cmd_buf, self.objc.sel_computeCommandEncoder) orelse return false;
+
+        const rms_h_p = RmsNormParams{ .t_len = 1, .d_model = @intCast(H), .eps = cfg.rms_norm_eps };
+        const axpy_h_p = ElemScaleParams{ .n = @intCast(H), .scale = 1.0 };
+        const h_tg = (H + 255) / 256;
+
+        // 1. PLE model projection + norm + combine
+        if (cfg.has_ple) {
+            const pmp = ctx.ple_model_proj orelse {
+                self.objc.msgSendVoid(enc, self.objc.sel_endEncoding);
+                return false;
+            };
+            if (!self.encodeWeightMatMul(enc, pmp, ws_buf, off_h, off_ple_mod, params_buf, 0, false, 1, &temp_bufs, &temp_count)) {
+                self.objc.msgSendVoid(enc, self.objc.sel_endEncoding);
+                return false;
+            }
+            const inv_sqrt_h: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(H)));
+            const sc_p = ElemScaleParams{ .n = @intCast(ple_total), .scale = inv_sqrt_h };
+            self.objc.msgSendVoidId(enc, self.objc.sel_setComputePipelineState, self.pipeline_scale);
+            self.setBuf(enc, ws_buf, off_ple_mod, 0);
+            self.setBytes(enc, &sc_p, @sizeOf(ElemScaleParams), 1);
+            self.dispatchTG(enc, .{ .width = (ple_total + 255) / 256, .height = 1, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+
+            const rms_ple_p = RmsNormParams{ .t_len = @intCast(cfg.num_layers), .d_model = @intCast(cfg.ple_dim), .eps = cfg.rms_norm_eps };
+            self.objc.msgSendVoidId(enc, self.objc.sel_setComputePipelineState, self.pipeline_rmsnorm);
+            self.setBuf(enc, ws_buf, off_ple_mod, 0);
+            self.setBuf(enc, ws_buf, off_ple_mod, 1);
+            self.setBuf(enc, params_buf, ctx.o_ple_proj_norm, 2);
+            self.setBytes(enc, &rms_ple_p, @sizeOf(RmsNormParams), 3);
+            self.dispatchTG(enc, .{ .width = cfg.num_layers, .height = 1, .depth = 1 }, .{ .width = 32, .height = 1, .depth = 1 });
+
+            const add_p = ElemScaleParams{ .n = @intCast(ple_total), .scale = 1.0 };
+            self.objc.msgSendVoidId(enc, self.objc.sel_setComputePipelineState, self.pipeline_axpy);
+            self.setBuf(enc, ws_buf, off_ple_tok, 0);
+            self.setBuf(enc, ws_buf, off_ple_mod, 1);
+            self.setBytes(enc, &add_p, @sizeOf(ElemScaleParams), 2);
+            self.dispatchTG(enc, .{ .width = (ple_total + 255) / 256, .height = 1, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+
+            const sc2_p = ElemScaleParams{ .n = @intCast(ple_total), .scale = 1.0 / @sqrt(2.0) };
+            self.objc.msgSendVoidId(enc, self.objc.sel_setComputePipelineState, self.pipeline_scale);
+            self.setBuf(enc, ws_buf, off_ple_tok, 0);
+            self.setBytes(enc, &sc2_p, @sizeOf(ElemScaleParams), 1);
+            self.dispatchTG(enc, .{ .width = (ple_total + 255) / 256, .height = 1, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+        }
+
+        // 2. All transformer layers in 1 CommandBuffer
+        const first_shared = cfg.num_layers -| cfg.num_kv_shared_layers;
+        for (0..cfg.num_layers) |l| {
+            const lw = ctx.layers[l];
+            const is_full = cfg.layer_is_full[l];
+            const hd = if (is_full) cfg.global_head_dim else cfg.head_dim;
+            const rotary_dim: u32 = if (is_full)
+                @intFromFloat(@round(@as(f32, @floatFromInt(hd)) * cfg.partial_rotary_factor_full))
+            else
+                @intCast(hd);
+            const mlp_dim = if (cfg.use_double_wide_mlp and l >= first_shared) cfg.intermediate_size * 2 else cfg.intermediate_size;
+            const kv_src = cfg.kv_source_layer[l];
+            const k_cbuf = ctx.k_cache_bufs[kv_src] orelse {
+                self.objc.msgSendVoid(enc, self.objc.sel_endEncoding);
+                return false;
+            };
+            const v_cbuf = ctx.v_cache_bufs[kv_src] orelse {
+                self.objc.msgSendVoid(enc, self.objc.sel_endEncoding);
+                return false;
+            };
+
+            // 2a. input_ln -> Q (+ K, V if not shared)
+            self.objc.msgSendVoidId(enc, self.objc.sel_setComputePipelineState, self.pipeline_rmsnorm);
+            self.setBuf(enc, ws_buf, off_h, 0);
+            self.setBuf(enc, ws_buf, off_norm, 1);
+            self.setBuf(enc, params_buf, lw.o_input_ln, 2);
+            self.setBytes(enc, &rms_h_p, @sizeOf(RmsNormParams), 3);
+            self.dispatchTG(enc, .{ .width = 1, .height = 1, .depth = 1 }, .{ .width = 32, .height = 1, .depth = 1 });
+
+            if (!self.encodeWeightMatMul(enc, lw.q_proj, ws_buf, off_norm, off_q, params_buf, 0, false, 1, &temp_bufs, &temp_count)) {
+                self.objc.msgSendVoid(enc, self.objc.sel_endEncoding);
+                return false;
+            }
+            if (l < first_shared) {
+                if (!self.encodeWeightMatMul(enc, lw.k_proj, ws_buf, off_norm, off_k, params_buf, 0, false, 1, &temp_bufs, &temp_count) or
+                    !self.encodeWeightMatMul(enc, lw.v_proj, ws_buf, off_norm, off_v, params_buf, 0, false, 1, &temp_bufs, &temp_count))
+                {
+                    self.objc.msgSendVoid(enc, self.objc.sel_endEncoding);
+                    return false;
+                }
+            }
+
+            // 2b. QK-norm + RoPE + V-norm + KV cache write
+            const qkv_p = Gemma4QkvParamsHost{
+                .n_heads = @intCast(cfg.num_heads),
+                .n_kv_heads = @intCast(cfg.num_kv_heads),
+                .head_dim = @intCast(hd),
+                .rotary_dim = rotary_dim,
+                .pos = @intCast(pos),
+                .max_seq_len = @intCast(cfg.max_seq_len),
+                .write_kv = if (l < first_shared) 1 else 0,
+                .has_q_norm = if (lw.has_q_norm) 1 else 0,
+                .has_k_norm = if (lw.has_k_norm) 1 else 0,
+                .has_v_norm = if (cfg.has_ple) 1 else 0,
+                .eps = cfg.rms_norm_eps,
+                .rope_theta = if (is_full) cfg.rope_theta_full else cfg.rope_theta_sliding,
+            };
+            self.objc.msgSendVoidId(enc, self.objc.sel_setComputePipelineState, self.pipeline_gemma4_qkv);
+            self.setBuf(enc, ws_buf, off_q, 0);
+            self.setBuf(enc, ws_buf, off_k, 1);
+            self.setBuf(enc, ws_buf, off_v, 2);
+            self.setBuf(enc, params_buf, lw.o_q_norm, 3);
+            self.setBuf(enc, params_buf, lw.o_k_norm, 4);
+            self.setBuf(enc, k_cbuf, 0, 5);
+            self.setBuf(enc, v_cbuf, 0, 6);
+            self.setBytes(enc, &qkv_p, @sizeOf(Gemma4QkvParamsHost), 7);
+            const qkv_tgs = cfg.num_heads + (if (l < first_shared) cfg.num_kv_heads else 0);
+            self.dispatchTG(enc, .{ .width = qkv_tgs, .height = 1, .depth = 1 }, .{ .width = 32, .height = 1, .depth = 1 });
+
+            // 2c. SWA/Full Attention
+            const start_pos: usize = if (!is_full and pos >= cfg.sliding_window) pos + 1 - cfg.sliding_window else 0;
+            const attn_p = Gemma4AttnParamsHost{
+                .n_heads = @intCast(cfg.num_heads),
+                .n_kv_heads = @intCast(cfg.num_kv_heads),
+                .head_dim = @intCast(hd),
+                .start_pos = @intCast(start_pos),
+                .end_pos = @intCast(pos + 1),
+                .max_seq_len = @intCast(cfg.max_seq_len),
+                .scale = if (cfg.has_ple) 1.0 else (1.0 / @sqrt(@as(f32, @floatFromInt(hd)))),
+            };
+            self.objc.msgSendVoidId(enc, self.objc.sel_setComputePipelineState, self.pipeline_gemma4_attn);
+            self.setBuf(enc, ws_buf, off_q, 0);
+            self.setBuf(enc, k_cbuf, 0, 1);
+            self.setBuf(enc, v_cbuf, 0, 2);
+            self.setBuf(enc, ws_buf, off_attn, 3);
+            self.setBytes(enc, &attn_p, @sizeOf(Gemma4AttnParamsHost), 4);
+            self.dispatchTG(enc, .{ .width = cfg.num_heads, .height = 1, .depth = 1 }, .{ .width = 32, .height = 1, .depth = 1 });
+
+            // 2d. o_proj -> post_attn_ln -> h += o
+            if (!self.encodeWeightMatMul(enc, lw.o_proj, ws_buf, off_attn, off_o, params_buf, 0, false, 1, &temp_bufs, &temp_count)) {
+                self.objc.msgSendVoid(enc, self.objc.sel_endEncoding);
+                return false;
+            }
+            self.objc.msgSendVoidId(enc, self.objc.sel_setComputePipelineState, self.pipeline_rmsnorm);
+            self.setBuf(enc, ws_buf, off_o, 0);
+            self.setBuf(enc, ws_buf, off_o, 1);
+            self.setBuf(enc, params_buf, lw.o_post_attn_ln, 2);
+            self.setBytes(enc, &rms_h_p, @sizeOf(RmsNormParams), 3);
+            self.dispatchTG(enc, .{ .width = 1, .height = 1, .depth = 1 }, .{ .width = 32, .height = 1, .depth = 1 });
+
+            self.objc.msgSendVoidId(enc, self.objc.sel_setComputePipelineState, self.pipeline_axpy);
+            self.setBuf(enc, ws_buf, off_h, 0);
+            self.setBuf(enc, ws_buf, off_o, 1);
+            self.setBytes(enc, &axpy_h_p, @sizeOf(ElemScaleParams), 2);
+            self.dispatchTG(enc, .{ .width = h_tg, .height = 1, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+
+            // 2e. pre_ffn_ln -> gate + up -> GeGLU -> down -> post_ffn_ln -> h += o
+            self.objc.msgSendVoidId(enc, self.objc.sel_setComputePipelineState, self.pipeline_rmsnorm);
+            self.setBuf(enc, ws_buf, off_h, 0);
+            self.setBuf(enc, ws_buf, off_norm, 1);
+            self.setBuf(enc, params_buf, lw.o_pre_ffn_ln, 2);
+            self.setBytes(enc, &rms_h_p, @sizeOf(RmsNormParams), 3);
+            self.dispatchTG(enc, .{ .width = 1, .height = 1, .depth = 1 }, .{ .width = 32, .height = 1, .depth = 1 });
+
+            if (!self.encodeWeightMatMul(enc, lw.gate_proj, ws_buf, off_norm, off_gate, params_buf, 0, false, 1, &temp_bufs, &temp_count) or
+                !self.encodeWeightMatMul(enc, lw.up_proj, ws_buf, off_norm, off_up, params_buf, 0, false, 1, &temp_bufs, &temp_count))
+            {
+                self.objc.msgSendVoid(enc, self.objc.sel_endEncoding);
+                return false;
+            }
+            const geglu_p = ElemScaleParams{ .n = @intCast(mlp_dim), .scale = 1.0 };
+            self.objc.msgSendVoidId(enc, self.objc.sel_setComputePipelineState, self.pipeline_geglu);
+            self.setBuf(enc, ws_buf, off_gate, 0);
+            self.setBuf(enc, ws_buf, off_up, 1);
+            self.setBytes(enc, &geglu_p, @sizeOf(ElemScaleParams), 2);
+            self.dispatchTG(enc, .{ .width = (mlp_dim + 255) / 256, .height = 1, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+
+            if (!self.encodeWeightMatMul(enc, lw.down_proj, ws_buf, off_gate, off_o, params_buf, 0, false, 1, &temp_bufs, &temp_count)) {
+                self.objc.msgSendVoid(enc, self.objc.sel_endEncoding);
+                return false;
+            }
+            self.objc.msgSendVoidId(enc, self.objc.sel_setComputePipelineState, self.pipeline_rmsnorm);
+            self.setBuf(enc, ws_buf, off_o, 0);
+            self.setBuf(enc, ws_buf, off_o, 1);
+            self.setBuf(enc, params_buf, lw.o_post_ffn_ln, 2);
+            self.setBytes(enc, &rms_h_p, @sizeOf(RmsNormParams), 3);
+            self.dispatchTG(enc, .{ .width = 1, .height = 1, .depth = 1 }, .{ .width = 32, .height = 1, .depth = 1 });
+
+            self.objc.msgSendVoidId(enc, self.objc.sel_setComputePipelineState, self.pipeline_axpy);
+            self.setBuf(enc, ws_buf, off_h, 0);
+            self.setBuf(enc, ws_buf, off_o, 1);
+            self.setBytes(enc, &axpy_h_p, @sizeOf(ElemScaleParams), 2);
+            self.dispatchTG(enc, .{ .width = h_tg, .height = 1, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+
+            // 2f. PLE injection (Gemma 4 only)
+            if (cfg.has_ple) {
+                const pg = lw.ple_gate orelse {
+                    self.objc.msgSendVoid(enc, self.objc.sel_endEncoding);
+                    return false;
+                };
+                const pp = lw.ple_proj orelse {
+                    self.objc.msgSendVoid(enc, self.objc.sel_endEncoding);
+                    return false;
+                };
+                if (!self.encodeWeightMatMul(enc, pg, ws_buf, off_h, off_ple_gate, params_buf, 0, false, 1, &temp_bufs, &temp_count)) {
+                    self.objc.msgSendVoid(enc, self.objc.sel_endEncoding);
+                    return false;
+                }
+                const ple_geglu_p = ElemScaleParams{ .n = @intCast(cfg.ple_dim), .scale = 1.0 };
+                self.objc.msgSendVoidId(enc, self.objc.sel_setComputePipelineState, self.pipeline_geglu);
+                self.setBuf(enc, ws_buf, off_ple_gate, 0);
+                self.setBuf(enc, ws_buf, off_ple_tok + l * cfg.ple_dim * @sizeOf(f32), 1);
+                self.setBytes(enc, &ple_geglu_p, @sizeOf(ElemScaleParams), 2);
+                self.dispatchTG(enc, .{ .width = (cfg.ple_dim + 255) / 256, .height = 1, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+
+                if (!self.encodeWeightMatMul(enc, pp, ws_buf, off_ple_gate, off_o, params_buf, 0, false, 1, &temp_bufs, &temp_count)) {
+                    self.objc.msgSendVoid(enc, self.objc.sel_endEncoding);
+                    return false;
+                }
+                self.objc.msgSendVoidId(enc, self.objc.sel_setComputePipelineState, self.pipeline_rmsnorm);
+                self.setBuf(enc, ws_buf, off_o, 0);
+                self.setBuf(enc, ws_buf, off_o, 1);
+                self.setBuf(enc, params_buf, lw.o_post_ple_ln, 2);
+                self.setBytes(enc, &rms_h_p, @sizeOf(RmsNormParams), 3);
+                self.dispatchTG(enc, .{ .width = 1, .height = 1, .depth = 1 }, .{ .width = 32, .height = 1, .depth = 1 });
+
+                self.objc.msgSendVoidId(enc, self.objc.sel_setComputePipelineState, self.pipeline_axpy);
+                self.setBuf(enc, ws_buf, off_h, 0);
+                self.setBuf(enc, ws_buf, off_o, 1);
+                self.setBytes(enc, &axpy_h_p, @sizeOf(ElemScaleParams), 2);
+                self.dispatchTG(enc, .{ .width = h_tg, .height = 1, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+            }
+
+            // 2g. layer_scalar
+            if (lw.layer_scalar != 1.0) {
+                const lsc_p = ElemScaleParams{ .n = @intCast(H), .scale = lw.layer_scalar };
+                self.objc.msgSendVoidId(enc, self.objc.sel_setComputePipelineState, self.pipeline_scale);
+                self.setBuf(enc, ws_buf, off_h, 0);
+                self.setBytes(enc, &lsc_p, @sizeOf(ElemScaleParams), 1);
+                self.dispatchTG(enc, .{ .width = h_tg, .height = 1, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+            }
+        }
+
+        // 3. Final RMSNorm + tied LM head
+        self.objc.msgSendVoidId(enc, self.objc.sel_setComputePipelineState, self.pipeline_rmsnorm);
+        self.setBuf(enc, ws_buf, off_h, 0);
+        self.setBuf(enc, ws_buf, off_norm, 1);
+        self.setBuf(enc, params_buf, ctx.o_final_norm, 2);
+        self.setBytes(enc, &rms_h_p, @sizeOf(RmsNormParams), 3);
+        self.dispatchTG(enc, .{ .width = 1, .height = 1, .depth = 1 }, .{ .width = 32, .height = 1, .depth = 1 });
+
+        if (!self.encodeWeightMatMul(enc, ctx.lm_head, ws_buf, off_norm, off_logits, params_buf, 0, false, 1, &temp_bufs, &temp_count)) {
+            self.objc.msgSendVoid(enc, self.objc.sel_endEncoding);
+            return false;
+        }
+
+        self.objc.msgSendVoid(enc, self.objc.sel_endEncoding);
+        self.objc.msgSendVoid(cmd_buf, self.objc.sel_commit);
+        self.objc.msgSendVoid(cmd_buf, self.objc.sel_waitUntilCompleted);
+
+        @memcpy(std.mem.sliceAsBytes(logits_out), ws_bytes[off_logits .. off_logits + cfg.vocab_size * @sizeOf(f32)]);
+        return true;
+    }
+
     pub fn initCausalLmDecodeCtx(
         self: *MetalGgufMacos,
         cfg: CausalLmGpuConfig,
@@ -6241,6 +6875,15 @@ const MetalGgufStub = struct {
         return null;
     }
 
+    pub const Gemma4DecodeCtxImpl = struct {};
+    pub fn initGemma4DecodeCtx(_: *MetalGgufStub, _: Gemma4GpuConfig, _: []const Gemma4LayerDesc, _: []const f32, _: ?[]const f32, _: ?WeightDesc, _: WeightDesc) ?Gemma4DecodeCtxImpl {
+        return null;
+    }
+    pub fn deinitGemma4DecodeCtx(_: *MetalGgufStub, _: *Gemma4DecodeCtxImpl) void {}
+    pub fn runGemma4DecodeStep(_: *MetalGgufStub, _: *const Gemma4DecodeCtxImpl, _: usize, _: []const f32, _: ?[]const f32, _: []f32) bool {
+        return false;
+    }
+
     pub fn initCausalLmDecodeCtx(_: *MetalGgufStub, _: CausalLmGpuConfig, _: []const CausalLmLayerDesc, _: []const f32, _: WeightDesc, _: []const f32, _: []const f32) ?CausalLmDecodeCtxImpl {
         return null;
     }
@@ -6305,7 +6948,76 @@ const MetalGgufStub = struct {
 };
 
 pub const MetalGguf = if (builtin.os.tag == .macos) MetalGgufMacos else MetalGgufStub;
+pub const Gemma4GpuConfig = struct {
+    hidden_size: usize,
+    num_layers: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    global_head_dim: usize,
+    intermediate_size: usize,
+    use_double_wide_mlp: bool,
+    num_kv_shared_layers: usize,
+    ple_dim: usize,
+    vocab_size: usize,
+    sliding_window: usize,
+    max_seq_len: usize,
+    rms_norm_eps: f32,
+    rope_theta_sliding: f32,
+    rope_theta_full: f32,
+    partial_rotary_factor_full: f32,
+    has_ple: bool,
+    layer_is_full: [64]bool,
+    kv_source_layer: [64]u32,
+};
+
+pub const Gemma4LayerDesc = struct {
+    input_ln: []const f32,
+    post_attn_ln: []const f32,
+    pre_ffn_ln: []const f32,
+    post_ffn_ln: []const f32,
+    post_ple_ln: ?[]const f32,
+    q_norm: ?[]const f32,
+    k_norm: ?[]const f32,
+    layer_scalar: f32,
+    q_proj: WeightDesc,
+    k_proj: WeightDesc,
+    v_proj: WeightDesc,
+    o_proj: WeightDesc,
+    gate_proj: WeightDesc,
+    up_proj: WeightDesc,
+    down_proj: WeightDesc,
+    ple_gate: ?WeightDesc,
+    ple_proj: ?WeightDesc,
+};
+
+const Gemma4QkvParamsHost = extern struct {
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    rotary_dim: u32,
+    pos: u32,
+    max_seq_len: u32,
+    write_kv: u32,
+    has_q_norm: u32,
+    has_k_norm: u32,
+    has_v_norm: u32,
+    eps: f32,
+    rope_theta: f32,
+};
+
+const Gemma4AttnParamsHost = extern struct {
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    start_pos: u32,
+    end_pos: u32,
+    max_seq_len: u32,
+    scale: f32,
+};
+
 pub const CausalLmDecodeCtx = MetalGguf.CausalLmDecodeCtxImpl;
+pub const Gemma4DecodeCtx = MetalGguf.Gemma4DecodeCtxImpl;
 pub const CohereDecodeCtx = MetalGguf.CohereDecodeCtxImpl;
 pub const WhisperDecodeCtx = MetalGguf.WhisperDecodeCtxImpl;
 
